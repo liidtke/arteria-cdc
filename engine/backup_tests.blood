@@ -1,0 +1,70 @@
+namespace arteria.cdc.main
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d < 0.0001 } else { d < 0.0001 }
+}
+
+test "backup plan builds snapshot and S3 sync commands" {
+    let cfg = BackupConfig { source_id: "siscred", s3_uri: "s3://bucket/cdc/", backup_dir: "/var/backups/arteria/" }
+    let plan = backup_plan(cfg)?
+    assert plan.snapshot_command == "arteria ctl --admin 127.0.0.1:5681 snapshot"
+    assert plan.sync_command == "aws s3 sync /var/backups/arteria/ s3://bucket/cdc/arteria-snapshots/ --only-show-errors"
+    assert plan.archive_uri == "s3://bucket/cdc/arteria-snapshots/"
+    assert plan.interval_ms == 300_000
+    let bad = BackupConfig { source_id: "siscred", s3_uri: "http://bucket" }
+    let err: Result<BackupPlan, arteria.cdc.KvError> = try backup_plan(bad)
+    assert err is .Err(.Invalid(_))
+}
+
+test "snapshot directory timestamps parse and select latest" {
+    assert parse_snapshot_ms("arteria-1700000000000") == .Some(1_700_000_000_000)
+    assert parse_snapshot_ms("arteria-") is .None
+    assert parse_snapshot_ms("other-123") is .None
+    assert parse_snapshot_ms("arteria-12x") is .None
+    assert latest_snapshot_ms(["arteria-100", "arteria-300", "junk", "arteria-200"]) == .Some(300)
+    assert latest_snapshot_ms(["junk"]) is .None
+}
+
+test "rewind drill targets a safety-margin reference and clamps at zero" {
+    let cfg = BackupConfig {
+        source_id: "siscred",
+        config_path: "/etc/arteria-cdc/arteria-cdc.toml",
+        s3_uri: "s3://bucket/cdc",
+        safety_margin_ms: 300_000,
+    }
+    let plan = rewind_plan(cfg, 1_700_000_000_000)?
+    assert plan.rewind_reference_ms == 1_699_999_700_000
+    assert plan.restore_command.contains("s3://bucket/cdc/arteria-snapshots/")
+    assert plan.rewind_command == "arteria-cdc rewind --config /etc/arteria-cdc/arteria-cdc.toml --source siscred --from-ms 1699999700000"
+    assert plan.steps.len() == 8
+    let zero = rewind_plan(cfg, 100_000)?
+    assert zero.rewind_reference_ms == 0
+}
+
+test "cost model matches plan's 500 events/s 7-day estimate and beats MSK" {
+    let e = estimate(CostInputs {})
+    assert approx(e.arteria_storage_gb, 120.96)
+    assert approx(e.arteria_storage_usd, 9.6768)
+    assert approx(e.msk_total_usd, 489.9)
+    assert e.cdc_total_usd < 60.0
+    assert e.savings_percent > 85.0
+    assert e.savings_usd > 400.0
+    assert archive_storage_gb(CostInputs {}) > local_storage_gb(CostInputs {})
+    let report = estimate_report(e)
+    assert report.contains("arteria_storage_gb=")
+    assert report.contains("msk_total_usd=")
+    let idle = estimate(CostInputs { events_per_sec: 0, compressed_bytes: 0 })
+    assert approx(idle.arteria_storage_gb, 0.0)
+    assert idle.cdc_total_usd < e.cdc_total_usd
+}
+
+test "config parses KV and backup fields from TOML" {
+    let text = "[kv]\nkind = \"s3\"\nendpoint = \"redis://kv:6666\"\n[kv.s3]\nbucket = \"cdc-blobs\"\nregion = \"us-west-2\"\n[backup]\ninterval_ms = 60000\ns3_uri = \"s3://backup-bucket/cdc\"\n"
+    let cfg = from_toml_text(text)?
+    assert cfg.kv_kind == "s3"
+    assert cfg.kv_s3_bucket == "cdc-blobs"
+    assert cfg.kv_s3_region == "us-west-2"
+    assert cfg.backup_interval_ms == 60000
+    assert cfg.backup_s3_uri == "s3://backup-bucket/cdc"
+}

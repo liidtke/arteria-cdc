@@ -1,0 +1,31 @@
+# Example Arteria broker configuration for arteria-cdc (Stage 1 contract).
+# Keep the full broker config in the Arteria deployment; this file documents the keys the CDC
+# pipeline relies on. See ../arteria/deploy/arteria.toml for the complete reference.
+
+listen = "127.0.0.1:5680"
+admin_listen = "127.0.0.1:5681"
+data_dir = "data"
+backup_dir = "backups"
+# CDC durability invariant 2: all CONFIRMs must survive power loss before the checkpoint advances.
+sync = "group"
+
+[limits]
+max_inflight = 256
+max_credit = 1024
+max_frame = 1114112
+
+[defaults]
+# Replay window: keep sealed segments for 48h even after subscribers ACK.
+min_age_ms = 172800000
+max_age_ms = 604800000
+segment_bytes = 67108864
+
+[[token]]
+name = "arteria-cdc"
+sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+# Replace the hash with `arteria hash-token <token>` and pass the plain token via
+# ARTERIA_CDC_ARTERIA_TOKEN in the engine environment.
+publish = ["cdc.*"]
+consume = ["cdc.*"]
+declare = true
+admin = false

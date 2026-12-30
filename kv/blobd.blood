@@ -1,0 +1,46 @@
+/// Optional tiny HTTP blob server over `EmbeddedKv` (`arteria-cdc blobd`).
+/// Routes: `PUT /blob/<key>` (immutable put-if-absent), `GET /blob/<key>`,
+/// `DELETE /blob/<key>`. Keys are one path segment (the CDC key alphabet has no raw `/`).
+namespace arteria.cdc.kv
+
+/// HTTP app layer serving blob keys from an embedded KV directory.
+pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/blob/{key}", 0)?
+        b.add(.Put, "/blob/{key}", 1)?
+        b.add(.Delete, "/blob/{key}", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let .Some(key) = req.param(0) else { return http.Response.status(400) }
+        if key.len() == 0 { return http.Response.status(400) }
+        let store = match try EmbeddedKv.open(dir) {
+            .Ok(s) => s,
+            .Err(_) => return http.Response.status(503),
+        }
+        defer EmbeddedKv.close_quiet(move store)
+        let route = req.route_id()
+        if route == 0 {
+            match try store.get(key) {
+                .Ok(.Some(value)) => http.Response.bytes(200, value),
+                .Ok(.None) => http.Response.status(404),
+                .Err(_) => http.Response.status(500),
+            }
+        } else if route == 1 {
+            let body = std.slice.to_vec(req.body_bytes())
+            match try store.put_if_absent(key, body.view_of(), 0) {
+                .Ok(inserted) => if inserted { http.Response.status(201) } else { http.Response.no_content() },
+                .Err(_) => http.Response.status(500),
+            }
+        } else if route == 2 {
+            match try store.delete(key) {
+                .Ok(true) => http.Response.no_content(),
+                .Ok(false) => http.Response.status(404),
+                .Err(_) => http.Response.status(500),
+            }
+        } else {
+            http.Response.status(404)
+        }
+    }
+}

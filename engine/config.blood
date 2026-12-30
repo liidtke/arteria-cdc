@@ -1,0 +1,117 @@
+/// Engine configuration: TOML via `pkg/toml` + `pkg/config`, secrets via env/Redacted.
+namespace arteria.cdc.main
+
+/// Default config file used when `--config` is omitted.
+pub const DEFAULT_CONFIG_PATH: str = "arteria-cdc.toml"
+
+/// Environment variable names loaded as the highest-precedence config layer.
+pub const ENV_KEYS: [str; 16] = [
+    "ARTERIA_CDC_SOURCE_ID",
+    "ARTERIA_CDC_SOURCE_KIND",
+    "ARTERIA_CDC_SOURCE_URL",
+    "ARTERIA_CDC_SOURCE_TABLE",
+    "ARTERIA_CDC_SOURCE_CAPTURE_INSTANCE",
+    "ARTERIA_CDC_SOURCE_MONGO_DATABASE",
+    "ARTERIA_CDC_SOURCE_MONGO_COLLECTION",
+    "ARTERIA_CDC_ARTERIA_NODES",
+    "ARTERIA_CDC_ARTERIA_TOKEN",
+    "ARTERIA_CDC_KV_ENDPOINT",
+    "ARTERIA_CDC_KV_KIND",
+    "ARTERIA_CDC_KV_S3_ENDPOINT",
+    "ARTERIA_CDC_KV_S3_BUCKET",
+    "ARTERIA_CDC_KV_S3_ACCESS_KEY",
+    "ARTERIA_CDC_KV_S3_SECRET_KEY",
+    "ARTERIA_CDC_STATE_DIR",
+]
+
+/// Why the engine config could not be loaded.
+@derive(Show)
+pub enum LoadError {
+    Io(str)
+    Malformed(str)
+    Invalid(config.Error)
+}
+
+/// Engine configuration. TOML keys map to `[source]`, `[arteria]`, `[kv]`, `[pipeline]` and
+/// `[state]` tables; the `ARTERIA_CDC_*` environment variables above override them.
+@derive(config.Config)
+pub struct EngineConfig {
+    @config.Config(key: "source.id", env: "ARTERIA_CDC_SOURCE_ID")
+    pub source_id: str = "siscred"
+    @config.Config(key: "source.kind", env: "ARTERIA_CDC_SOURCE_KIND")
+    pub source_kind: str = "sqlserver"
+    /// ODBC connection string (SQL Server) or MongoDB URI.
+    @config.Config(key: "source.connection", env: "ARTERIA_CDC_SOURCE_URL")
+    pub source_connection: str = ""
+    @config.Config(key: "source.table", env: "ARTERIA_CDC_SOURCE_TABLE")
+    pub source_table: str = "dbo.Orders"
+    @config.Config(key: "source.capture_instance", env: "ARTERIA_CDC_SOURCE_CAPTURE_INSTANCE")
+    pub source_capture_instance: str = "dbo_Orders"
+    @config.Config(key: "source.mongo_database", env: "ARTERIA_CDC_SOURCE_MONGO_DATABASE")
+    pub source_mongo_database: str = "siscred"
+    @config.Config(key: "source.mongo_collection", env: "ARTERIA_CDC_SOURCE_MONGO_COLLECTION")
+    pub source_mongo_collection: str = "orders"
+    @config.Config(key: "source.mongo_full_document")
+    pub source_mongo_full_document: str = "updateLookup"
+    @config.Config(key: "arteria.nodes", env: "ARTERIA_CDC_ARTERIA_NODES")
+    pub arteria_nodes: str = "127.0.0.1:5680"
+    @config.Config(key: "arteria.token", env: "ARTERIA_CDC_ARTERIA_TOKEN")
+    pub arteria_token: Option<std.Redacted<str>> = .None
+    @config.Config(key: "arteria.topic_prefix")
+    pub topic_prefix: str = "cdc"
+    @config.Config(key: "kv.endpoint", env: "ARTERIA_CDC_KV_ENDPOINT")
+    pub kv_endpoint: str = "127.0.0.1:6666"
+    @config.Config(key: "kv.kind", env: "ARTERIA_CDC_KV_KIND")
+    pub kv_kind: str = "resp"
+    @config.Config(key: "kv.s3.endpoint", env: "ARTERIA_CDC_KV_S3_ENDPOINT")
+    pub kv_s3_endpoint: str = "https://s3.amazonaws.com"
+    @config.Config(key: "kv.s3.bucket", env: "ARTERIA_CDC_KV_S3_BUCKET")
+    pub kv_s3_bucket: str = ""
+    @config.Config(key: "kv.s3.region")
+    pub kv_s3_region: str = "us-east-1"
+    @config.Config(key: "kv.s3.access_key", env: "ARTERIA_CDC_KV_S3_ACCESS_KEY")
+    pub kv_s3_access_key: str = ""
+    @config.Config(key: "kv.s3.secret_key", env: "ARTERIA_CDC_KV_S3_SECRET_KEY")
+    pub kv_s3_secret_key: str = ""
+    @config.Config(key: "kv.s3.prefix")
+    pub kv_s3_prefix: str = ""
+    @config.Config(key: "pipeline.inline_max_bytes")
+    pub inline_max_bytes: u64 = 65_536
+    @config.Config(key: "pipeline.blob_ttl_ms")
+    pub blob_ttl_ms: u64 = 2_592_000_000
+    @config.Config(key: "pipeline.chunk_size")
+    pub chunk_size: u64 = 262_144
+    @config.Config(key: "state.dir", env: "ARTERIA_CDC_STATE_DIR")
+    pub state_dir: str = "state"
+    @config.Config(key: "pipeline.max_events")
+    pub max_events: u64 = 256
+    @config.Config(key: "pipeline.max_bytes")
+    pub max_bytes: u64 = 4_194_304
+    @config.Config(key: "pipeline.poll_wait_ms")
+    pub poll_wait_ms: u64 = 1_000
+    @config.Config(key: "backup.interval_ms")
+    pub backup_interval_ms: u64 = 300_000
+    @config.Config(key: "backup.s3_uri")
+    pub backup_s3_uri: str = ""
+}
+
+/// Parses inline TOML text (without environment overlays); used by tests and `check`.
+priv fn from_toml_text(text: str) -> EngineConfig fails { config.Error } {
+    let loader: config.Loader = config.Loader.new().with_toml_str(text, "arteria-cdc.toml")
+    loader.decode<EngineConfig>()?
+}
+
+/// Reads `path`, overlays `ARTERIA_CDC_*` environment variables, and decodes the config.
+pub fn load_config(path: str) -> EngineConfig needs { std.sys.Fs, std.sys.Env } fails { LoadError } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail LoadError.Io(path.clone()),
+        std.Malformed { .. } => fail LoadError.Malformed(path.clone()),
+    }
+    let loader: config.Loader = config.Loader.new()
+        .with_toml_str(text, path)
+        .with_env_keys(ENV_KEYS)
+    let cfg: EngineConfig = try { loader.decode<EngineConfig>()? } catch {
+        e => fail LoadError.Invalid(e),
+    }
+    cfg
+}

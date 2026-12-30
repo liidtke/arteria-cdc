@@ -1,0 +1,405 @@
+/// Pure MongoDB Change Streams normalization: EJSON decoding, keys, ops, errors and plans.
+namespace arteria.cdc.mongodb
+
+/// MongoDB maximum BSON document/change-event size (16 MiB).
+pub const MAX_BSON_BYTES: u64 = 16_777_216
+
+/// MongoDB source configuration.
+@derive(Eq, Show)
+pub struct MongoConfig {
+    pub source_id: str
+    pub uri: str
+    pub database: str
+    pub collection: str
+    /// `updateLookup`, `required`, `whenAvailable`, or `default`.
+    pub full_document: str = "updateLookup"
+    /// Use `startAfter` instead of `resumeAfter` after an `invalidate` event.
+    pub start_after: bool = false
+}
+
+/// Validates MongoDB config strings and watch option choices.
+pub fn validate_config(c: MongoConfig) fails { arteria.cdc.SourceError } {
+    if c.source_id.len() == 0 || c.uri.len() == 0 || c.database.len() == 0 || c.collection.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("MongoDB config has empty required field")
+    }
+    let ok_fd = c.full_document == "updateLookup" || c.full_document == "required" || c.full_document == "whenAvailable" || c.full_document == "default"
+    if !ok_fd {
+        fail arteria.cdc.SourceError.Unsupported("invalid fullDocument watch option")
+    }
+    if c.database.contains("$") || c.collection.contains("$") || c.database.contains(".") {
+        fail arteria.cdc.SourceError.Unsupported("unsafe MongoDB database/collection name")
+    }
+}
+
+/// A normalized change event from a Change Streams cursor (or DBLog-style snapshot).
+@derive(Eq, Show)
+pub struct MongoChange {
+    pub operation_type: str
+    pub db: str
+    pub collection: str
+    pub document_id: Option<arteria.cdc.Value> = .None
+    pub full_document_json: Option<str> = .None
+    pub before_document_json: Option<str> = .None
+    pub update_description_json: Option<str> = .None
+    /// Opaque resume token encoded as canonical JSON of the event `_id`.
+    pub resume_token: str
+    pub operation_time_ms: u64 = 0
+}
+
+/// Normalized MongoDB outcome: a change record, a lifecycle marker, or stream stop.
+@derive(Eq, Show)
+pub enum MongoOutcome {
+    Record(arteria.cdc.ChangeRecord)
+    Lifecycle { kind: str, db: str, collection: str, resume_token: str, operation_time_ms: u64 }
+    Stop { reason: str, resume_token: str, operation_time_ms: u64 }
+}
+
+/// Printable canonical MongoDB key: `<db>.<collection>|_id=<canonical id>`.
+pub fn mongo_key(db: str, collection: str, id: arteria.cdc.Value) -> str {
+    let key = arteria.cdc.canonical_key([arteria.cdc.KeyPart { name: "_id", value: id.clone() }])
+    "${db}.${collection}|${key}"
+}
+
+/// Fixed schema shape for MongoDB change records (lossless document JSON in `document`).
+pub fn mongo_schema() -> Vec<arteria.cdc.ColumnSchema> {
+    [
+        arteria.cdc.ColumnSchema { name: "_id", type_name: "bson", nullable: false, primary_key: true, ordinal: 0 },
+        arteria.cdc.ColumnSchema { name: "document", type_name: "bson_document", nullable: true, primary_key: false, ordinal: 1 },
+    ]
+}
+
+/// Maps a MongoDB operationType to the core `Op`; lifecycle events return `None`.
+pub fn map_operation(op: str) -> Option<arteria.cdc.Op> {
+    if op == "insert" { return .Some(.Create) }
+    if op == "update" || op == "replace" { return .Some(.Update) }
+    if op == "delete" { return .Some(.Delete) }
+    .None
+}
+
+/// Converts a parsed change event into the core record/lifecycle outcome.
+pub fn normalize_change(cfg: MongoConfig, move change: MongoChange) -> MongoOutcome fails { arteria.cdc.SourceError } {
+    let op = change.operation_type.trim()
+    if op == "invalidate" {
+        return MongoOutcome.Stop {
+            reason: "invalidate",
+            resume_token: change.resume_token.clone(),
+            operation_time_ms: change.operation_time_ms,
+        }
+    }
+    if op == "drop" || op == "rename" {
+        return .Lifecycle {
+            kind: op.clone(),
+            db: change.db.clone(),
+            collection: change.collection.clone(),
+            resume_token: change.resume_token.clone(),
+            operation_time_ms: change.operation_time_ms,
+        }
+    }
+    let core_op = map_operation(op) ?? fail arteria.cdc.SourceError.Unsupported("unknown change stream operationType")
+    let db = change.db.clone()
+    let collection = change.collection.clone()
+    let token = change.resume_token.clone()
+    let op_time = change.operation_time_ms
+    let .Some(id) = change.document_id else {
+        fail arteria.cdc.SourceError.Protocol("change event missing documentKey._id")
+    }
+    let key = mongo_key(db, collection, id)
+    let doc_json: Option<str> = match change.full_document_json {
+        .Some(doc) => Option.Some(doc),
+        .None => change.update_description_json,
+    }
+    let doc_value = match doc_json {
+        .Some(text) => arteria.cdc.Value.Document(text),
+        .None => arteria.cdc.Value.Null,
+    }
+    let after: Option<Vec<arteria.cdc.Value>> = if core_op == .Delete {
+        .None
+    } else {
+        .Some([id.clone(), doc_value])
+    }
+    let before: Option<Vec<arteria.cdc.Value>> = match change.before_document_json {
+        .Some(text) => .Some([id.clone(), arteria.cdc.Value.Document(text)]),
+        .None => .None,
+    }
+    MongoOutcome.Record(arteria.cdc.ChangeRecord {
+        source: cfg.source_id.clone(),
+        table: collection,
+        op: core_op,
+        key,
+        position: arteria.cdc.Position.MongoDb {
+            resume_token: token,
+            operation_time_ms: op_time,
+        },
+        schema: mongo_schema(),
+        before,
+        after,
+        ts_ms: op_time,
+    })
+}
+
+priv fn json_bad() -> arteria.cdc.SourceError {
+    arteria.cdc.SourceError.Protocol("invalid MongoDB EJSON")
+}
+
+priv fn encode_json_value(v: std.json.Value) -> str {
+    std.json.Value.encode(v)
+}
+
+priv fn parse_number_value(v: std.json.Value) -> arteria.cdc.Value {
+    if v.as_i64() is .Some(n) { return arteria.cdc.Value.Int(n) }
+    if v.as_u64() is .Some(n) { return arteria.cdc.Value.UInt(n) }
+    if v.as_bool() is .Some(b) { return arteria.cdc.Value.Bool(b) }
+    arteria.cdc.Value.Document(encode_json_value(v))
+}
+
+priv fn format_uuid(hex: str) -> str {
+    if hex.len() != 32 { return hex.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push_byte('-') }
+        out.push_byte(hex.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Converts a relaxed/extended JSON value to a lossless model Value (ObjectId, UUID, numbers,
+/// decimals, dates and binary values preserve their EJSON type).
+pub fn parse_ejson_value(v: std.json.Value) -> arteria.cdc.Value {
+    if v.is_null() { return arteria.cdc.Value.Null }
+    if v.is_bool() { return parse_number_value(v) }
+    if v.is_number() { return parse_number_value(v) }
+    if v.as_str() is .Some(s) { return arteria.cdc.Value.Text(s) }
+    if v.is_object() {
+        if v.get_view(r"$oid") is .Some(oid) && oid.as_str() is .Some(hex) {
+            return arteria.cdc.Value.ObjectId(hex)
+        }
+        if v.get_view(r"$uuid") is .Some(u) && u.as_str() is .Some(text) {
+            return arteria.cdc.Value.Uuid(text)
+        }
+        if v.get_view(r"$numberLong") is .Some(n) && n.as_str() is .Some(text) {
+            let parsed: i64 = try { std.num.parse_i64(text.trim())? } catch {
+                std.Malformed { .. } => return arteria.cdc.Value.Document(encode_json_value(v)),
+                std.Overflow {} => return arteria.cdc.Value.Document(encode_json_value(v)),
+            }
+            return arteria.cdc.Value.Int(parsed)
+        }
+        if v.get_view(r"$numberDecimal") is .Some(d) && d.as_str() is .Some(text) {
+            return arteria.cdc.Value.Decimal(text)
+        }
+        if v.get_view(r"$binary") is .Some(bin) && bin.is_object() {
+            if bin.get_view("base64") is .Some(b64) && b64.as_str() is .Some(text) {
+                let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)
+                match decoded {
+                    .Ok(bytes) => {
+                        let subtype = if bin.get_view("subType") is .Some(st) && st.as_str() is .Some(s) { s } else { "" }
+                        let hex = std.enc.hex_str(bytes)
+                        if subtype == "04" && bytes.len() == 16 {
+                            return arteria.cdc.Value.Uuid(format_uuid(hex))
+                        }
+                        return arteria.cdc.Value.Bytes(hex)
+                    },
+                    .Err(_) => return arteria.cdc.Value.Document(encode_json_value(v)),
+                }
+            }
+        }
+        if v.get_view(r"$date") is .Some(d) {
+            return arteria.cdc.Value.Timestamp(encode_json_value(d))
+        }
+        return arteria.cdc.Value.Document(encode_json_value(v))
+    }
+    arteria.cdc.Value.Document(encode_json_value(v))
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
+}
+
+priv fn timestamp_sec_from_cluster(v: std.json.Value) -> u64 {
+    if v.get_view("clusterTime") is .Some(ct) {
+        if ct.get_view(r"$timestamp") is .Some(ts) {
+            if ts.get_view("t") is .Some(t) && t.as_u64() is .Some(sec) {
+                return sec
+            }
+        }
+    }
+    0
+}
+
+/// Parses a relaxed-EJSON change stream event from libmongoc.
+pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail json_bad(),
+    }
+    if !root.is_object() { fail json_bad() }
+    let op = field_str(root, "operationType") ?? fail json_bad()
+    let ns = root.get_view("ns") ?? fail json_bad()
+    let db = field_str(ns, "db") ?? ""
+    let coll = field_str(ns, "coll") ?? ""
+    let token_val = root.get_view("_id") ?? fail arteria.cdc.SourceError.Protocol("change event missing resume token _id")
+    let resume_token = encode_json_value(token_val)
+    let document_id: Option<arteria.cdc.Value> = if root.get_view("documentKey") is .Some(dk) {
+        if dk.get_view("_id") is .Some(idv) { .Some(parse_ejson_value(idv)) } else { .None }
+    } else { .None }
+    let full_document_json: Option<str> = if root.get_view("fullDocument") is .Some(doc) {
+        .Some(encode_json_value(doc))
+    } else { .None }
+    let before_document_json: Option<str> = if root.get_view("fullDocumentBeforeChange") is .Some(doc) {
+        .Some(encode_json_value(doc))
+    } else { .None }
+    let update_description_json: Option<str> = if root.get_view("updateDescription") is .Some(doc) {
+        .Some(encode_json_value(doc))
+    } else { .None }
+    let op_time_ms = timestamp_sec_from_cluster(root) * 1000
+    MongoChange {
+        operation_type: op,
+        db,
+        collection: coll,
+        document_id,
+        full_document_json,
+        before_document_json,
+        update_description_json,
+        resume_token,
+        operation_time_ms: op_time_ms,
+    }
+}
+
+/// Builds Change Stream watch options JSON (`fullDocument`, resume/start point).
+pub fn watch_options_json(
+    cfg: MongoConfig,
+    resume_token: Option<str>,
+    start_after_token: Option<str>,
+    start_at_operation_time_ms: Option<u64>,
+) -> str fails { arteria.cdc.SourceError } {
+    let out = "{\"fullDocument\":\"${cfg.full_document}\""
+    if resume_token is .Some(tok) {
+        validate_json_token(tok)?
+        out.push(",\"resumeAfter\":")
+        out.push(tok)
+    }
+    if start_after_token is .Some(tok) {
+        validate_json_token(tok)?
+        out.push(",\"startAfter\":")
+        out.push(tok)
+    }
+    if start_at_operation_time_ms is .Some(ms) {
+        out.push(",\"startAtOperationTime\":{\"$$timestamp\":{\"t\":")
+        out.push_u64(ms / 1000)
+        out.push(",\"i\":0}}")
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn validate_json_token(tok: str) fails { arteria.cdc.SourceError } {
+    if tok.len() == 0 { fail arteria.cdc.SourceError.Protocol("empty resume token") }
+    let good = try {
+        let _ = std.json.Value.parse(tok)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !good { fail arteria.cdc.SourceError.Protocol("resume token is not valid JSON") }
+}
+
+/// Builds a snapshot `find` command with `readConcern` majority and optional `atClusterTime`.
+pub fn snapshot_find_command(
+    db: str,
+    collection: str,
+    after_id_json: Option<str>,
+    limit: u64,
+    at_cluster_time_sec: Option<u64>,
+) -> str fails { arteria.cdc.SourceError } {
+    if db.len() == 0 || collection.len() == 0 || limit == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot find requires db/collection and positive limit")
+    }
+    let out = "{\"find\":\"${collection}\",\"filter\":"
+    if after_id_json is .Some(raw) {
+        validate_json_token(raw)?
+        out.push("{\"_id\":{\"$$gt\":")
+        out.push(raw)
+        out.push("}}")
+    } else {
+        out.push("{}")
+    }
+    out.push(",\"sort\":{\"_id\":1},\"limit\":")
+    out.push_u64(limit)
+    out.push(",\"readConcern\":{\"level\":\"majority\"")
+    if at_cluster_time_sec is .Some(sec) {
+        out.push(",\"atClusterTime\":{\"$$timestamp\":{\"t\":")
+        out.push_u64(sec)
+        out.push(",\"i\":0}}")
+    }
+    out.push("}}")
+    out
+}
+
+/// Parses `cursor.firstBatch` documents from a find command reply into JSON strings.
+pub fn parse_find_batch(reply_json: str) -> Vec<str> fails { arteria.cdc.SourceError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(reply_json)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail json_bad(),
+    }
+    let cursor = root.get_view("cursor") ?? fail json_bad()
+    let batch = cursor.get_view("firstBatch") ?? fail json_bad()
+    if !batch.is_array() { fail json_bad() }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while batch.at_view(i) is .Some(doc) {
+        out.push(encode_json_value(doc))
+        i += 1
+    }
+    out
+}
+
+/// Extracts a command-reply operation time (seconds) from `operationTime` or `$clusterTime`.
+pub fn extract_operation_time_sec(reply_json: str) -> u64 {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(reply_json)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return 0,
+    }
+    if root.get_view("operationTime") is .Some(ot) {
+        if ot.get_view(r"$timestamp") is .Some(ts) {
+            if ts.get_view("t") is .Some(t) && t.as_u64() is .Some(sec) {
+                return sec
+            }
+        }
+    }
+    timestamp_sec_from_cluster(root)
+}
+
+/// Maps a MongoDB error code/message to a core `SourceError`.
+pub fn map_error_code(code: u64, message: str) -> arteria.cdc.SourceError {
+    if code == 286 {
+        return .RetentionGap { expected: "resumeToken", available: message.clone() }
+    }
+    if code == 10334 {
+        return .Unsupported("BSONObjectTooLarge: ${message}")
+    }
+    .Io("MongoDB error ${code}: ${message}")
+}
+
+/// Parses `"<code>: <message>"` emitted by the C shim and maps it to `SourceError`.
+pub fn parse_error_text(text: str) -> arteria.cdc.SourceError {
+    let colon = (try text.find(":")).ok() ?? return arteria.cdc.SourceError.Io(text.clone())
+    let code_text = text[0..colon].trim()
+    let parsed = try { std.num.parse_u64(code_text)? } catch {
+        std.Malformed { .. } => return arteria.cdc.SourceError.Io(text.clone()),
+        std.Overflow {} => return arteria.cdc.SourceError.Io(text.clone()),
+    }
+    let msg = text[colon + 1..text.len()].trim()
+    map_error_code(parsed, msg)
+}
+
+/// Fails when an event exceeds MongoDB's 16 MiB BSON limit.
+pub fn validate_change_size(bytes: u64) fails { arteria.cdc.SourceError } {
+    if bytes > MAX_BSON_BYTES {
+        fail arteria.cdc.SourceError.Unsupported("BSONObjectTooLarge: change event exceeds 16 MiB")
+    }
+}

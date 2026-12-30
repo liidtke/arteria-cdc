@@ -424,3 +424,9 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+## Blood
+.blood/
+artifacts/
+state/
+/arteria-cdc

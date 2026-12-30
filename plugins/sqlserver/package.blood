@@ -1,0 +1,24 @@
+/// SQL Server CDC source plugin (`namespace arteria.cdc.sqlserver`): pure CT pairing, retention,
+/// query builders and a thin isolated ODBC FFI boundary (`sqlserver_shim.c`) for
+/// unixODBC + Microsoft msodbcsql18 / FreeTDS.
+Package {
+    name: "arteria.cdc.sqlserver"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "arteria.cdc.core", source: .Path { path: "../../core" }, caps: [] },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_cdc_sqlserver_open",
+            "blood_cdc_sqlserver_close",
+            "blood_cdc_sqlserver_query",
+        ]
+        linux: Link {
+            c_sources: ["sqlserver_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["dl"]
+        }
+    }
+    caps: []
+    test_caps: []
+}

@@ -1,0 +1,14 @@
+/// KV backend adapters implementing the core checkpoint/blob operations (`namespace arteria.cdc.kv`):
+/// RESP via `pkg/redis` (Kvrocks/Garnet/Valkey), embedded `pkg/kv`, and S3/HTTP (Stage 4).
+Package {
+    name: "arteria.cdc.kv"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "arteria.cdc.core", source: .Path { path: "../core" }, caps: [] },
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "kv", source: .Blood, caps: [.Fs] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Clock]
+}

@@ -1,0 +1,100 @@
+/// Capability service and layers for engine KV commands (status, rewind, blobd, snapshot state).
+/// Each layer opens a short-lived store per operation so the service stays stateless and works
+/// with RespKv (Kvrocks/Garnet/Valkey), EmbeddedKv (`pkg/kv`) and S3Kv.
+namespace arteria.cdc.main
+
+/// Checkpoint/lease/blob operations used by engine commands.
+pub service KvBackend {
+    fn put_if_absent(key: str, value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError }
+    fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError }
+    fn delete(key: str) -> bool fails { arteria.cdc.KvError }
+    fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError }
+    fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError }
+}
+
+/// RESP / Kvrocks / Garnet / Valkey backend layer (`kv.kind = "resp"`).
+pub layer Resp(move urls: Vec<str>): KvBackend needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn put_if_absent(key: str, value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.RespKv.open(urls.clone())?
+        defer store.close()
+        store.put_if_absent(key, value, ttl_ms)?
+    }
+    fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.RespKv.open(urls.clone())?
+        defer store.close()
+        store.get(key)?
+    }
+    fn delete(key: str) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.RespKv.open(urls.clone())?
+        defer store.close()
+        store.delete(key)?
+    }
+    fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.RespKv.open(urls.clone())?
+        defer store.close()
+        store.cas(key, expected, new_value, ttl_ms)?
+    }
+    fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.RespKv.open(urls.clone())?
+        defer store.close()
+        store.renew_lease(key, owner, ttl_ms)?
+    }
+}
+
+/// Embedded `pkg/kv` backend layer (`kv.kind = "embedded"`).
+pub layer Embedded(move dir: str): KvBackend needs { std.sys.Fs, std.sys.Clock } {
+    fn put_if_absent(key: str, value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.EmbeddedKv.open(dir)?
+        defer arteria.cdc.kv.EmbeddedKv.close_quiet(move store)
+        store.put_if_absent(key, value, ttl_ms)?
+    }
+    fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.EmbeddedKv.open(dir)?
+        defer arteria.cdc.kv.EmbeddedKv.close_quiet(move store)
+        store.get(key)?
+    }
+    fn delete(key: str) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.EmbeddedKv.open(dir)?
+        defer arteria.cdc.kv.EmbeddedKv.close_quiet(move store)
+        store.delete(key)?
+    }
+    fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.EmbeddedKv.open(dir)?
+        defer arteria.cdc.kv.EmbeddedKv.close_quiet(move store)
+        store.cas(key, expected, new_value, ttl_ms)?
+    }
+    fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.EmbeddedKv.open(dir)?
+        defer arteria.cdc.kv.EmbeddedKv.close_quiet(move store)
+        store.renew_lease(key, owner, ttl_ms)?
+    }
+}
+
+/// S3/MinIO/Garage backend layer (`kv.kind = "s3"`).
+pub layer S3(move config: arteria.cdc.kv.S3Config): KvBackend needs { http.Client, std.sys.Clock } {
+    fn put_if_absent(key: str, value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.S3Kv.open(config)?
+        defer store.close()
+        store.put_if_absent(key, value, ttl_ms)?
+    }
+    fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.S3Kv.open(config)?
+        defer store.close()
+        store.get(key)?
+    }
+    fn delete(key: str) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.S3Kv.open(config)?
+        defer store.close()
+        store.delete(key)?
+    }
+    fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.S3Kv.open(config)?
+        defer store.close()
+        store.cas(key, expected, new_value, ttl_ms)?
+    }
+    fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        let store = arteria.cdc.kv.S3Kv.open(config)?
+        defer store.close()
+        store.renew_lease(key, owner, ttl_ms)?
+    }
+}

@@ -1,0 +1,218 @@
+/// Embedded KV adapter over Blood `pkg/kv` (local LSM + WiscKey blobs) for checkpoints, leases
+/// and the optional `blobd` backend. TTL is implemented with an internal expiry sidecar key so
+/// values stay raw bytes on disk and in the public API.
+namespace arteria.cdc.kv
+
+priv fn map_kv_error(e: kv.Error) -> arteria.cdc.KvError {
+    match e {
+        kv.Error.Io => .Io("embedded kv I/O failure"),
+        kv.Error.CommitUnknown => .Io("embedded kv commit outcome unknown"),
+        kv.Error.Corrupt => .Io("embedded kv corrupt"),
+        kv.Error.Locked => .Unavailable,
+        kv.Error.Poisoned => .Unavailable,
+        kv.Error.Exhausted => .Unavailable,
+        kv.Error.KeyTooLarge => .Invalid("key too large"),
+        kv.Error.InvalidOption => .Invalid("invalid KV option"),
+        kv.Error.KeyOutOfOrder => .Invalid("key out of order"),
+        kv.Error.NotFound => .Invalid("not found"),
+        kv.Error.Usage => .Invalid("KV usage error"),
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn expiry_key(key: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(key.len() + 5)
+    out.push_bytes(b"\x00exp:")
+    out.push_bytes(std.bytes.of_str(key))
+    out.into_vec()
+}
+
+priv fn expiry_text(ttl_ms: u64, now: u64) -> str {
+    let s = ""
+    s.push_u64(now.saturating_add(ttl_ms))
+    s
+}
+
+/// Linear embedded KV handle owning one `pkg/kv` directory lock.
+pub linear struct EmbeddedKv {
+    priv db: kv.KvDb,
+}
+
+/// Opens or creates an embedded KV directory.
+pub fn EmbeddedKv.open(dir: str) -> EmbeddedKv needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let db: kv.KvDb = try { kv.KvDb.open(dir)? } catch {
+        e => fail map_kv_error(e),
+    }
+    EmbeddedKv { db }
+}
+
+/// Opens with an explicit `pkg/kv` configuration (durability, blob threshold, compaction).
+pub fn EmbeddedKv.open_with(dir: str, config: kv.Config) -> EmbeddedKv needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let db: kv.KvDb = try { kv.KvDb.open_with(dir, config)? } catch {
+        e => fail map_kv_error(e),
+    }
+    EmbeddedKv { db }
+}
+
+priv fn live_value(mut s: EmbeddedKv, key: str, now: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let key_bytes = std.bytes.of_str(key)
+    let exp_bytes = expiry_key(key)
+    let found: Option<Vec<u8>> = try { s.db.get(key_bytes.view_of())? } catch {
+        e => fail map_kv_error(e),
+    }
+    let .Some(value) = found else {
+        return .None
+    }
+    let exp_found: Option<Vec<u8>> = try { s.db.get(exp_bytes.view_of())? } catch {
+        e => fail map_kv_error(e),
+    }
+    if exp_found is .Some(exp_raw) {
+        let text = match try std.bytes.to_str(exp_raw) {
+            .Ok(t) => t,
+            .Err(_) => fail arteria.cdc.KvError.Invalid("embedded expiry metadata is not UTF-8"),
+        }
+        let expiry: u64 = try { std.num.parse_u64(text.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.KvError.Invalid("invalid embedded expiry metadata"),
+            std.Overflow {} => fail arteria.cdc.KvError.Invalid("embedded expiry overflow"),
+        }
+        if expiry <= now {
+            try { s.db.delete(key_bytes.view_of())?; s.db.delete(exp_bytes.view_of())? } catch {
+                e => fail map_kv_error(e),
+            }
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+priv fn store_value(mut s: EmbeddedKv, key: str, value: [u8], ttl_ms: u64, now: u64) needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let key_bytes = std.bytes.of_str(key)
+    let exp_bytes = expiry_key(key)
+    if ttl_ms > 0 {
+        let exp = expiry_text(ttl_ms, now)
+        let exp_vec = std.bytes.of_str(exp)
+        try { s.db.put(exp_bytes.view_of(), exp_vec.view_of())? } catch {
+            e => fail map_kv_error(e),
+        }
+    } else {
+        try { s.db.delete(exp_bytes.view_of())? } catch {
+            e => fail map_kv_error(e),
+        }
+    }
+    try { s.db.put(key_bytes.view_of(), value)? } catch {
+        e => fail map_kv_error(e),
+    }
+}
+
+/// Atomic put-if-absent (single-writer directory lock + expiry check).
+pub fn EmbeddedKv.put_if_absent(mut s: EmbeddedKv, key: str, value: [u8], ttl_ms: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let now = now_ms()
+    if live_value(mut s, key, now)? is .Some(_) {
+        return false
+    }
+    store_value(mut s, key, value, ttl_ms, now)?
+    true
+}
+
+/// Reads a live value, lazily deleting expired values.
+pub fn EmbeddedKv.get(mut s: EmbeddedKv, key: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let now = now_ms()
+    live_value(mut s, key, now)?
+}
+
+/// Deletes a key and its expiry metadata.
+pub fn EmbeddedKv.delete(mut s: EmbeddedKv, key: str) -> bool
+    needs { std.sys.Fs } fails { arteria.cdc.KvError }
+{
+    let key_bytes = std.bytes.of_str(key)
+    let exp_bytes = expiry_key(key)
+    let existed: bool = try {
+        let old = s.db.get(key_bytes.view_of())?
+        old is .Some(_)
+    } catch {
+        e => fail map_kv_error(e),
+    }
+    try {
+        s.db.delete(key_bytes.view_of())?
+        s.db.delete(exp_bytes.view_of())?
+    } catch {
+        e => fail map_kv_error(e),
+    }
+    existed
+}
+
+/// Atomic compare-and-swap against the live value.
+pub fn EmbeddedKv.cas(mut s: EmbeddedKv, key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let now = now_ms()
+    let current = live_value(mut s, key, now)?
+    let matches: bool = match current {
+        .Some(actual) => match expected {
+            .Some(want) => std.bytes.eq(actual, want),
+            .None => false,
+        },
+        .None => expected is .None,
+    }
+    if !matches {
+        return false
+    }
+    store_value(mut s, key, new_value, ttl_ms, now)?
+    true
+}
+
+/// Renews a lease key only when the current value equals `owner`.
+pub fn EmbeddedKv.renew_lease(mut s: EmbeddedKv, key: str, owner: str, ttl_ms: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let now = now_ms()
+    let current = live_value(mut s, key, now)?
+    let .Some(value) = current else {
+        return false
+    }
+    if !std.bytes.eq(value, std.bytes.of_str(owner)) {
+        return false
+    }
+    let exp_bytes = expiry_key(key)
+    if ttl_ms > 0 {
+        let exp = expiry_text(ttl_ms, now)
+        let exp_vec = std.bytes.of_str(exp)
+        try { s.db.put(exp_bytes.view_of(), exp_vec.view_of())? } catch {
+            e => fail map_kv_error(e),
+        }
+    }
+    true
+}
+
+/// Flushes the embedded LSM to durable SSTs/WAL state.
+pub fn EmbeddedKv.flush(mut s: EmbeddedKv) needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    try { s.db.flush()? } catch {
+        e => fail map_kv_error(e),
+    }
+}
+
+/// Closes the embedded database and releases its directory lock.
+pub fn EmbeddedKv.close(move s: EmbeddedKv) needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let EmbeddedKv { db } = move s
+    match try db.close() {
+        .Ok(_) => (),
+        .Err(e) => fail map_kv_error(e),
+    }
+}
+
+/// Closes the embedded database, swallowing close errors for cleanup/defer paths.
+pub fn EmbeddedKv.close_quiet(move s: EmbeddedKv) needs { std.sys.Fs } {
+    let EmbeddedKv { db } = move s
+    match try db.close() {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}

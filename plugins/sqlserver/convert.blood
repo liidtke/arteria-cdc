@@ -1,0 +1,102 @@
+/// Converts ODBC metadata/result sets into SQL Server plugin domain structs.
+namespace arteria.cdc.sqlserver
+
+/// Parses `cdc.change_tables` rows into `CaptureInstance` values.
+pub fn parse_capture_instances(rs: ResultSet) -> Vec<CaptureInstance> fails { arteria.cdc.SourceError } {
+    let out = Vec.with_capacity<CaptureInstance>(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.len() < 3 {
+            fail arteria.cdc.SourceError.Protocol("capture instance row has fewer than 3 columns")
+        }
+        let .Some(name_cell) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture_instance") }
+        let .Some(lsn_cell) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture start_lsn") }
+        let .Some(table_cell) = row[2].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture source_table") }
+        out.push(CaptureInstance {
+            name: name_cell,
+            source_table: table_cell,
+            start_lsn: normalize_lsn(lsn_cell)?,
+        })
+    }
+    out
+}
+
+/// Builds a `TableLayout` from column-name/type and primary-key metadata result sets.
+pub fn layout_from_metadata(
+    source: str,
+    table: str,
+    capture_instance: str,
+    columns_rs: ResultSet,
+    pk_rs: ResultSet,
+) -> TableLayout fails { arteria.cdc.SourceError } {
+    let pk_names = Vec.with_capacity<str>(pk_rs.rows.len())
+    for i in 0..pk_rs.rows.len() {
+        let row = pk_rs.rows[i]
+        if row.len() < 1 { fail arteria.cdc.SourceError.Protocol("empty primary key row") }
+        let .Some(name) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL primary key column") }
+        pk_names.push(name)
+    }
+    let columns = Vec.with_capacity<arteria.cdc.ColumnSchema>(columns_rs.rows.len())
+    for i in 0..columns_rs.rows.len() {
+        let row = columns_rs.rows[i]
+        if row.len() < 2 { fail arteria.cdc.SourceError.Protocol("column metadata row has fewer than 2 columns") }
+        let .Some(name) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL column name") }
+        let .Some(type_name) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL column type") }
+        let is_pk: bool = pk_names.contains(name)
+        columns.push(arteria.cdc.ColumnSchema {
+            name,
+            type_name,
+            nullable: true,
+            primary_key: is_pk,
+            ordinal: i.to_u32(),
+        })
+    }
+    let layout = TableLayout { source: source.clone(), table: table.clone(), capture_instance: capture_instance.clone(), columns }
+    TableLayout.validate(layout)?
+    layout
+}
+
+/// Converts raw CT rows (first 3 columns LSN, seqval, operation; then data columns) into `CtRow`.
+pub fn rows_to_ct_rows(layout: TableLayout, rs: ResultSet) -> Vec<CtRow> fails { arteria.cdc.SourceError } {
+    let expected = 3 + layout.columns.len()
+    let out = Vec.with_capacity<CtRow>(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.len() < expected {
+            fail arteria.cdc.SourceError.Protocol("CT row has fewer columns than schema")
+        }
+        let .Some(lsn_cell) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL __$$start_lsn") }
+        let .Some(seq_cell) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL __$$seqval") }
+        let .Some(op_cell) = row[2].clone() else { fail arteria.cdc.SourceError.Protocol("NULL __$$operation") }
+        let lsn = normalize_lsn(lsn_cell)?
+        let seqval = normalize_seqval(seq_cell)?
+        let op = try { std.num.parse_u8(op_cell.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid __$$operation"),
+            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("__$$operation overflow"),
+        }
+        let values = Vec.with_capacity<arteria.cdc.Value>(layout.columns.len())
+        for c in 0..layout.columns.len() {
+            let cell = row[3 + c].clone()
+            values.push(parse_value(layout.columns[c].type_name, cell)?)
+        }
+        out.push(CtRow { start_lsn: lsn, seqval, operation: op, values })
+    }
+    out
+}
+
+/// Extracts a non-null single scalar from `rs`, failing on empty/NULL.
+pub fn require_scalar(rs: ResultSet, what: str) -> str fails { arteria.cdc.SourceError } {
+    if rs.rows.len() == 0 || rs.rows[0].len() == 0 {
+        fail arteria.cdc.SourceError.Protocol("empty result for ${what}")
+    }
+    let .Some(cell) = rs.rows[0][0].clone() else {
+        fail arteria.cdc.SourceError.Protocol("NULL result for ${what}")
+    }
+    cell
+}
+
+/// Extracts an optional nullable single scalar from `rs`.
+pub fn optional_scalar(rs: ResultSet) -> Option<str> {
+    if rs.rows.len() == 0 || rs.rows[0].len() == 0 { return .None }
+    return rs.rows[0][0].clone()
+}

@@ -1,0 +1,16 @@
+/// `arteria-cdc` engine: CLI/daemon wiring, config, metrics, live pipeline, backup/rewind
+/// planning and cost estimates (`namespace arteria.cdc.main`).
+Package {
+    name: "arteria.cdc.main"
+    version: "0.1.0"
+    entry: "arteria.cdc.main.main"
+    deps: [
+        Dep { name: "arteria.cdc.core", source: .Path { path: "../core" }, caps: [] },
+        Dep { name: "arteria.cdc.kv", source: .Path { path: "../kv" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] },
+        Dep { name: "metrics", source: .Blood, caps: [] },
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+}

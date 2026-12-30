@@ -1,0 +1,251 @@
+/// Pure SQL Server CDC and snapshot SQL builders with identifier/literal validation.
+namespace arteria.cdc.sqlserver
+
+/// Returns whether `name` is a safe unquoted SQL identifier (`[A-Za-z0-9_]+`).
+pub fn validate_identifier(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Quotes one validated identifier as `[name]` (doubling `]` defensively).
+pub fn quote_identifier(name: str) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(name) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe SQL Server identifier")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == ']' { out.push_str("]]") } else { out.push_byte(b) }
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+/// Quotes a one-to-three-part qualified object name (`schema.table` or `schema.table.column`).
+pub fn quote_qualified(name: str) -> str fails { arteria.cdc.SourceError } {
+    let parts = name.split(".")
+    if parts.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("empty qualified SQL name")
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('.') }
+        out.push(quote_identifier(parts[i])?)
+    }
+    out
+}
+
+/// `sys.fn_cdc_get_max_lsn()` as a 0x-prefixed hex string.
+pub fn max_lsn_sql() -> str {
+    "SELECT CONVERT(varchar(42), sys.fn_cdc_get_max_lsn(), 1)"
+}
+
+/// `sys.fn_cdc_get_min_lsn(N'<capture_instance>')` as a 0x-prefixed hex string.
+pub fn min_lsn_sql(capture_instance: str) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
+    }
+    "SELECT CONVERT(varchar(42), sys.fn_cdc_get_min_lsn(N'${capture_instance}'), 1)"
+}
+
+/// Lists capture instances and their source tables (`capture_instance`, `start_lsn`, `table`).
+pub fn change_tables_sql() -> str {
+    "SELECT ct.capture_instance, CONVERT(varchar(42), ct.start_lsn, 1) AS start_lsn, OBJECT_SCHEMA_NAME(ct.source_object_id) + N'.' + OBJECT_NAME(ct.source_object_id) AS source_table FROM cdc.change_tables AS ct ORDER BY ct.start_lsn, ct.capture_instance"
+}
+
+/// Lists captured user columns (name, type name) from the change table in ordinal order.
+pub fn capture_columns_sql(capture_instance: str) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
+    }
+    "SELECT c.name, t.name FROM sys.columns AS c JOIN sys.types AS t ON c.user_type_id = t.user_type_id WHERE c.object_id = OBJECT_ID(N'cdc.${capture_instance}_CT') AND LEFT(c.name, 3) <> N'__$$$' ORDER BY c.column_id"
+}
+
+/// Lists source-table primary key columns in key order.
+pub fn primary_key_sql(capture_instance: str) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
+    }
+    "SELECT c.name FROM cdc.change_tables AS ct JOIN sys.indexes AS i ON i.object_id = ct.source_object_id AND i.is_primary_key = 1 JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id JOIN sys.columns AS c ON c.object_id = i.object_id AND c.column_id = ic.column_id WHERE ct.capture_instance = N'${capture_instance}' ORDER BY ic.key_ordinal"
+}
+
+/// `snapshot_isolation_state` query for the current database (`1` means ON).
+pub fn snapshot_isolation_sql() -> str {
+    "SELECT snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()"
+}
+
+/// True when SQL Server reports `ALLOW_SNAPSHOT_ISOLATION` enabled for the current database.
+pub fn snapshot_isolation_enabled(state: u64) -> bool {
+    state == 1
+}
+
+/// Builds the ordered CT poll query starting strictly after `from`, capped at `max_rows` and
+/// `max_lsn`. A cursor left on a `3` before-image includes the matching `4` at the same
+/// `(start_lsn, seqval)`.
+pub fn poll_changes_sql(
+    capture_instance: str,
+    columns: [str],
+    from: CtCursor,
+    max_lsn: str,
+    max_rows: u64,
+) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
+    }
+    if columns.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("poll requires captured columns")
+    }
+    if max_rows == 0 {
+        fail arteria.cdc.SourceError.Unsupported("poll max_rows must be positive")
+    }
+    let from_lsn = normalize_lsn(from.lsn)?
+    let from_seq = normalize_seqval(from.seqval)?
+    let upper = normalize_lsn(max_lsn)?
+    let out = "SELECT TOP ("
+    out.push_u64(max_rows)
+    out.push(") CONVERT(varchar(42), __$$start_lsn, 1), CONVERT(varchar(42), __$$seqval, 1), __$$operation")
+    for i in 0..columns.len() {
+        out.push_byte(',')
+        out.push(quote_identifier(columns[i])?)
+    }
+    out.push(" FROM cdc.")
+    out.push(quote_identifier("${capture_instance}_CT")?)
+    out.push(" WHERE __$$start_lsn <= 0x")
+    out.push(upper)
+    out.push(" AND (__$$start_lsn > 0x")
+    out.push(from_lsn)
+    out.push(" OR (__$$start_lsn = 0x")
+    out.push(from_lsn)
+    out.push(" AND __$$seqval > 0x")
+    out.push(from_seq)
+    out.push(") OR (__$$start_lsn = 0x")
+    out.push(from_lsn)
+    out.push(" AND __$$seqval = 0x")
+    out.push(from_seq)
+    out.push(" AND __$$operation > ")
+    out.push_u64(from.operation.to_u64())
+    out.push(")) ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    out
+}
+
+priv fn quote_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("N'")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' { out.push_str("''") } else { out.push_byte(b) }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? ""
+}
+
+priv fn valid_decimal_text(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == 'e' || b == 'E'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_hex_text(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Renders one model Value as a validated T-SQL literal for snapshot keyset predicates.
+pub fn sql_value_literal(v: arteria.cdc.Value) -> str fails { arteria.cdc.SourceError } {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "1" } else { "0" },
+        .Int(n) => {
+            let out = ""
+            out.push_i64(n)
+            out
+        },
+        .UInt(n) => {
+            let out = ""
+            out.push_u64(n)
+            out
+        },
+        .Decimal(s) => {
+            if !valid_decimal_text(s) { fail arteria.cdc.SourceError.Protocol("invalid decimal literal") }
+            s.clone()
+        },
+        .Timestamp(s) => quote_string(s),
+        .Uuid(s) => quote_string(s),
+        .ObjectId(s) => quote_string(s),
+        .Bytes(hex) => {
+            if !valid_hex_text(hex) { fail arteria.cdc.SourceError.Protocol("invalid binary hex literal") }
+            "0x${hex}"
+        },
+        .Text(s) => quote_string(s),
+        .Document(s) => quote_string(s),
+        .ToastUnchanged => fail arteria.cdc.SourceError.Unsupported("cannot snapshot an unchanged TOAST sentinel"),
+    }
+}
+
+/// Builds a consistent-snapshot keyset page over `table`, ordered by primary key.
+pub fn snapshot_page_sql(
+    table: str,
+    columns: [str],
+    pk_columns: [str],
+    after_values: [arteria.cdc.Value],
+    max_rows: u64,
+) -> str fails { arteria.cdc.SourceError } {
+    if columns.len() == 0 || pk_columns.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot requires columns and primary key columns")
+    }
+    if max_rows == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
+    }
+    if after_values.len() != 0 && after_values.len() != pk_columns.len() {
+        fail arteria.cdc.SourceError.Protocol("snapshot cursor width does not match primary key")
+    }
+    let out = "SELECT TOP ("
+    out.push_u64(max_rows)
+    out.push(") ")
+    for i in 0..columns.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push(quote_identifier(columns[i])?)
+    }
+    out.push(" FROM ")
+    out.push(quote_qualified(table)?)
+    if after_values.len() > 0 {
+        out.push(" WHERE (")
+        for i in 0..pk_columns.len() {
+            if i > 0 { out.push(" OR ") }
+            out.push_byte('(')
+            for j in 0..i {
+                if j > 0 { out.push(" AND ") }
+                out.push(quote_identifier(pk_columns[j])?)
+                out.push(" = ")
+                out.push(sql_value_literal(after_values[j])?)
+            }
+            if i > 0 { out.push(" AND ") }
+            out.push(quote_identifier(pk_columns[i])?)
+            out.push(" > ")
+            out.push(sql_value_literal(after_values[i])?)
+            out.push_byte(')')
+        }
+        out.push(")")
+    }
+    out.push(" ORDER BY ")
+    for i in 0..pk_columns.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push(quote_identifier(pk_columns[i])?)
+    }
+    out
+}

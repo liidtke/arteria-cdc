@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="Arteria.Cdc.Client/Arteria.Cdc.Client.csproj" />
+  <Project Path="Arteria.Cdc.Wolverine/Arteria.Cdc.Wolverine.csproj" />
+  <Project Path="Arteria.Cdc.Tests/Arteria.Cdc.Tests.csproj" />
+</Solution>

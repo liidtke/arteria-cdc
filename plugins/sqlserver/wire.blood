@@ -1,0 +1,156 @@
+/// Decoding of the ODBC shim's `CDC1` result-set wire format and cell-to-Value conversion.
+namespace arteria.cdc.sqlserver
+
+
+/// One decoded ODBC result set. Cell `None` means SQL NULL; text is already hex for binary columns.
+pub struct ResultSet {
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<Option<str>>>
+}
+
+/// Decodes the `CDC1` binary result produced by `sqlserver_shim.c`.
+pub fn decode_result(bytes: [u8]) -> ResultSet fails { arteria.cdc.SourceError } {
+    if bytes.len() < 12 {
+        fail arteria.cdc.SourceError.Protocol("ODBC result shorter than header")
+    }
+    if bytes[0] != 'C' || bytes[1] != 'D' || bytes[2] != 'C' || bytes[3] != '1' {
+        fail arteria.cdc.SourceError.Protocol("bad ODBC result magic")
+    }
+    if bytes[4] != 1 {
+        fail arteria.cdc.SourceError.Protocol("unsupported ODBC result version")
+    }
+    let col_count = read_u16(bytes, 6)?.to_u64()
+    let row_count = read_u32(bytes, 8)?.to_u64()
+    let at: u64 = 12
+    let columns = Vec.with_capacity<str>(col_count)
+    for _i in 0..col_count {
+        let len = read_u16(bytes, at)?.to_u64()
+        at += 2
+        if at + len > bytes.len() {
+            fail arteria.cdc.SourceError.Protocol("truncated ODBC column name")
+        }
+        columns.push(text_of(bytes[at..at + len])?)
+        at += len
+    }
+    let rows = Vec.with_capacity<Vec<Option<str>>>(row_count)
+    for _r in 0..row_count {
+        let row = Vec.with_capacity<Option<str>>(col_count)
+        for _c in 0..col_count {
+            let len = read_u32(bytes, at)?
+            at += 4
+            if len == 0xffff_ffff {
+                row.push(.None)
+            } else {
+                if at + len.to_u64() > bytes.len() {
+                    fail arteria.cdc.SourceError.Protocol("truncated ODBC cell")
+                }
+                let cell = text_of(bytes[at..at + len.to_u64()])?
+                row.push(.Some(cell))
+                at += len.to_u64()
+            }
+        }
+        rows.push(row)
+    }
+    ResultSet { columns, rows }
+}
+
+priv fn read_u16(bytes: [u8], at: u64) -> u16 fails { arteria.cdc.SourceError } {
+    if at + 2 > bytes.len() { fail arteria.cdc.SourceError.Protocol("truncated ODBC result") }
+    ((bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()).to_u16()
+}
+
+priv fn read_u32(bytes: [u8], at: u64) -> u32 fails { arteria.cdc.SourceError } {
+    if at + 4 > bytes.len() { fail arteria.cdc.SourceError.Protocol("truncated ODBC result") }
+    let v = (bytes[at].to_u64() << 24) | (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+    v.to_u32()
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { arteria.cdc.SourceError } {
+    match try std.bytes.to_str(bytes) {
+        .Ok(s) => s,
+        .Err(_) => fail arteria.cdc.SourceError.Protocol("ODBC cell is not valid UTF-8"),
+    }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        let al: u8 = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let bl: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+/// Parses a text cell into a model arteria.cdc.Value according to the SQL Server type name.
+pub fn parse_value(type_name: str, cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
+    let .Some(view) = cell else {
+        return arteria.cdc.Value.Null
+    }
+    let raw: str = view.clone()
+    let t = type_name.trim()
+    if t.is_empty() {
+        return arteria.cdc.Value.Text(raw)
+    }
+    if starts_with_ci(t, "bit") {
+        let v = if raw == "1" || raw == "true" || raw == "TRUE" { true } else if raw == "0" || raw == "false" || raw == "FALSE" { false } else { fail arteria.cdc.SourceError.Protocol("invalid bit cell") }
+        return arteria.cdc.Value.Bool(v)
+    }
+    if starts_with_ci(t, "bigint") || starts_with_ci(t, "int") || starts_with_ci(t, "smallint") || starts_with_ci(t, "tinyint") {
+        let n: i64 = try { std.num.parse_i64(raw.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid integer cell"),
+            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("integer cell overflow"),
+        }
+        return arteria.cdc.Value.Int(n)
+    }
+    if starts_with_ci(t, "decimal") || starts_with_ci(t, "numeric") || starts_with_ci(t, "money") || starts_with_ci(t, "smallmoney") {
+        return arteria.cdc.Value.Decimal(raw)
+    }
+    if starts_with_ci(t, "datetime") || starts_with_ci(t, "smalldatetime") || starts_with_ci(t, "date") || starts_with_ci(t, "time") {
+        return arteria.cdc.Value.Timestamp(raw)
+    }
+    if starts_with_ci(t, "uniqueidentifier") {
+        return arteria.cdc.Value.Uuid(raw)
+    }
+    if starts_with_ci(t, "binary") || starts_with_ci(t, "varbinary") || starts_with_ci(t, "image") || starts_with_ci(t, "rowversion") || starts_with_ci(t, "timestamp") {
+        return arteria.cdc.Value.Bytes(normalize_hex(raw))
+    }
+    if starts_with_ci(t, "xml") || starts_with_ci(t, "json") {
+        return arteria.cdc.Value.Document(raw)
+    }
+    if starts_with_ci(t, "char") || starts_with_ci(t, "varchar") || starts_with_ci(t, "nchar") || starts_with_ci(t, "nvarchar") || starts_with_ci(t, "text") || starts_with_ci(t, "ntext") || starts_with_ci(t, "sysname") {
+        return arteria.cdc.Value.Text(raw)
+    }
+    arteria.cdc.Value.Text(raw)
+}
+
+priv fn normalize_hex(raw: str) -> str {
+    let t = raw.trim()
+    let body: view str = if t.starts_with("0x") || t.starts_with("0X") { t[2..] } else { t }
+    let out = std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        let c: u8 = if b >= 'A' && b <= 'F' { b + 32 } else { b }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+/// Extracts the first scalar string (or NULL) from a one-row/one-column result set.
+pub fn scalar_cell(rs: ResultSet, row: u64, col: u64) -> Option<Option<str>> {
+    if row >= rs.rows.len() { return .None }
+    let r = rs.rows[row]
+    if col >= r.len() { return .None }
+    .Some(r[col].clone())
+}
+
+/// Fails when a result set is not a single non-null cell.
+pub fn required_scalar(rs: ResultSet, what: str) -> str fails { arteria.cdc.SourceError } {
+    let cell = scalar_cell(rs, 0, 0) ?? fail arteria.cdc.SourceError.Protocol("empty result for ${what}")
+    match cell {
+        .Some(s) => s,
+        .None => fail arteria.cdc.SourceError.Protocol("NULL result for ${what}"),
+    }
+}

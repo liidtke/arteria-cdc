@@ -1,0 +1,131 @@
+/// SQL Server retention-gap checks and capture-instance rotation selection.
+namespace arteria.cdc.sqlserver
+
+/// One row from `cdc.change_tables` for a source table.
+@derive(Eq, Show)
+pub struct CaptureInstance {
+    pub name: str
+    pub source_table: str
+    pub start_lsn: str
+}
+
+/// Selected capture instance plus rotation metadata.
+@derive(Eq, Show)
+pub struct CaptureSelection {
+    pub instance: str
+    /// Previous active instance that was replaced because it disappeared.
+    pub rotated_from: Option<str> = .None
+    /// Newer capture instance already present for a DDL rotation.
+    pub pending_rotation: Option<str> = .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn same_table(a: str, b: str) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}
+
+/// Fails with `RetentionGap` when `checkpoint_lsn < min_lsn` or `min_lsn` is NULL.
+pub fn check_retention(checkpoint_lsn: str, min_lsn: Option<str>) -> () fails { arteria.cdc.SourceError } {
+    let checkpoint = normalize_lsn(checkpoint_lsn)?
+    let .Some(min_raw) = min_lsn else {
+        fail arteria.cdc.SourceError.RetentionGap { expected: checkpoint.clone(), available: "null" }
+    }
+    let min = normalize_lsn(min_raw)?
+    if !lsn_at_least(checkpoint, min) {
+        fail arteria.cdc.SourceError.RetentionGap { expected: checkpoint, available: min }
+    }
+}
+
+/// Chooses the capture instance covering `checkpoint_lsn`, reporting a displaced active
+/// instance (`rotated_from`) or a newer instance prepared by a DDL rotation (`pending_rotation`).
+pub fn select_capture_instance(
+    move instances: Vec<CaptureInstance>,
+    source_table: str,
+    active: Option<str>,
+    checkpoint_lsn: str,
+) -> CaptureSelection fails { arteria.cdc.SourceError } {
+    let checkpoint = normalize_lsn(checkpoint_lsn)?
+    let matching = Vec.with_capacity<CaptureInstance>(instances.len())
+    for inst in move instances {
+        if same_table(inst.source_table, source_table) {
+            matching.push(inst)
+        }
+    }
+    if matching.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("no capture instance for source table")
+    }
+    let active_index: Option<u64> = if active is .Some(name) {
+        let found: Option<u64> = .None
+        for i in 0..matching.len() {
+            if matching[i].name == name { found = .Some(i); break }
+        }
+        found
+    } else { .None }
+
+    if active_index is .Some(ai) {
+        let chosen = matching[ai]
+        let newer: Option<str> = .None
+        for i in 0..matching.len() {
+            if i == ai { continue }
+            let candidate = matching[i]
+            let candidate_start = normalize_lsn(candidate.start_lsn)?
+            let chosen_start = normalize_lsn(chosen.start_lsn)?
+            if compare_lsn(candidate_start, chosen_start) is .Greater {
+                if newer is .None {
+                    newer = .Some(candidate.name.clone())
+                } else {
+                    let current_newer = newer ?? ""
+                    let current_start = normalize_lsn(find_start(matching, current_newer))?
+                    if compare_lsn(candidate_start, current_start) is .Less {
+                        newer = .Some(candidate.name.clone())
+                    }
+                }
+            }
+        }
+        return CaptureSelection { instance: chosen.name.clone(), rotated_from: .None, pending_rotation: newer }
+    }
+
+    // Active is absent (first start, or old capture instance dropped): choose the newest
+    // instance whose start_lsn is at or before the checkpoint; for a fresh zero checkpoint choose
+    // the newest available instance.
+    let zero = is_zero_lsn(checkpoint)
+    let chosen_index: Option<u64> = .None
+    for i in 0..matching.len() {
+        let start = normalize_lsn(matching[i].start_lsn)?
+        let usable = if zero { true } else { lsn_at_least(checkpoint, start) }
+        if !usable { continue }
+        if chosen_index is .None {
+            chosen_index = .Some(i)
+        } else {
+            let ci = chosen_index ?? 0
+            let inc = normalize_lsn(matching[ci].start_lsn)?
+            if compare_lsn(start, inc) is .Greater {
+                chosen_index = .Some(i)
+            }
+        }
+    }
+    let .Some(ci) = chosen_index else {
+        let earliest = normalize_lsn(matching[0].start_lsn)?
+        fail arteria.cdc.SourceError.RetentionGap { expected: checkpoint, available: earliest }
+    }
+    CaptureSelection {
+        instance: matching[ci].name.clone(),
+        rotated_from: active.clone(),
+        pending_rotation: .None,
+    }
+}
+
+priv fn find_start(instances: Vec<CaptureInstance>, name: str) -> str {
+    for inst in instances {
+        if inst.name == name { return inst.start_lsn.clone() }
+    }
+    ""
+}

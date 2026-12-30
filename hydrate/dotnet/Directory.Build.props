@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- Override with -p:ArteriaDir=/path/to/arteria when the two repositories are not siblings. -->
+    <ArteriaDir Condition="'$(ArteriaDir)' == ''">$(MSBuildThisFileDirectory)../../../arteria</ArteriaDir>
+  </PropertyGroup>
+</Project>

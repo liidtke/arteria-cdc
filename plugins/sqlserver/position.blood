@@ -1,0 +1,119 @@
+/// SQL Server LSN/seqval normalization, ordering, cursors and SQL hex literals.
+namespace arteria.cdc.sqlserver
+
+
+/// Lowercase hex digit or `255` for any other byte.
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 255 }
+}
+
+/// Normalizes an LSN/seqval hex string (`0x...` or bare) to 20 lowercase hex characters.
+pub fn normalize_lsn(raw: str) -> str fails { arteria.cdc.SourceError } {
+    let t = raw.trim()
+    if t.len() == 0 {
+        fail arteria.cdc.SourceError.Protocol("empty LSN")
+    }
+    let body: view str = if t.starts_with("0x") || t.starts_with("0X") { t[2..] } else { t }
+    if body.len() == 0 || body.len() > 20 {
+        fail arteria.cdc.SourceError.Protocol("invalid LSN hex length")
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        let n = hex_nibble(b)
+        if n == 255 {
+            fail arteria.cdc.SourceError.Protocol("invalid LSN hex digit")
+        }
+        let c: u8 = if n < 10 { '0' + n } else { 'a' + (n - 10) }
+        out.push_byte(c)
+    }
+    if out.len() < 20 {
+        let padded = std.bytes.Bytes.new()
+        for _i in 0..(20 - out.len()) { padded.push_byte('0') }
+        padded.push_bytes(out.view_of())
+        return padded.to_str() ?? ""
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes a SQL Server CDC sequence value to 20 lowercase hex characters.
+pub fn normalize_seqval(raw: str) -> str fails { arteria.cdc.SourceError } {
+    normalize_lsn(raw)?
+}
+
+/// Lexicographic comparison of two normalized 20-character LSNs (numeric order).
+pub fn compare_lsn(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// True when `normalized` is the zero LSN.
+pub fn is_zero_lsn(normalized: str) -> bool {
+    for i in 0..normalized.len() {
+        if normalized.byte(i) != '0' { return false }
+    }
+    normalized.len() > 0
+}
+
+/// True when `checkpoint >= min`.
+pub fn lsn_at_least(checkpoint: str, min: str) -> bool {
+    match compare_lsn(checkpoint, min) {
+        .Less => false,
+        .Equal | .Greater => true,
+    }
+}
+
+/// Builds a validated `0x...` SQL Server binary literal from a normalized hex string.
+pub fn lsn_sql_literal(normalized: str) -> str fails { arteria.cdc.SourceError } {
+    let fixed = normalize_lsn(normalized)?
+    "0x${fixed}"
+}
+
+/// Cursor over ordered CT rows: `(start_lsn, seqval, operation)`.
+@derive(Eq, Show, std.Json)
+pub struct CtCursor {
+    pub lsn: str
+    pub seqval: str
+    /// `0` means "start of this `(lsn, seqval)` pair"; `3` resumes after a before-image.
+    pub operation: u8 = 0
+}
+
+/// Builds a cursor from the first row of a poll window or a checkpoint position.
+pub fn CtCursor.from_position(pos: arteria.cdc.Position) -> CtCursor fails { arteria.cdc.SourceError } {
+    match pos {
+        .SqlServer { lsn, seqval } => CtCursor {
+            lsn: normalize_lsn(lsn)?,
+            seqval: normalize_seqval(seqval)?,
+            operation: 0,
+        },
+        _ => fail arteria.cdc.SourceError.Protocol("position is not a SQL Server position"),
+    }
+}
+
+/// Converts a cursor back to the core position kind used by checkpoints.
+pub fn CtCursor.to_position(c: CtCursor) -> arteria.cdc.Position {
+    arteria.cdc.Position.SqlServer { lsn: c.lsn.clone(), seqval: c.seqval.clone() }
+}
+
+/// True when cursor `a` sorts strictly after cursor `b`.
+pub fn cursor_after(a: CtCursor, b: CtCursor) -> bool {
+    match compare_lsn(a.lsn, b.lsn) {
+        .Greater => true,
+        .Less => false,
+        .Equal => match compare_lsn(a.seqval, b.seqval) {
+            .Greater => true,
+            .Less => false,
+            .Equal => a.operation > b.operation,
+        },
+    }
+}

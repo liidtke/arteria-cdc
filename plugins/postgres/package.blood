@@ -1,0 +1,10 @@
+/// postgres CDC source plugin (Stage 3) implementing `arteria.cdc.CdcSource`.
+Package {
+    name: "arteria.cdc.postgres"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "arteria.cdc.core", source: .Path { path: "../../core" }, caps: [] },
+    ]
+    caps: []
+    test_caps: []
+}

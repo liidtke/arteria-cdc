@@ -1,0 +1,114 @@
+namespace arteria.cdc.kv
+
+test "RESP endpoint parsing and scripts" {
+    assert parse_urls("redis://a:6666, redis://b:6666,,") == ["redis://a:6666", "redis://b:6666"]
+    assert parse_urls("  ").len() == 0
+    assert cas_script(false).contains("EXISTS")
+    assert cas_script(true).contains("ARGV[2]")
+    assert LEASE_RENEW_SCRIPT.contains("PEXPIRE")
+}
+
+test "embedded KV put_if_absent CAS lease and TTL" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let store = EmbeddedKv.open("/cdc")?
+        defer EmbeddedKv.close_quiet(move store)
+        assert store.put_if_absent("k", b"v1", 1000)?
+        assert !store.put_if_absent("k", b"v2", 1000)?
+        match store.get("k")? {
+            .Some(v) => assert std.bytes.eq(v, b"v1"),
+            .None => assert false,
+        }
+        assert !store.cas("k", .Some(b"wrong"), b"v2", 1000)?
+        assert store.cas("k", .Some(b"v1"), b"v2", 1000)?
+        assert store.cas("missing", .None, b"new", 0)?
+        assert !store.cas("missing", .None, b"other", 0)?
+
+        assert store.put_if_absent("lease", b"owner-a", 500)?
+        assert !store.renew_lease("lease", "owner-b", 500)?
+        assert store.renew_lease("lease", "owner-a", 500)?
+        assert store.delete("lease")?
+        assert !store.delete("lease")?
+
+        std.sys.Clock.Test.advance(std.time.nanos(1_001_000_000u64))
+        assert store.get("k")? is .None
+        assert store.get("missing")?.is_some()
+    }
+}
+
+test "embedded KV persists across reopen" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        {
+            let first = EmbeddedKv.open("/persist")?
+            defer EmbeddedKv.close_quiet(move first)
+            assert first.put_if_absent("key", b"value", 0)?
+            first.flush()?
+        }
+        let second = EmbeddedKv.open("/persist")?
+        defer EmbeddedKv.close_quiet(move second)
+        match second.get("key")? {
+            .Some(v) => assert std.bytes.eq(v, b"value"),
+            .None => assert false,
+        }
+    }
+}
+
+test "S3 SigV4 signing and object locations are deterministic" {
+    assert s3_uri_encode("cdc:v1:blob/a b", false) == "cdc%3Av1%3Ablob/a%20b"
+    assert s3_uri_encode("a/b", true) == "a%2Fb"
+    let (amz, day) = amz_dates(0)
+    assert amz == "19700101T000000Z" && day == "19700101"
+    assert endpoint_host("http://localhost:9000")? == "localhost:9000"
+    let bad_host: Result<str, arteria.cdc.KvError> = try endpoint_host("ftp://host")
+    assert bad_host is .Err(.Invalid(_))
+
+    let cfg = S3Config {
+        endpoint: "http://localhost:9000",
+        bucket: "cdc",
+        r#region: "us-east-1",
+        access_key: "AKID",
+        secret_key: "SECRET",
+    }
+    let (url, uri) = object_location(cfg, "cdc:v1:blob:siscred:abc")?
+    assert uri == "/cdc/cdc%3Av1%3Ablob%3Asiscred%3Aabc"
+    assert url == "http://localhost:9000/cdc/cdc%3Av1%3Ablob%3Asiscred%3Aabc"
+
+    let extra = Vec.new<(str, str)>()
+    let headers = s3_sign_headers(cfg, S3CanonicalRequest { method: "PUT", canonical_uri: uri.clone(), canonical_query: "", payload_sha256: body_sha256(b"hello") }, 0, extra)?
+    let headers2 = s3_sign_headers(cfg, S3CanonicalRequest { method: "PUT", canonical_uri: uri.clone(), canonical_query: "", payload_sha256: body_sha256(b"hello") }, 0, Vec.new<(str, str)>())?
+    assert headers.len() == headers2.len()
+    let auth = ""
+    for i in 0..headers.len() {
+        if headers[i].0 == "Authorization" { auth = headers[i].1.clone() }
+    }
+    assert auth.starts_with("AWS4-HMAC-SHA256 Credential=AKID/19700101/us-east-1/s3/aws4_request")
+    assert auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")
+    assert auth.contains("Signature=")
+    assert auth.len() > 100
+    let with_meta = s3_sign_headers(cfg, S3CanonicalRequest { method: "PUT", canonical_uri: uri.clone(), canonical_query: "", payload_sha256: body_sha256(b"hello") }, 0, [("x-amz-meta-cdc-expires", "123")])?
+    let auth_meta = ""
+    for i in 0..with_meta.len() {
+        if with_meta[i].0 == "Authorization" { auth_meta = with_meta[i].1.clone() }
+    }
+    assert auth_meta.contains("x-amz-meta-cdc-expires")
+    let body_hash = body_sha256(b"hello")
+    assert body_hash == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+
+test "blobd HTTP app serves put get delete over embedded KV" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, BlobApp("/blobd") } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let put = http.call(.Put, "/blob/abc", "", "payload")
+        assert put.status == 201
+        let dup = http.call(.Put, "/blob/abc", "", "other")
+        assert dup.status == 204
+        let got = http.call(.Get, "/blob/abc", "", "")
+        assert got.status == 200 && http.Body.as_bytes(got.body) == b"payload"
+        let missing = http.call(.Get, "/blob/missing", "", "")
+        assert missing.status == 404
+        let del = http.call(.Delete, "/blob/abc", "", "")
+        assert del.status == 204
+        assert http.call(.Delete, "/blob/abc", "", "").status == 404
+    }
+}

@@ -1,0 +1,90 @@
+/// Snapshot state: per-table consistent v1 snapshots and DBLog watermark snapshots (v2).
+namespace arteria.cdc
+
+/// Snapshot algorithm version.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SnapshotMode {
+    /// Restart a table cleanly after a crash.
+    V1
+    /// DBLog-style chunked snapshot with a low/high watermark pair.
+    V2
+}
+
+/// A source position observed at a point in time.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotWatermark {
+    pub position: Position
+    pub captured_at_ms: u64 = 0
+}
+
+/// Persisted state for one table/collection snapshot.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotState {
+    pub source: str
+    pub table: str
+    pub mode: SnapshotMode = .V1
+    /// Opaque plugin cursor (hex/bytes) for the next page.
+    pub cursor: Option<Vec<u8>> = .None
+    /// High watermark captured before scanning; snapshots emit rows at or below it.
+    pub high_watermark: Option<SnapshotWatermark> = .None
+    /// DBLog v2 low watermark captured at snapshot completion (chunk boundaries).
+    pub low_watermark: Option<SnapshotWatermark> = .None
+    pub rows_emitted: u64 = 0
+    pub done: bool = false
+}
+
+/// KV key holding snapshot state for a source/table pair.
+pub fn snapshot_key(source: str, table: str) -> str {
+    "cdc:v1:snapshot:${source}:${table}"
+}
+
+/// Encodes snapshot state as canonical JSON.
+pub fn SnapshotState.encode(s: SnapshotState) -> str {
+    std.json.encode(s)
+}
+
+/// Decodes snapshot state from JSON.
+pub fn decode_snapshot_state(json: str) -> SnapshotState fails { std.json.Bad } {
+    std.json.decode<SnapshotState>(json)?
+}
+
+/// Records one emitted snapshot page and advances the cursor/watermark state.
+pub fn SnapshotState.advance(mut s: SnapshotState, rows: u64, next_cursor: Option<Vec<u8>>, done: bool) {
+    s.rows_emitted += rows
+    s.cursor = next_cursor.clone()
+    s.done = done
+}
+
+/// Builds a v1 snapshot state with a captured high watermark.
+pub fn SnapshotState.v1(source: str, table: str, watermark: SnapshotWatermark) -> SnapshotState {
+    SnapshotState {
+        source: source.clone(),
+        table: table.clone(),
+        mode: .V1,
+        cursor: .None,
+        high_watermark: .Some(watermark.clone()),
+        low_watermark: .None,
+        rows_emitted: 0,
+        done: false,
+    }
+}
+
+/// Builds a v2 DBLog snapshot state with distinct low and high watermarks.
+pub fn SnapshotState.v2(
+    source: str,
+    table: str,
+    low_watermark: SnapshotWatermark,
+    high_watermark: SnapshotWatermark,
+) -> SnapshotState {
+    SnapshotState {
+        source: source.clone(),
+        table: table.clone(),
+        mode: .V2,
+        cursor: .None,
+        high_watermark: .Some(high_watermark.clone()),
+        low_watermark: .Some(low_watermark.clone()),
+        rows_emitted: 0,
+        done: false,
+    }
+}

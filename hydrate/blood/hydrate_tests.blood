@@ -1,0 +1,244 @@
+namespace arteria.cdc.hydrate
+
+priv fn sample_record() -> arteria.cdc.ChangeRecord {
+    arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Update,
+        key: "id=i:42",
+        position: .SqlServer { lsn: "0000000000000001", seqval: "0000000000000001" },
+        schema: [
+            arteria.cdc.ColumnSchema { name: "id", type_name: "int", nullable: false, primary_key: true, ordinal: 0 },
+            arteria.cdc.ColumnSchema { name: "status", type_name: "nvarchar(32)", nullable: false, primary_key: false, ordinal: 1 },
+        ],
+        before: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("open")]),
+        after: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("paid")]),
+        ts_ms: 1_700_000_000_000,
+    }
+}
+
+priv fn big_record() -> arteria.cdc.ChangeRecord {
+    let text = ""
+    for i in 0..600 {
+        let b: u8 = (65u64 + (i % 26u64)).to_u8()
+        text.push_byte(b)
+    }
+    let rec = sample_record()
+    rec.after = .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text(text)])
+    rec
+}
+
+priv fn inline_env(rec: arteria.cdc.ChangeRecord) -> arteria.cdc.Envelope fails { arteria.cdc.CodecError } {
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    arteria.cdc.Envelope.inline(rec, encoded)
+}
+
+priv fn allow_all(_e: arteria.cdc.Envelope) -> bool {
+    true
+}
+
+priv fn drop_all(_e: arteria.cdc.Envelope) -> bool {
+    false
+}
+
+priv fn handler_ok(_r: arteria.cdc.ChangeRecord) -> HandlerOutcome {
+    HandlerOutcome.Ok
+}
+
+priv fn handler_retry(_r: arteria.cdc.ChangeRecord) -> HandlerOutcome {
+    HandlerOutcome.Retry("handler failed")
+}
+
+priv fn handler_dead(_r: arteria.cdc.ChangeRecord) -> HandlerOutcome {
+    HandlerOutcome.DeadLetter("handler rejected")
+}
+
+layer MemoryBlob(move entries: Vec<(str, Vec<u8>)>): BlobBackend {
+    fn get(key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        for i in 0..entries.len() {
+            if entries[i].0 == key {
+                return .Some(entries[i].1.clone())
+            }
+        }
+        .None
+    }
+    fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        let out = Vec.with_capacity<Option<Vec<u8>>>(keys.len())
+        for i in 0..keys.len() {
+            let found: Option<Vec<u8>> = .None
+            for j in 0..entries.len() {
+                if entries[j].0 == keys[i] {
+                    found = .Some(entries[j].1.clone())
+                }
+            }
+            out.push(found)
+        }
+        out
+    }
+}
+
+layer MGetOnly(move entries: Vec<(str, Vec<u8>)>): BlobBackend {
+    fn get(_key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        fail HydrateError.Kv("GET must not be used; use MGET")
+    }
+    fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        let out = Vec.with_capacity<Option<Vec<u8>>>(keys.len())
+        for i in 0..keys.len() {
+            let found: Option<Vec<u8>> = .None
+            for j in 0..entries.len() {
+                if entries[j].0 == keys[i] {
+                    found = .Some(entries[j].1.clone())
+                }
+            }
+            out.push(found)
+        }
+        out
+    }
+}
+
+test "inline envelope hydrates and decodes without any KV access" {
+    let env = inline_env(sample_record())?
+    provide { MemoryBlob(Vec.new<(str, Vec<u8>)>()) } {
+        let rec = hydrate_envelope(env, arteria.cdc.DEFAULT_MAX_UNCOMPRESSED)?
+        assert rec.source == "siscred" && rec.op == .Update
+        match rec.after {
+            .Some(values) => assert values.len() == 2,
+            .None => assert false,
+        }
+        let consumer = CdcConsumer.new()
+        assert consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_ok) == ConsumerOutcome.Ack
+        assert consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_retry) == ConsumerOutcome.Retry("handler failed")
+    }
+}
+
+test "pre-hydration filter ACKs without touching KV" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    provide { MemoryBlob(Vec.new<(str, Vec<u8>)>()) } {
+        let consumer = CdcConsumer.new()
+        assert consumer.consume(arteria.cdc.Envelope.encode(env), drop_all, handler_ok) == ConsumerOutcome.SkippedAck
+        let missing = consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_ok)
+        assert missing is .Retry(_)
+        assert missing != ConsumerOutcome.Ack
+    }
+}
+
+test "ref envelope fetches root blob and verifies header, hash and max size" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let entries: Vec<(str, Vec<u8>)> = [(root.clone(), encoded.bytes.clone())]
+    provide { MemoryBlob(entries) } {
+        let decoded = hydrate_envelope(env, arteria.cdc.DEFAULT_MAX_UNCOMPRESSED)?
+        match decoded.after {
+            .Some(values) => assert values.len() == 2,
+            .None => assert false,
+        }
+        let consumer = CdcConsumer.new()
+        assert consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_ok) == ConsumerOutcome.Ack
+        let too_small: Result<arteria.cdc.ChangeRecord, HydrateError> = hydrate_envelope(env, 10)
+        assert too_small is .Err(.TooLarge)
+    }
+}
+
+test "chunked ref uses one MGET including root and all chunks" {
+    let rec = big_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob_chunked(json, 16)?
+    assert encoded.chunks.len() > 1
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let entries: Vec<(str, Vec<u8>)> = [(root.clone(), encoded.bytes.clone())]
+    for i in 0..encoded.chunks.len() {
+        entries.push((arteria.cdc.chunk_key(root, i.to_u16()), encoded.chunks[i].clone()))
+    }
+    provide { MGetOnly(entries) } {
+        let decoded = hydrate_envelope(env, arteria.cdc.DEFAULT_MAX_UNCOMPRESSED)?
+        assert decoded.table == "orders"
+        let consumer = CdcConsumer.new()
+        assert consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_ok) == ConsumerOutcome.Ack
+    }
+}
+
+test "batch hydration coalesces inline, ref and chunked into one MGET" {
+    let rec = sample_record()
+    let inline = inline_env(rec)?
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root1 = arteria.cdc.blob_key("siscred", "00000000000000000000000000000002")
+    let ref1 = arteria.cdc.Envelope.offload(rec, root1, encoded)
+    let entries: Vec<(str, Vec<u8>)> = [(root1, encoded.bytes.clone())]
+
+    let big = big_record()
+    let big_json = arteria.cdc.encode_record(big)
+    let chunked = arteria.cdc.encode_blob_chunked(big_json, 16)?
+    let root2 = arteria.cdc.blob_key("siscred", "00000000000000000000000000000003")
+    let ref2 = arteria.cdc.Envelope.offload(big, root2, chunked)
+    entries.push((root2.clone(), chunked.bytes.clone()))
+    for i in 0..chunked.chunks.len() {
+        entries.push((arteria.cdc.chunk_key(root2, i.to_u16()), chunked.chunks[i].clone()))
+    }
+
+    provide { MGetOnly(entries) } {
+        let results = hydrate_batch([inline, ref1, ref2], arteria.cdc.DEFAULT_MAX_UNCOMPRESSED)?
+        assert results.len() == 3
+        for i in 0..3 {
+            assert results[i].is_ok()
+        }
+    }
+}
+
+test "missing blob never ACKs and can dead-letter only when configured" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let body = arteria.cdc.Envelope.encode(env)
+    provide { MemoryBlob(Vec.new<(str, Vec<u8>)>()) } {
+        let default_consumer = CdcConsumer.new()
+        let retry = default_consumer.consume(body.clone(), allow_all, handler_ok)
+        assert retry is .Retry(_)
+        assert !(retry == ConsumerOutcome.Ack)
+        let strict = CdcConsumer.new(arteria.cdc.DEFAULT_MAX_UNCOMPRESSED, true)
+        let dead = strict.consume(body, allow_all, handler_ok)
+        assert dead is .DeadLetter(_)
+        assert !(dead == ConsumerOutcome.Ack)
+    }
+}
+
+test "hash mismatch and malformed envelope are classified without ACK" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let bad = encoded.bytes.clone()
+    bad[13] = bad[13] ^ 1
+    let entries: Vec<(str, Vec<u8>)> = [(root, bad)]
+    provide { MemoryBlob(entries) } {
+        let consumer = CdcConsumer.new()
+        let out = consumer.consume(arteria.cdc.Envelope.encode(env), allow_all, handler_ok)
+        assert out is .Retry(_)
+        let malformed = consumer.consume("{not json", allow_all, handler_ok)
+        assert malformed is .DeadLetter(_)
+        let inline = inline_env(sample_record())?
+        assert consumer.consume(arteria.cdc.Envelope.encode(inline), allow_all, handler_dead) is .DeadLetter(_)
+    }
+}
+
+test "url splitting and chunk key helpers match the wire contract" {
+    let urls = parse_urls(" redis://a:6666, ,redis://b:6666 ")
+    assert urls.len() == 2
+    assert urls[0] == "redis://a:6666"
+    let keys = chunk_keys("cdc:v1:blob:s:e", 3)
+    assert keys.len() == 4
+    assert keys[0] == "cdc:v1:blob:s:e"
+    assert keys[3] == "cdc:v1:blob:s:e:2"
+}

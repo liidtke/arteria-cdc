@@ -1,0 +1,19 @@
+/// arteria-cdc: CDC engine for Arteria with a hybrid inline / KV-offload payload path.
+Workspace {
+    members: [
+        "core",
+        "kv",
+        "plugins/sqlserver",
+        "plugins/mongodb",
+        "plugins/postgres",
+        "plugins/mariadb",
+        "hydrate/blood",
+        "engine",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["redis", "tls"], caps: [.Fs] },
+        Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] },
+    ]
+    toolchain: "0.0.26"
+}

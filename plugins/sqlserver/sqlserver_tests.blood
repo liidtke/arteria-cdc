@@ -1,0 +1,300 @@
+/// Pure tests for SQL Server CDC LSNs, queries, ODBC wire decoding, pairing and retention.
+namespace arteria.cdc.sqlserver
+
+priv fn test_layout() -> TableLayout {
+    TableLayout {
+        source: "siscred",
+        table: "dbo.orders",
+        capture_instance: "dbo_orders",
+        columns: [
+            arteria.cdc.ColumnSchema { name: "id", type_name: "int", nullable: false, primary_key: true, ordinal: 0 },
+            arteria.cdc.ColumnSchema { name: "tenant", type_name: "nvarchar(32)", nullable: false, primary_key: true, ordinal: 1 },
+            arteria.cdc.ColumnSchema { name: "payload", type_name: "varbinary(max)", nullable: true, primary_key: false, ordinal: 2 },
+        ],
+    }
+}
+
+priv fn test_row(lsn: str, seq: str, op: u8, id: i64, tenant: str, payload: str) -> CtRow {
+    CtRow {
+        start_lsn: lsn.clone(),
+        seqval: seq.clone(),
+        operation: op,
+        values: [
+            arteria.cdc.Value.Int(id),
+            arteria.cdc.Value.Text(tenant.clone()),
+            arteria.cdc.Value.Bytes(payload.clone()),
+        ],
+    }
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn encode_result_for_test(columns: [str], rows: Vec<Vec<Option<str>>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push('C')
+    out.push('D')
+    out.push('C')
+    out.push('1')
+    out.push(1)
+    out.push(0)
+    push_u16(mut out, columns.len().to_u16())
+    push_u32(mut out, rows.len().to_u32())
+    for col in columns {
+        let cb: [u8] = col
+        push_u16(mut out, cb.len().to_u16())
+        out.push_bytes(cb)
+    }
+    for row in rows {
+        for cell in row {
+            match cell {
+                .Some(text) => {
+                    let cb: [u8] = text
+                    push_u32(mut out, cb.len().to_u32())
+                    out.push_bytes(cb)
+                },
+                .None => push_u32(mut out, 0xffff_ffff),
+            }
+        }
+    }
+    out
+}
+
+test "lsn normalization ordering and sql literals" {
+    assert normalize_lsn("0x0000002A0000012C0003")? == "0000002a0000012c0003"
+    assert normalize_lsn("0x1")? == "00000000000000000001"
+    assert normalize_lsn(" 0xABC ")? == "00000000000000000abc"
+    assert compare_lsn("00000000000000000001", "00000000000000000002") is .Less
+    assert compare_lsn("00000000000000000002", "00000000000000000002") is .Equal
+    assert compare_lsn("00000000000000000003", "00000000000000000002") is .Greater
+    assert is_zero_lsn("00000000000000000000")
+    assert !is_zero_lsn("00000000000000000001")
+    assert lsn_at_least("00000000000000000002", "00000000000000000001")
+    assert !lsn_at_least("00000000000000000001", "00000000000000000002")
+    assert lsn_sql_literal("0x1")? == "0x00000000000000000001"
+
+    let bad: Result<str, arteria.cdc.SourceError> = try normalize_lsn("0xzz")
+    assert bad is .Err(.Protocol(_))
+    let long: Result<str, arteria.cdc.SourceError> = try normalize_lsn("0x123456789012345678901234")
+    assert long is .Err(.Protocol(_))
+}
+
+test "cursor ordering and position conversion" {
+    let p = arteria.cdc.Position.SqlServer { lsn: "0x1", seqval: "0x2" }
+    let c = CtCursor.from_position(p)?
+    assert c.lsn == "00000000000000000001" && c.seqval == "00000000000000000002"
+    assert c.to_position() == arteria.cdc.Position.SqlServer { lsn: "00000000000000000001", seqval: "00000000000000000002" }
+    assert !cursor_after(CtCursor.from_position(p)?, CtCursor.from_position(p)?)
+    let op3 = CtCursor { lsn: c.lsn.clone(), seqval: c.seqval.clone(), operation: 3 }
+    let op4 = CtCursor { lsn: c.lsn.clone(), seqval: c.seqval.clone(), operation: 4 }
+    assert cursor_after(op4, op3)
+    assert !cursor_after(op3, op4)
+}
+
+test "query builders validate identifiers and render CDC queries" {
+    assert validate_identifier("dbo_orders")
+    assert !validate_identifier("dbo; DROP TABLE x")
+    assert !validate_identifier("")
+    assert quote_identifier("dbo_orders")? == "[dbo_orders]"
+    assert quote_qualified("dbo.orders")? == "[dbo].[orders]"
+    let bad: Result<str, arteria.cdc.SourceError> = try quote_identifier("x]")
+    assert bad is .Err(.Unsupported(_))
+    let bad_q: Result<str, arteria.cdc.SourceError> = try quote_qualified("dbo..orders")
+    assert bad_q is .Err(.Unsupported(_))
+
+    assert max_lsn_sql().contains("fn_cdc_get_max_lsn")
+    assert min_lsn_sql("dbo_orders")?.contains("N'dbo_orders'")
+    let bad_min: Result<str, arteria.cdc.SourceError> = try min_lsn_sql("x'; drop")
+    assert bad_min is .Err(.Unsupported(_))
+    assert change_tables_sql().contains("cdc.change_tables")
+    assert capture_columns_sql("dbo_orders")?.contains("OBJECT_ID(N'cdc.dbo_orders_CT')")
+    assert primary_key_sql("dbo_orders")?.contains("is_primary_key = 1")
+
+    let from = CtCursor { lsn: "0x10", seqval: "0x20", operation: 3 }
+    let sql = poll_changes_sql("dbo_orders", ["id", "tenant", "payload"], from, "0x40", 4)?
+    assert sql.contains("SELECT TOP (4)")
+    assert sql.contains("FROM cdc.[dbo_orders_CT]")
+    assert sql.contains("[id],[tenant],[payload]")
+    assert sql.contains("__$$start_lsn <= 0x00000000000000000040")
+    assert sql.contains("__$$operation > 3")
+    assert sql.contains("ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    let bad_poll: Result<str, arteria.cdc.SourceError> = try poll_changes_sql("dbo;bad", ["id"], from, "0x40", 4)
+    assert bad_poll is .Err(.Unsupported(_))
+    let zero_poll: Result<str, arteria.cdc.SourceError> = try poll_changes_sql("dbo_orders", ["id"], from, "0x40", 0)
+    assert zero_poll is .Err(.Unsupported(_))
+}
+
+test "snapshot SQL keyset predicates and literal escaping" {
+    assert sql_value_literal(arteria.cdc.Value.Int(-7))? == "-7"
+    assert sql_value_literal(arteria.cdc.Value.UInt(9))? == "9"
+    assert sql_value_literal(arteria.cdc.Value.Bool(true))? == "1"
+    assert sql_value_literal(arteria.cdc.Value.Text("O'Brien"))? == "N'O''Brien'"
+    assert sql_value_literal(arteria.cdc.Value.Bytes("0aff"))? == "0x0aff"
+    let bad_bin: Result<str, arteria.cdc.SourceError> = try sql_value_literal(arteria.cdc.Value.Bytes("zz"))
+    assert bad_bin is .Err(.Protocol(_))
+    let bad_dec: Result<str, arteria.cdc.SourceError> = try sql_value_literal(arteria.cdc.Value.Decimal("1;drop"))
+    assert bad_dec is .Err(.Protocol(_))
+
+    let sql = snapshot_page_sql("dbo.orders", ["id", "tenant"], ["id", "tenant"], [
+        arteria.cdc.Value.Int(10),
+        arteria.cdc.Value.Text("acme"),
+    ], 50)?
+    assert sql.contains("SELECT TOP (50) [id],[tenant] FROM [dbo].[orders]")
+    assert sql.contains("WHERE (([id] > 10) OR ([id] = 10 AND [tenant] > N'acme'))")
+    assert sql.contains("ORDER BY [id],[tenant]")
+    let no_cursor = snapshot_page_sql("dbo.orders", ["id"], ["id"], [], 50)?
+    assert !no_cursor.contains("WHERE")
+    let bad_width: Result<str, arteria.cdc.SourceError> = try snapshot_page_sql("dbo.orders", ["id"], ["id", "tenant"], [arteria.cdc.Value.Int(1)], 5)
+    assert bad_width is .Err(.Protocol(_))
+}
+
+test "ODBC CDC1 result decoding and value type conversion" {
+    let bytes = encode_result_for_test(["a", "b"], [[.Some("x"), .None], [.Some("y"), .Some("z")]])
+    let rs = decode_result(bytes)?
+    assert rs.columns.len() == 2 && rs.columns[0] == "a" && rs.columns[1] == "b"
+    assert rs.rows.len() == 2
+    assert rs.rows[0][0] == .Some("x") && rs.rows[0][1] is .None
+    assert rs.rows[1][1] == .Some("z")
+    assert require_scalar(rs, "a")? == "x"
+
+    let bad_magic: Result<ResultSet, arteria.cdc.SourceError> = try decode_result([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+    assert bad_magic is .Err(.Protocol(_))
+    let truncated: Result<ResultSet, arteria.cdc.SourceError> = try decode_result([67, 68, 67, 49])
+    assert truncated is .Err(.Protocol(_))
+
+    assert parse_value("int", .Some("42"))? == arteria.cdc.Value.Int(42)
+    assert parse_value("bit", .Some("1"))? == arteria.cdc.Value.Bool(true)
+    assert parse_value("decimal(18,4)", .Some("12.3400"))? == arteria.cdc.Value.Decimal("12.3400")
+    assert parse_value("datetime2(7)", .Some("2026-01-02T03:04:05.1234567"))? == arteria.cdc.Value.Timestamp("2026-01-02T03:04:05.1234567")
+    assert parse_value("uniqueidentifier", .Some("0f8fad5b-d9cb-469f-a165-70867728950e"))? == arteria.cdc.Value.Uuid("0f8fad5b-d9cb-469f-a165-70867728950e")
+    assert parse_value("varbinary(10)", .Some("0x0AFF"))? == arteria.cdc.Value.Bytes("0aff")
+    assert parse_value("xml", .Some("<a/>"))? == arteria.cdc.Value.Document("<a/>")
+    assert parse_value("nvarchar(10)", .None)? == arteria.cdc.Value.Null
+    assert parse_value("nvarchar(10)", .Some("hello"))? == arteria.cdc.Value.Text("hello")
+    let bad_int: Result<arteria.cdc.Value, arteria.cdc.SourceError> = try parse_value("int", .Some("nope"))
+    assert bad_int is .Err(.Protocol(_))
+}
+
+test "metadata and CT result conversion" {
+    let layout = test_layout()
+    assert layout.key_for([arteria.cdc.Value.Int(5), arteria.cdc.Value.Text("a b"), arteria.cdc.Value.Null])? == "id=i:5&tenant=s:a%20b"
+    let bad_len: Result<str, arteria.cdc.SourceError> = try layout.key_for([arteria.cdc.Value.Int(5)])
+    assert bad_len is .Err(.Protocol(_))
+
+    let cols_rs = decode_result(encode_result_for_test(["name", "type"], [
+        [.Some("id"), .Some("int")],
+        [.Some("tenant"), .Some("nvarchar(32)")],
+    ]))?
+    let pk_rs = decode_result(encode_result_for_test(["name"], [[.Some("id")], [.Some("tenant")]]))?
+    let built = layout_from_metadata("siscred", "dbo.orders", "dbo_orders", cols_rs, pk_rs)?
+    assert built.columns.len() == 2 && built.columns[0].primary_key && built.columns[1].primary_key
+
+    let ct_rs = decode_result(encode_result_for_test(
+        ["__$$start_lsn", "__$$seqval", "__$$operation", "id", "tenant", "payload"],
+        [[.Some("0x0000000000000000000A"), .Some("0x0000000000000000000B"), .Some("2"), .Some("7"), .Some("acme"), .None]],
+    ))?
+    let rows = rows_to_ct_rows(layout, ct_rs)?
+    assert rows.len() == 1
+    assert rows[0].start_lsn == "0000000000000000000a"
+    assert rows[0].seqval == "0000000000000000000b"
+    assert rows[0].operation == 2
+    assert rows[0].values[1] == arteria.cdc.Value.Text("acme")
+    assert rows[0].values[2] == arteria.cdc.Value.Null
+}
+
+test "pairing emits insert delete and paired update records" {
+    let layout = test_layout()
+    let rows: Vec<CtRow> = [
+        test_row("00000000000000000001", "00000000000000000001", 2, 1, "a", "01"),
+        test_row("00000000000000000002", "00000000000000000001", 3, 1, "a", "02"),
+        test_row("00000000000000000002", "00000000000000000001", 4, 1, "a", "03"),
+        test_row("00000000000000000003", "00000000000000000001", 1, 1, "a", "04"),
+    ]
+    let out = pair_ct_rows(layout, rows, .None)?
+    assert out.records.len() == 3 && out.pending is .None
+    assert out.records[0].op == .Create && out.records[0].after is .Some(_) && out.records[0].before is .None
+    assert out.records[1].op == .Update
+    assert out.records[1].before == .Some([arteria.cdc.Value.Int(1), arteria.cdc.Value.Text("a"), arteria.cdc.Value.Bytes("02")])
+    assert out.records[1].after == .Some([arteria.cdc.Value.Int(1), arteria.cdc.Value.Text("a"), arteria.cdc.Value.Bytes("03")])
+    assert out.records[2].op == .Delete && out.records[2].after is .None
+    assert out.records[0].key == "id=i:1&tenant=s:a"
+    assert out.last_completed == .Some(arteria.cdc.Position.SqlServer { lsn: "00000000000000000003", seqval: "00000000000000000001" })
+}
+
+test "pairing carries a trailing before-image across a batch boundary" {
+    let layout = test_layout()
+    let first = pair_ct_rows(layout, [
+        test_row("00000000000000000001", "00000000000000000001", 3, 1, "a", "02"),
+    ], .None)?
+    assert first.records.len() == 0
+    assert first.pending is .Some(_)
+    let cursor = first.last_cursor ?? CtCursor { lsn: "", seqval: "" }
+    assert cursor.lsn == "00000000000000000001" && cursor.operation == 3
+
+    let second = pair_ct_rows(layout, [
+        test_row("00000000000000000001", "00000000000000000001", 4, 1, "a", "03"),
+    ], first.pending)?
+    assert second.records.len() == 1 && second.pending is .None
+    assert second.records[0].op == .Update && second.records[0].key == "id=i:1&tenant=s:a"
+    assert second.records[0].before is .Some(_) && second.records[0].after is .Some(_)
+}
+
+test "pairing rejects unpaired or unknown operations" {
+    let layout = test_layout()
+    let r1: Result<PairOutput, arteria.cdc.SourceError> = try pair_ct_rows(layout, [
+        test_row("00000000000000000001", "00000000000000000001", 4, 1, "a", "02"),
+    ], .None)
+    assert r1 is .Err(.Protocol(_))
+    let r2: Result<PairOutput, arteria.cdc.SourceError> = try pair_ct_rows(layout, [
+        test_row("00000000000000000001", "00000000000000000001", 3, 1, "a", "02"),
+        test_row("00000000000000000002", "00000000000000000001", 2, 1, "a", "03"),
+    ], .None)
+    assert r2 is .Err(.Protocol(_))
+    let r3: Result<PairOutput, arteria.cdc.SourceError> = try pair_ct_rows(layout, [
+        test_row("00000000000000000001", "00000000000000000001", 5, 1, "a", "02"),
+    ], .None)
+    assert r3 is .Err(.Protocol(_))
+}
+
+test "retention gaps and capture-instance rotation selection" {
+    check_retention("0x00000000000000000005", .Some("0x00000000000000000005"))?
+    check_retention("0x00000000000000000006", .Some("0x00000000000000000005"))?
+    let gap: Result<(), arteria.cdc.SourceError> = try check_retention("0x00000000000000000004", .Some("0x00000000000000000005"))
+    assert gap is .Err(.RetentionGap { expected: _, available: _ })
+    let missing: Result<(), arteria.cdc.SourceError> = try check_retention("0x5", .None)
+    assert missing is .Err(.RetentionGap { expected: _, available: _ })
+
+    let old = CaptureInstance { name: "dbo_orders", source_table: "dbo.orders", start_lsn: "0x10" }
+    let new = CaptureInstance { name: "dbo_orders_v2", source_table: "dbo.orders", start_lsn: "0x20" }
+    let active = select_capture_instance([old.clone(), new.clone()], "dbo.orders", .Some("dbo_orders"), "0x30")?
+    assert active.instance == "dbo_orders" && active.pending_rotation == .Some("dbo_orders_v2") && active.rotated_from is .None
+    let rotated = select_capture_instance([old.clone(), new.clone()], "dbo.orders", .Some("dbo_orders"), "0x20")?
+    // active old instance still exists in metadata, so it stays active until dropped
+    assert rotated.instance == "dbo_orders"
+    let dropped = select_capture_instance([new.clone()], "dbo.orders", .Some("dbo_orders"), "0x30")?
+    assert dropped.instance == "dbo_orders_v2" && dropped.rotated_from == .Some("dbo_orders")
+    let fresh = select_capture_instance([old.clone(), new.clone()], "dbo.orders", .None, "0x0")?
+    assert fresh.instance == "dbo_orders_v2"
+    let gap2: Result<CaptureSelection, arteria.cdc.SourceError> = try select_capture_instance([new.clone()], "dbo.orders", .None, "0x10")
+    assert gap2 is .Err(.RetentionGap { expected: _, available: _ })
+    let none: Result<CaptureSelection, arteria.cdc.SourceError> = try select_capture_instance([old.clone()], "other.table", .None, "0x10")
+    assert none is .Err(.Unsupported(_))
+}
+
+test "snapshot cursor round-trips through JSON" {
+    let c = SnapshotCursor { high_lsn: "00000000000000000005", after_raw: [.Some("7"), .Some("acme")] }
+    let json = std.json.encode(c)
+    let back: SnapshotCursor = std.json.decode<SnapshotCursor>(json)?
+    assert back == c
+    assert snapshot_isolation_enabled(1)
+    assert !snapshot_isolation_enabled(0)
+}

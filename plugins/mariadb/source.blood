@@ -1,0 +1,2 @@
+namespace arteria.cdc.mariadb
+// Stage 3 adapter implementing arteria.cdc.CdcSource.

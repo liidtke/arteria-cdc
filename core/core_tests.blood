@@ -1,0 +1,770 @@
+/// Deterministic tests for codec, canonical keys, event ids, snapshots, and pipeline crash points.
+namespace arteria.cdc
+
+// ---- shared test doubles ----------------------------------------------------------------
+
+struct OpLog {
+    pub seq: u64
+    pub op: str
+    pub key: str
+}
+
+priv fn next_seq(clock: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    clock.with(|a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+    })
+}
+
+priv fn op_seq(ops: [OpLog], name: str) -> u64 {
+    for o in ops {
+        if o.op == name {
+            return o.seq
+        }
+    }
+    0xffff_ffff_ffff_ffff
+}
+
+priv fn op_count(ops: [OpLog], name: str) -> u64 {
+    let n: u64 = 0
+    for o in ops {
+        if o.op == name {
+            n += 1
+        }
+    }
+    n
+}
+
+linear struct FakeKv {
+    pub data: Map<str, Vec<u8>>
+    pub ops: Vec<OpLog>
+    pub clock: std.sync.Shared<std.sync.Atomic<u64>>
+    pub fail_puts: bool
+    pub fail_cas: bool
+}
+
+pub fn FakeKv.new(move clock: std.sync.Shared<std.sync.Atomic<u64>>) -> FakeKv {
+    FakeKv {
+        data: Map.new<str, Vec<u8>>(),
+        ops: [],
+        clock,
+        fail_puts: false,
+        fail_cas: false,
+    }
+}
+
+impl KvStore for FakeKv {
+    fn put_if_absent(mut s: Self, key: str, value: [u8], ttl_ms: u64) -> bool fails { KvError } {
+        let _ = ttl_ms
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "kv.put", key: key.clone() })
+        if s.fail_puts {
+            fail KvError.Io("injected put failure")
+        }
+        if s.data.contains(key) {
+            return false
+        }
+        s.data.insert(key.clone(), std.slice.to_vec(value))
+        true
+    }
+
+    fn get(mut s: Self, key: str) -> Option<Vec<u8>> fails { KvError } {
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "kv.get", key: key.clone() })
+        s.data.lookup(key)
+    }
+
+    fn delete(mut s: Self, key: str) -> bool fails { KvError } {
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "kv.delete", key: key.clone() })
+        let old = s.data.remove(key)
+        old.is_some()
+    }
+
+    fn cas(mut s: Self, key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { KvError } {
+        let _ = ttl_ms
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "kv.cas", key: key.clone() })
+        if s.fail_cas {
+            fail KvError.Io("injected cas failure")
+        }
+        let current = s.data.lookup(key)
+        let matches: bool = match current {
+            .None => expected is .None,
+            .Some(actual) => match expected {
+                .Some(want) => std.bytes.eq(actual, want),
+                .None => false,
+            },
+        }
+        if !matches {
+            return false
+        }
+        s.data.insert(key.clone(), std.slice.to_vec(new_value))
+        true
+    }
+
+    fn renew_lease(mut s: Self, key: str, owner: str, ttl_ms: u64) -> bool fails { KvError } {
+        let _ = owner
+        let _ = ttl_ms
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "kv.renew", key: key.clone() })
+        s.data.contains(key)
+    }
+
+    fn close(move s: Self) {
+        let FakeKv { data: _, ops: _, clock, fail_puts: _, fail_cas: _ } = move s
+        std.sync.Shared.release_atomic<u64>(move clock)
+    }
+}
+
+linear struct FakePublisher {
+    pub messages: Vec<PublishMessage>
+    pub seen_ids: Vec<(u64, u64)>
+    pub ops: Vec<OpLog>
+    pub clock: std.sync.Shared<std.sync.Atomic<u64>>
+    pub fail_publish: bool
+    pub reject: bool
+}
+
+pub fn FakePublisher.new(move clock: std.sync.Shared<std.sync.Atomic<u64>>) -> FakePublisher {
+    FakePublisher {
+        messages: [],
+        seen_ids: [],
+        ops: [],
+        clock,
+        fail_publish: false,
+        reject: false,
+    }
+}
+
+impl Publisher for FakePublisher {
+    fn publish_batch(mut s: Self, move messages: Vec<PublishMessage>) -> Vec<Confirm> fails { PublishError } {
+        let seq = next_seq(s.clock)
+        let count = messages.len()
+        let first_id: (u64, u64) = if count == 0 { (0, 0) } else { (messages[0].id_hi, messages[0].id_lo) }
+        s.seen_ids.push(first_id)
+        s.ops.push(OpLog { seq, op: if s.fail_publish { "publish.fail" } else { "publish" }, key: "" })
+        if s.fail_publish {
+            fail PublishError.Io("injected publish failure")
+        }
+        let old = std.mem.replace<Vec<PublishMessage>>(mut s.messages, move messages)
+        let _ = old
+        let confirms = Vec.with_capacity<Confirm>(count)
+        for _i in 0..count {
+            confirms.push(Confirm { code: if s.reject { 7 } else { 0 } })
+        }
+        confirms
+    }
+
+    fn close(move s: Self) {
+        let FakePublisher { messages: _, seen_ids: _, ops: _, clock, fail_publish: _, reject: _ } = move s
+        std.sync.Shared.release_atomic<u64>(move clock)
+    }
+}
+
+linear struct FakeSource {
+    pub ops: Vec<OpLog>
+    pub acked: Option<Position>
+    pub clock: std.sync.Shared<std.sync.Atomic<u64>>
+    pub fail_ack: bool
+    pub next_batch: Option<Batch>
+}
+
+pub fn FakeSource.new(move clock: std.sync.Shared<std.sync.Atomic<u64>>) -> FakeSource {
+    FakeSource {
+        ops: [],
+        acked: .None,
+        clock,
+        fail_ack: false,
+        next_batch: .None,
+    }
+}
+
+impl CdcSource for FakeSource {
+    fn validate(mut s: Self) -> () fails { SourceError } {
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "validate", key: "" })
+    }
+
+    fn snapshot(mut s: Self, table: str, cursor: Option<Vec<u8>>, max_rows: u64) -> SnapshotBatch fails { SourceError } {
+        let _ = table
+        let _ = cursor
+        let _ = max_rows
+        let _ = next_seq(s.clock)
+        SnapshotBatch { records: [], next_cursor: .None, watermark: .None }
+    }
+
+    fn poll_batch(mut s: Self, from: Position, max_events: u64, max_bytes: u64, max_wait_ms: u64) -> Batch fails { SourceError } {
+        let _ = from
+        let _ = max_events
+        let _ = max_bytes
+        let _ = max_wait_ms
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "poll", key: "" })
+        let taken = std.mem.replace<Option<Batch>>(mut s.next_batch, .None)
+        match move taken {
+            .Some(batch) => batch,
+            .None => Batch { records: [], next_position: .None, has_more: false },
+        }
+    }
+
+    fn acknowledge(mut s: Self, pos: Position) -> () fails { SourceError } {
+        let seq = next_seq(s.clock)
+        s.ops.push(OpLog { seq, op: "ack", key: "" })
+        if s.fail_ack {
+            fail SourceError.Io("injected ack failure")
+        }
+        s.acked = .Some(pos.clone())
+    }
+
+    fn close(move s: Self) {
+        let FakeSource { ops: _, acked: _, clock, fail_ack: _, next_batch: _ } = move s
+        std.sync.Shared.release_atomic<u64>(move clock)
+    }
+}
+
+// ---- fixtures ---------------------------------------------------------------------------
+
+priv fn sql_lsn() -> Position {
+    Position.SqlServer {
+        lsn: "0000002a0000012c0003",
+        seqval: "0000000000000001",
+    }
+}
+
+priv fn sample_record() -> ChangeRecord {
+    ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Update,
+        key: canonical_key([KeyPart { name: "id", value: Value.Int(42) }]),
+        position: sql_lsn(),
+        schema: [
+            ColumnSchema { name: "id", type_name: "int", nullable: false, primary_key: true, ordinal: 0 },
+            ColumnSchema { name: "status", type_name: "nvarchar(32)", nullable: false, primary_key: false, ordinal: 1 },
+        ],
+        before: .Some([Value.Int(42), Value.Text("open")]),
+        after: .Some([Value.Int(42), Value.Text("paid")]),
+        ts_ms: 1_700_000_000_000,
+    }
+}
+
+priv fn padded(n: u64) -> str {
+    let s = ""
+    for i in 0..n {
+        let b: u8 = (65u64 + (i % 26u64)).to_u8()
+        s.push_byte(b)
+    }
+    s
+}
+
+priv fn big_record() -> ChangeRecord {
+    let mut_rec = sample_record()
+    let blob = padded(2_048)
+    mut_rec.after = .Some([Value.Int(42), Value.Text(blob)])
+    mut_rec
+}
+
+priv fn pipeline_cfg(chunk: u64) -> PipelineConfig {
+    PipelineConfig {
+        source_id: "siscred",
+        inline_max_bytes: 1,
+        chunk_size: chunk,
+    }
+}
+
+// ---- codec ------------------------------------------------------------------------------
+
+test "codec round-trips inline and chunked blobs and detects corruption" {
+    let record = sample_record()
+    let json = encode_record(record)
+    let encoded = encode_blob(json)?
+    assert encoded.header.codec == CODEC_ZSTD
+    assert encoded.header.flags == 0
+    assert encoded.header.chunk_count == 0
+    assert encoded.bytes.len() > BLOB_HEADER_LEN
+    assert decode_blob(encoded.bytes)? == json
+    let parsed = decode_header(encoded.bytes)?
+    assert parsed == encoded.header
+
+    let chunked = encode_blob_chunked(json, 8)?
+    assert (chunked.header.flags & FLAG_CHUNKED) != 0
+    assert chunked.header.chunk_count > 1
+    assert chunked.bytes.len() == BLOB_HEADER_LEN
+    assert chunked.chunks.len() == chunked.header.chunk_count.to_u64()
+    assert chunked.manifest.chunk_count == chunked.header.chunk_count
+    assert decode_chunked(chunked.bytes, chunked.chunks)? == json
+
+    let bad_magic = encoded.bytes.clone()
+    bad_magic[0] = 0
+    let bad_magic_res: Result<str, CodecError> = try decode_blob(bad_magic)
+    assert bad_magic_res is .Err(.InvalidHeader(_))
+
+    let bad_hash = encoded.bytes.clone()
+    bad_hash[13] = bad_hash[13] ^ 1
+    let bad_hash_res: Result<str, CodecError> = try decode_blob(bad_hash)
+    assert bad_hash_res is .Err(.HashMismatch)
+
+    let bad_chunks = chunked.chunks.slice(0, chunked.chunks.len() - 1)
+    let bad_chunks_res: Result<str, CodecError> = try decode_chunked(chunked.bytes, bad_chunks)
+    assert bad_chunks_res is .Err(.ChunkMismatch)
+}
+
+test "canonical json is deterministic and preserves lossless value kinds" {
+    let record = ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Create,
+        key: "id=i:7",
+        position: sql_lsn(),
+        schema: [],
+        before: .None,
+        after: .Some([
+            Value.Null,
+            Value.Bool(true),
+            Value.Int(-7),
+            Value.UInt(18446744073709551615),
+            Value.Decimal("1234567890.0001"),
+            Value.Timestamp("2026-12-29T12:34:56.789123Z"),
+            Value.Uuid("0f8fad5b-d9cb-469f-a165-70867728950e"),
+            Value.from_bytes([0, 255, 16]),
+            Value.Text("caf\u{00e9}"),
+            Value.Document("{\"a\":1}"),
+            Value.ToastUnchanged,
+        ]),
+        ts_ms: 99,
+    }
+    let a = encode_record(record)
+    let b = encode_record(record)
+    assert a == b
+    let back = decode_record(a)?
+    assert back == record
+    let sha = hash_json(a)
+    assert sha.len() == 32
+    assert std.enc.hex_str(sha).len() == 64
+}
+
+// ---- canonical keys ---------------------------------------------------------------------
+
+test "canonical key escapes separators, unicode, control bytes and value tags" {
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.Text("a b&c=d/\u{00fc}") },
+    ]) == "id=s:a%20b%26c%3Dd%2F%C3%BC"
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.Text("1") },
+        KeyPart { name: "region", value: Value.Null },
+    ]) == "id=s:1&region=n"
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.Int(-7) },
+    ]) == "id=i:-7"
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.UInt(9) },
+    ]) == "id=u:9"
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.from_bytes([0, 255]) },
+    ]) == "id=x:00ff"
+    assert canonical_key([
+        KeyPart { name: "id", value: Value.ToastUnchanged },
+    ]) == "id=unchanged"
+    assert canonical_key([
+        KeyPart { name: "a b", value: Value.Bool(false) },
+    ]) == "a%20b=b:0"
+    assert canonical_key([
+        KeyPart { name: "k", value: Value.Decimal("1.20") },
+    ]) == "k=d:1.20"
+    assert canonical_key([
+        KeyPart { name: "k", value: Value.Timestamp("2026-01-01T00:00:00Z") },
+    ]) == "k=ts:2026-01-01T00%3A00%3A00Z"
+    assert canonical_key([
+        KeyPart { name: "k", value: Value.Document("{\"a\":1}") },
+    ]) == "k=json:%7B%22a%22%3A1%7D"
+    assert canonical_key([
+        KeyPart { name: "k", value: Value.Text("") },
+    ]) == "k=s:"
+}
+
+test "canonical key decode of bytes is lossless" {
+    let v = Value.from_bytes([1, 2, 254, 255])
+    assert v is .Bytes("0102feff")
+    let bytes = Value.decode_bytes(v)
+    let want: Vec<u8> = b"\x01\x02\xfe\xff"
+    match bytes {
+        .Some(actual) => assert actual == want,
+        .None => assert false,
+    }
+}
+
+// ---- ids and envelope --------------------------------------------------------------------
+
+test "event id is deterministic and ignores payload timestamp and images" {
+    let a = sample_record()
+    let b = sample_record()
+    b.after = .Some([Value.Int(42), Value.Text("changed")])
+    b.ts_ms = 123
+    let id_a = event_id(a)
+    let id_b = event_id(b)
+    assert id_a == id_b
+    assert id_a.hex().len() == 32
+    assert EventId.from_hex(id_a.hex()) == .Some(id_a)
+    assert id_a.arteria_id().hi == id_a.hi()
+    assert id_a.arteria_id().lo == id_a.lo()
+
+    let c = sample_record()
+    c.op = .Create
+    assert event_id(c).bytes != id_a.bytes
+    let d = sample_record()
+    d.key = canonical_key([KeyPart { name: "id", value: Value.Int(43) }])
+    assert event_id(d).bytes != id_a.bytes
+    let e = sample_record()
+    e.position = .Postgres { lsn: 77 }
+    assert event_id(e).bytes != id_a.bytes
+}
+
+test "envelope inline and ref round-trip with expected payload fields" {
+    let record = sample_record()
+    let json = encode_record(record)
+    let encoded = encode_blob(json)?
+    let inline = Envelope.inline(record, encoded)
+    let inline_json = Envelope.encode(inline)
+    let inline_back = decode_envelope(inline_json)?
+    assert inline_back == inline
+    assert inline_back.v == ENVELOPE_VERSION
+    assert inline_back.payload is .Inline { .. }
+
+    let id = event_id(record)
+    let root = blob_key("siscred", id.hex())
+    assert root == "cdc:v1:blob:siscred:${id.hex()}"
+    let ref_env = Envelope.offload(record, root, encoded)
+    let ref_back = decode_envelope(Envelope.encode(ref_env))?
+    match ref_back.payload {
+        .Ref { key, sha256, chunked, chunk_count, .. } => {
+            assert key == root
+            assert sha256 == std.enc.hex_str(encoded.sha256)
+            assert !chunked
+            assert chunk_count == 0
+        },
+        .Inline { .. } => assert false,
+    }
+    assert chunk_key(root, 3) == "${root}:3"
+    assert checkpoint_key("siscred") == "cdc:v1:checkpoint:siscred"
+}
+
+// ---- snapshot state ---------------------------------------------------------------------
+
+test "snapshot state persists v1 and v2 watermarks" {
+    let wm = SnapshotWatermark { position: sql_lsn(), captured_at_ms: 55 }
+    let v1 = SnapshotState.v1("siscred", "orders", wm)
+    v1.advance(10, .Some(std.bytes.of_str("next")), false)
+    let back = decode_snapshot_state(v1.encode())?
+    assert back == v1
+    assert back.mode == .V1
+    assert back.high_watermark == .Some(wm)
+
+    let low = SnapshotWatermark { position: .Postgres { lsn: 100 }, captured_at_ms: 60 }
+    let high = SnapshotWatermark { position: .Postgres { lsn: 200 }, captured_at_ms: 61 }
+    let v2 = SnapshotState.v2("pgmain", "public.orders", low, high)
+    let v2_back = decode_snapshot_state(v2.encode())?
+    assert v2_back == v2
+    assert v2_back.mode == .V2
+    assert v2_back.low_watermark == .Some(low)
+}
+
+// ---- pipeline ---------------------------------------------------------------------------
+
+test "pipeline inline batch publishes, checkpoints and acknowledges in order" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    let cfg = PipelineConfig {
+        source_id: "siscred",
+        inline_max_bytes: 65_536,
+        chunk_size: 0,
+    }
+    let route_cfg = PipelineConfig { source_id: "siscred" }
+    assert topic_for(route_cfg, sample_record()) == "cdc.siscred.orders"
+
+    let commit = process_batch(cfg, [sample_record()], mut source, mut kv, mut publisher)?
+    assert commit.published == 1 && commit.offloaded == 0 && commit.chunked == 0
+    assert commit.checkpoint_advanced && commit.acked && !commit.resumed
+    assert source.acked == .Some(sql_lsn())
+    assert op_count(kv.ops, "kv.put") == 0
+    assert op_count(kv.ops, "kv.cas") == 1
+    assert op_count(publisher.ops, "publish") == 1
+    assert op_count(source.ops, "ack") == 1
+    assert op_seq(publisher.ops, "publish") < op_seq(kv.ops, "kv.cas")
+    assert op_seq(kv.ops, "kv.cas") < op_seq(source.ops, "ack")
+
+    let body = std.bytes.to_str(publisher.messages[0].body.view_of())?
+    let env = decode_envelope(body)?
+    assert env.key == sample_record().key
+    assert env.payload is .Inline { .. }
+    assert publisher.messages[0].topic == "cdc.siscred.orders"
+
+}
+
+test "pipeline offloads oversized compressed blobs before publishing" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    let cfg = pipeline_cfg(0)
+    let record = big_record()
+    let id = event_id(record)
+    let root = blob_key("siscred", id.hex())
+    let json = encode_record(record)
+
+    let commit = process_batch(cfg, [record], mut source, mut kv, mut publisher)?
+    assert commit.published == 1 && commit.offloaded == 1 && commit.chunked == 0
+    assert kv.data.contains(root)
+    assert op_seq(kv.ops, "kv.put") < op_seq(publisher.ops, "publish")
+    assert op_seq(publisher.ops, "publish") < op_seq(kv.ops, "kv.cas")
+    assert op_seq(kv.ops, "kv.cas") < op_seq(source.ops, "ack")
+
+    let stored = kv.data.lookup(root) ?? Vec.new<u8>()
+    assert decode_blob(stored.view_of())? == json
+    let body = std.bytes.to_str(publisher.messages[0].body.view_of())?
+    let env = decode_envelope(body)?
+    match env.payload {
+        .Ref { key, chunked, chunk_count, .. } => {
+            assert key == root
+            assert !chunked
+            assert chunk_count == 0
+        },
+        .Inline { .. } => assert false,
+    }
+
+}
+
+test "pipeline chunks large blobs and stores every chunk before publishing" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    let cfg = pipeline_cfg(8)
+    let record = big_record()
+    let id = event_id(record)
+    let root = blob_key("siscred", id.hex())
+    let json = encode_record(record)
+
+    let commit = process_batch(cfg, [record], mut source, mut kv, mut publisher)?
+    assert commit.offloaded == 1 && commit.chunked == 1
+    let header_bytes = kv.data.lookup(root) ?? Vec.new<u8>()
+    let header = decode_header(header_bytes)?
+    assert (header.flags & FLAG_CHUNKED) != 0
+    assert header.chunk_count > 1
+    assert op_count(kv.ops, "kv.put") == header.chunk_count.to_u64() + 1
+    let last_put = last_op_seq(kv.ops, "kv.put")
+    assert last_put < op_seq(publisher.ops, "publish")
+
+    let pieces = Vec.with_capacity<Vec<u8>>(header.chunk_count.to_u64())
+    for i in 0..header.chunk_count.to_u64() {
+        let ck = chunk_key(root, i.to_u16())
+        let piece = kv.data.lookup(ck) ?? Vec.new<u8>()
+        pieces.push(piece)
+    }
+    assert decode_chunked(header_bytes.view_of(), pieces)? == json
+    let body = std.bytes.to_str(publisher.messages[0].body.view_of())?
+    let env = decode_envelope(body)?
+    match env.payload {
+        .Ref { chunked, chunk_count, .. } => {
+            assert chunked
+            assert chunk_count == header.chunk_count
+        },
+        .Inline { .. } => assert false,
+    }
+
+}
+
+priv fn last_op_seq(ops: [OpLog], name: str) -> u64 {
+    let last: u64 = 0
+    for o in ops {
+        if o.op == name {
+            last = o.seq
+        }
+    }
+    last
+}
+
+// ---- crash-point matrix -----------------------------------------------------------------
+
+test "crash matrix: blob put failure never publishes or advances checkpoint" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    kv.fail_puts = true
+    let cfg = pipeline_cfg(0)
+    let record = big_record()
+    let first: Result<Commit, PipelineError> = try process_batch(cfg, [record], mut source, mut kv, mut publisher)
+    assert first is .Err(.Kv(_))
+    assert op_count(publisher.ops, "publish") == 0
+    assert op_count(kv.ops, "kv.cas") == 0
+    assert source.acked is .None
+
+}
+
+test "crash matrix: publish failure leaves blob idempotent for retry" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    publisher.fail_publish = true
+    let cfg = pipeline_cfg(0)
+    let record = big_record()
+    let first: Result<Commit, PipelineError> = try process_batch(cfg, [record.clone()], mut source, mut kv, mut publisher)
+    assert first is .Err(.Publish(_))
+    assert op_count(kv.ops, "kv.put") == 1
+    assert op_count(kv.ops, "kv.cas") == 0
+    assert source.acked is .None
+
+    publisher.fail_publish = false
+    let second = process_batch(cfg, [record], mut source, mut kv, mut publisher)?
+    assert second.published == 1 && second.offloaded == 1
+    assert kv.data.len() == 2
+    assert source.acked is .Some(_)
+    assert publisher.seen_ids.len() == 2
+    assert publisher.seen_ids[0] == publisher.seen_ids[1]
+
+}
+
+test "crash matrix: checkpoint failure after publish leaves source unacked and retries same ids" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    kv.fail_cas = true
+    let cfg = pipeline_cfg(0)
+    let record = big_record()
+    let first: Result<Commit, PipelineError> = try process_batch(cfg, [record.clone()], mut source, mut kv, mut publisher)
+    assert first is .Err(.Kv(_))
+    assert op_count(publisher.ops, "publish") == 1
+    assert op_count(kv.ops, "kv.cas") == 1
+    assert source.acked is .None
+
+    kv.fail_cas = false
+    let second = process_batch(cfg, [record], mut source, mut kv, mut publisher)?
+    assert second.published == 1 && second.checkpoint_advanced
+    assert source.acked is .Some(_)
+    assert publisher.seen_ids.len() == 2
+    assert publisher.seen_ids[0] == publisher.seen_ids[1]
+    assert op_count(kv.ops, "kv.cas") == 2
+
+}
+
+test "crash matrix: ack failure after checkpoint resumes with ack only" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    source.fail_ack = true
+    let cfg = pipeline_cfg(0)
+    let record = big_record()
+    let first: Result<Commit, PipelineError> = try process_batch(cfg, [record.clone()], mut source, mut kv, mut publisher)
+    assert first is .Err(.Source(_))
+    assert op_count(kv.ops, "kv.cas") == 1
+    assert op_count(publisher.ops, "publish") == 1
+    assert source.acked is .None
+
+    source.fail_ack = false
+    let second = process_batch(cfg, [record], mut source, mut kv, mut publisher)?
+    assert second.resumed
+    assert second.published == 0 && second.acked && !second.checkpoint_advanced
+    assert source.acked is .Some(_)
+    assert op_count(publisher.ops, "publish") == 1
+    assert op_count(kv.ops, "kv.put") == 1
+    assert op_count(kv.ops, "kv.cas") == 1
+
+}
+
+test "crash matrix: rejected confirm never checkpoints or acknowledges" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    publisher.reject = true
+    let cfg = PipelineConfig { source_id: "siscred" }
+    let first: Result<Commit, PipelineError> = try process_batch(cfg, [sample_record()], mut source, mut kv, mut publisher)
+    assert first is .Err(.ConfirmRejected { index: 0, code: 7 })
+    assert op_count(kv.ops, "kv.cas") == 0
+    assert source.acked is .None
+
+}
+
+test "poll_once polls a bounded batch and runs the full pipeline" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    source.next_batch = .Some(Batch {
+        records: [sample_record()],
+        next_position: .Some(sql_lsn()),
+        has_more: false,
+    })
+    let from = Position.SqlServer { lsn: "00000000000000000000", seqval: "0000000000000000" }
+    let cfg = PipelineConfig { source_id: "siscred" }
+    let commit = poll_once(cfg, from, 10, 65_536, 100, mut source, mut kv, mut publisher)?
+    assert commit.published == 1 && commit.acked
+    assert op_count(source.ops, "poll") == 1
+    assert source.acked is .Some(_)
+
+}
+
+test "pipeline advances an existing checkpoint with compare-and-swap" {
+    let clock = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic<u64>(move clock)
+    let source = FakeSource.new(clock.share())
+    defer source.close()
+    let kv = FakeKv.new(clock.share())
+    defer kv.close()
+    let publisher = FakePublisher.new(clock.share())
+    defer publisher.close()
+    let cfg = PipelineConfig { source_id: "siscred" }
+    let first = process_batch(cfg, [sample_record()], mut source, mut kv, mut publisher)?
+    assert first.published == 1 && first.checkpoint_advanced
+
+    let second_record = sample_record()
+    let second_pos = Position.SqlServer { lsn: "0000002a0000012c0004", seqval: "0000000000000001" }
+    second_record.position = second_pos.clone()
+    second_record.op = .Delete
+    let second = process_batch(cfg, [second_record], mut source, mut kv, mut publisher)?
+    assert second.published == 1 && second.checkpoint_advanced && !second.resumed
+    assert source.acked == .Some(second_pos)
+    assert op_count(kv.ops, "kv.cas") == 2
+    assert publisher.seen_ids.len() == 2 && publisher.seen_ids[0] != publisher.seen_ids[1]
+}

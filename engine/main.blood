@@ -1,0 +1,512 @@
+/// `arteria-cdc` CLI: `check`, `snapshot`, `run`, `status`, `rewind`, `blobd`, `cost`.
+namespace arteria.cdc.main
+
+/// Usage text shared by `--help` and usage errors.
+pub const USAGE: str = "usage: arteria-cdc <check|snapshot|run|status|rewind|blobd|cost> [options]\n  --config PATH     config file (default: arteria-cdc.toml)\n  --table NAME      table or collection (snapshot)\n  --source ID       source id (rewind/status)\n  --from-ms TS      rewind reference timestamp in Unix milliseconds (rewind)\n  --earliest        rewind to earliest retained position (rewind)\n  --listen ADDR     blob server listen address (blobd)\n  --once            run one poll/snapshot cycle then exit\n  --help            show this help\n"
+
+/// CLI argument errors.
+@derive(Eq, Show)
+pub enum CliError {
+    Usage(str)
+}
+
+/// Parsed common options.
+pub struct Options {
+    pub config_path: str = DEFAULT_CONFIG_PATH
+    pub table: str = ""
+    pub source: str = ""
+    pub from_ms: Option<u64> = .None
+    pub earliest: bool = false
+    pub listen: str = "127.0.0.1:8080"
+    pub once: bool = false
+    pub help: bool = false
+}
+
+/// Audit entry written to `cdc:v1:rewind:<source>` when a rewind is requested.
+@derive(Eq, Show, std.Json)
+pub struct RewindAudit {
+    pub source: str
+    pub at_ms: u64
+    pub mode: str
+    pub from_ms: Option<u64> = .None,
+    pub previous_checkpoint: Option<str> = .None,
+}
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit_line(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        std.sys.Stdio.write_out("\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn parse_from_ms(raw: str) -> u64 fails { CliError } {
+    let parsed: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail CliError.Usage("--from-ms expects a non-negative integer"),
+        std.Overflow {} => fail CliError.Usage("--from-ms is too large"),
+    }
+    parsed
+}
+
+priv fn parse_options(args: [str], start: u64) -> Options fails { CliError } {
+    let out = Options {}
+    let i: u64 = start
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            out.help = true
+            i += 1
+        } else if flag == "--config" {
+            if i + 1 >= args.len() { fail CliError.Usage("--config needs a path") }
+            out.config_path = args[i + 1].clone()
+            i += 2
+        } else if flag == "--table" {
+            if i + 1 >= args.len() { fail CliError.Usage("--table needs a name") }
+            out.table = args[i + 1].clone()
+            i += 2
+        } else if flag == "--source" {
+            if i + 1 >= args.len() { fail CliError.Usage("--source needs an id") }
+            out.source = args[i + 1].clone()
+            i += 2
+        } else if flag == "--from-ms" {
+            if i + 1 >= args.len() { fail CliError.Usage("--from-ms needs a timestamp") }
+            out.from_ms = .Some(parse_from_ms(args[i + 1])?)
+            i += 2
+        } else if flag == "--earliest" {
+            out.earliest = true
+            i += 1
+        } else if flag == "--listen" {
+            if i + 1 >= args.len() { fail CliError.Usage("--listen needs an address") }
+            out.listen = args[i + 1].clone()
+            i += 2
+        } else if flag == "--once" {
+            out.once = true
+            i += 1
+        } else {
+            fail CliError.Usage("unknown option '$flag'")
+        }
+    }
+    out
+}
+
+priv fn load_or_report(path: str) -> Option<EngineConfig> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let loaded: Result<EngineConfig, LoadError> = try load_config(path)
+    match loaded {
+        .Ok(cfg) => .Some(cfg),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(err)}")
+            .None
+        },
+    }
+}
+
+priv fn kv_kind_valid(kind: str) -> bool {
+    kind == "resp" || kind == "embedded" || kind == "s3"
+}
+
+priv fn source_kind_valid(kind: str) -> bool {
+    kind == "sqlserver" || kind == "mongodb"
+}
+
+priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    let opts = match parsed {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    if opts.help {
+        emit(USAGE)
+        return 0
+    }
+    let loaded = load_or_report(opts.config_path)
+    match loaded {
+        .None => 1,
+        .Some(cfg) => {
+            if !kv_kind_valid(cfg.kv_kind.trim()) {
+                std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${cfg.kv_kind}' (use resp|embedded|s3)")
+                return 1
+            }
+            if !source_kind_valid(cfg.source_kind.trim()) {
+                std.sys.Stdio.eprintln("arteria-cdc: unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)")
+                return 1
+            }
+            emit_line("source=${cfg.source_id} kind=${cfg.source_kind}")
+            emit_line("kv=${cfg.kv_kind}@${cfg.kv_endpoint} arteria=${cfg.arteria_nodes}")
+            emit_line("inline_max_bytes=${cfg.inline_max_bytes} chunk_size=${cfg.chunk_size} blob_ttl_ms=${cfg.blob_ttl_ms}")
+            emit_line("backup_interval_ms=${cfg.backup_interval_ms} backup_s3_uri=${cfg.backup_s3_uri}")
+            emit_line("ok: arteria-cdc config valid")
+            0
+        },
+    }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn s3_config_from(cfg: EngineConfig) -> arteria.cdc.kv.S3Config {
+    arteria.cdc.kv.S3Config {
+        endpoint: cfg.kv_s3_endpoint.clone(),
+        bucket: cfg.kv_s3_bucket.clone(),
+        r#region: cfg.kv_s3_region.clone(),
+        access_key: cfg.kv_s3_access_key.clone(),
+        secret_key: cfg.kv_s3_secret_key.clone(),
+        prefix: cfg.kv_s3_prefix.clone(),
+    }
+}
+
+priv fn status_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend, std.sys.Stdio } {
+    let source = if opts.source.len() > 0 { opts.source.clone() } else { cfg.source_id.clone() }
+    let cp_key = arteria.cdc.checkpoint_key(source)
+    let cp = match try KvBackend.get(cp_key) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc status: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    match cp {
+        .Some(raw) => {
+            let text = match try std.bytes.to_str(raw) {
+                .Ok(t) => t,
+                .Err(_) => "<non-utf8 checkpoint>",
+            }
+            emit_line("source=${source} checkpoint=${text}")
+        },
+        .None => emit_line("source=${source} checkpoint=none"),
+    }
+    let lease_key = arteria.cdc.lease_key(source)
+    match try KvBackend.get(lease_key) {
+        .Ok(.Some(raw)) => {
+            let text = match try std.bytes.to_str(raw) {
+                .Ok(t) => t,
+                .Err(_) => "<non-utf8 lease>",
+            }
+            emit_line("lease=${text}")
+        },
+        .Ok(.None) => emit_line("lease=none"),
+        .Err(e) => emit_line("lease=error:${std.text.show(e)}"),
+    }
+    0
+}
+
+priv fn rewind_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend, std.sys.Stdio, std.sys.Clock } {
+    if !opts.earliest && opts.from_ms is .None {
+        std.sys.Stdio.eprintln("arteria-cdc rewind: pass --from-ms <ts> or --earliest")
+        return 2
+    }
+    let source = if opts.source.len() > 0 { opts.source.clone() } else { cfg.source_id.clone() }
+    let cp_key = arteria.cdc.checkpoint_key(source)
+    let previous: Option<str> = match try KvBackend.get(cp_key) {
+        .Ok(.Some(raw)) => match try std.bytes.to_str(raw) {
+            .Ok(t) => Option.Some(t),
+            .Err(_) => Option<str>.None,
+        },
+        .Ok(.None) => Option<str>.None,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    match try KvBackend.delete(cp_key) {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    let table = if cfg.source_kind == "mongodb" { cfg.source_mongo_collection.clone() } else { cfg.source_table.clone() }
+    if table.len() > 0 {
+        let snap_key = arteria.cdc.snapshot_key(source, table)
+        match try KvBackend.delete(snap_key) {
+            .Ok(_) => (),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
+                return 1
+            },
+        }
+    }
+    let audit = RewindAudit {
+        source: source.clone(),
+        at_ms: wall_ms(),
+        mode: if opts.earliest { "earliest" } else { "from_ms" },
+        from_ms: opts.from_ms,
+        previous_checkpoint: previous,
+    }
+    let audit_key = "cdc:v1:rewind:${source}"
+    let audit_bytes = std.bytes.of_str(std.json.encode(audit))
+    let existing = match try KvBackend.get(audit_key) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    let written = match try KvBackend.cas(audit_key, existing, audit_bytes.view_of(), 0) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    if !written {
+        std.sys.Stdio.eprintln("arteria-cdc rewind: audit CAS conflict")
+        return 1
+    }
+    emit_line("rewound source=${source} mode=${if opts.earliest { "earliest" } else { "from_ms" }}; next poll starts at the source's earliest retained position")
+    0
+}
+
+priv fn with_kv_status(cfg: EngineConfig, opts: Options) -> u8
+    needs { std.sys.Host, http.Client, std.sys.Stdio }
+{
+    let kind = cfg.kv_kind.trim()
+    if kind == "resp" {
+        let urls = arteria.cdc.kv.parse_urls(cfg.kv_endpoint)
+        provide { Resp(urls) } { status_with_kv(cfg, opts) }
+    } else if kind == "embedded" {
+        let dir = std.path.join(cfg.state_dir, "kv")
+        provide { Embedded(dir) } { status_with_kv(cfg, opts) }
+    } else if kind == "s3" {
+        let s3cfg = s3_config_from(cfg)
+        provide { S3(s3cfg) } { status_with_kv(cfg, opts) }
+    } else {
+        std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${kind}'")
+        1
+    }
+}
+
+priv fn with_kv_rewind(cfg: EngineConfig, opts: Options) -> u8
+    needs { std.sys.Host, http.Client, std.sys.Stdio }
+{
+    let kind = cfg.kv_kind.trim()
+    if kind == "resp" {
+        let urls = arteria.cdc.kv.parse_urls(cfg.kv_endpoint)
+        provide { Resp(urls) } { rewind_with_kv(cfg, opts) }
+    } else if kind == "embedded" {
+        let dir = std.path.join(cfg.state_dir, "kv")
+        provide { Embedded(dir) } { rewind_with_kv(cfg, opts) }
+    } else if kind == "s3" {
+        let s3cfg = s3_config_from(cfg)
+        provide { S3(s3cfg) } { rewind_with_kv(cfg, opts) }
+    } else {
+        std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${kind}'")
+        1
+    }
+}
+
+priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, http.Client } {
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    let opts = match parsed {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    if opts.help {
+        emit(USAGE)
+        return 0
+    }
+    let loaded = load_or_report(opts.config_path.clone())
+    match loaded {
+        .None => 1,
+        .Some(cfg) => with_kv_status(cfg, opts),
+    }
+}
+
+priv fn cmd_rewind(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, http.Client } {
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    let opts = match parsed {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    if opts.help {
+        emit(USAGE)
+        return 0
+    }
+    let loaded = load_or_report(opts.config_path.clone())
+    match loaded {
+        .None => 1,
+        .Some(cfg) => with_kv_rewind(cfg, opts),
+    }
+}
+
+priv fn cmd_cost(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    match parsed {
+        .Ok(o) => if o.help { emit(USAGE); return 0 },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    let estimate = estimate(CostInputs {})
+    emit(estimate_report(estimate))
+    0
+}
+
+priv fn last_colon(addr: str) -> u64 {
+    let i: u64 = addr.len()
+    while i > 0 {
+        if addr.byte(i - 1) == ':' { return i - 1 }
+        i -= 1
+    }
+    0xffff_ffff_ffff_ffff
+}
+
+priv fn parse_port_from_listen(addr: str) -> u16 fails { CliError } {
+    let last = last_colon(addr)
+    if last == 0xffff_ffff_ffff_ffff { fail CliError.Usage("--listen expects host:port") }
+    let port_text = addr[last + 1..addr.len()].trim()
+    let parsed: u64 = try { std.num.parse_u64(port_text)? } catch {
+        std.Malformed { .. } => fail CliError.Usage("--listen has an invalid port"),
+        std.Overflow {} => fail CliError.Usage("--listen has an invalid port"),
+    }
+    if parsed == 0 || parsed > 65535 {
+        fail CliError.Usage("--listen port is outside 1..65535")
+    }
+    parsed.to_u16()
+}
+
+priv fn cmd_blobd(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host }
+{
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    let opts = match parsed {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    if opts.help {
+        emit(USAGE)
+        return 0
+    }
+    let loaded = load_or_report(opts.config_path.clone())
+    let cfg = match loaded {
+        .None => return 1,
+        .Some(c) => c,
+    }
+    let port = match try parse_port_from_listen(opts.listen.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    let dir = std.path.join(cfg.state_dir, "kv")
+    emit_line("arteria-cdc blobd: serving /blob/<key> on 0.0.0.0:${port} from ${dir}")
+    provide { arteria.cdc.kv.BlobApp(dir) } {
+        let ok: bool = try {
+            let _ = http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            http.RouteConflict.Duplicate { .. } => false,
+            http.RouteConflict.AmbiguousParam { .. } => false,
+            http.RouteConflict.AmbiguousAffix { .. } => false,
+            http.RouteConflict.DuplicateRouteId { .. } => false,
+            http.RouteConflict.InvalidPattern { .. } => false,
+            http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+        }
+        if ok {
+            0
+        } else {
+            std.sys.Stdio.eprintln("arteria-cdc blobd: server failed")
+            1
+        }
+    }
+}
+
+priv fn cmd_placeholder(cmd: str, args: [str], note: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed: Result<Options, CliError> = try parse_options(args, 1)
+    let opts = match parsed {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    if opts.help {
+        emit(USAGE)
+        return 0
+    }
+    let loaded = load_or_report(opts.config_path)
+    match loaded {
+        .None => 1,
+        .Some(cfg) => {
+            let extra: str = if cmd == "snapshot" {
+                " table=${if opts.table.len() > 0 { opts.table } else { "*" }}"
+            } else if cmd == "blobd" {
+                " listen=${opts.listen}"
+            } else {
+                ""
+            }
+            std.sys.Stdio.eprintln("arteria-cdc ${cmd}: ${note} source=${cfg.source_id}${extra}")
+            3
+        },
+    }
+}
+
+priv fn dispatch(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, http.Client }
+{
+    if args.is_empty() {
+        emit(USAGE)
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        emit(USAGE)
+        0
+    } else if cmd == "--version" || cmd == "version" {
+        emit_line("arteria-cdc 0.1.0")
+        0
+    } else if cmd == "check" {
+        cmd_check(args)
+    } else if cmd == "status" {
+        cmd_status(args)
+    } else if cmd == "rewind" {
+        cmd_rewind(args)
+    } else if cmd == "cost" {
+        cmd_cost(args)
+    } else if cmd == "snapshot" {
+        cmd_placeholder("snapshot", args, "snapshot publish loop needs the arteria.client package pin")
+    } else if cmd == "run" {
+        cmd_placeholder("run", args, "live publish loop needs the arteria.client package pin")
+    } else if cmd == "blobd" {
+        cmd_blobd(args)
+    } else {
+        std.sys.Stdio.eprintln("arteria-cdc: unknown command '$cmd'")
+        emit(USAGE)
+        2
+    }
+}
+
+/// Process entry point.
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        dispatch(args)
+    }
+}

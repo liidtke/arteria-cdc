@@ -1,0 +1,269 @@
+// Dynamic libmongoc/libbson shim for arteria-cdc MongoDB plugin.
+//
+// Loaded through dlopen/dlsym at runtime, so Blood check/test/build works without MongoDB C
+// driver headers/libraries installed. Runtime images install libmongoc-1.0 / libbson-1.0.
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdbool.h>
+
+typedef struct _bson_t bson_t;
+typedef struct _mongoc_client_t mongoc_client_t;
+typedef struct _mongoc_collection_t mongoc_collection_t;
+typedef struct _mongoc_change_stream_t mongoc_change_stream_t;
+typedef struct _mongoc_read_prefs_t mongoc_read_prefs_t;
+
+typedef struct {
+    uint32_t domain;
+    uint32_t code;
+    char message[504];
+} BsonError;
+
+static void *mongo_lib = NULL;
+static void *bson_lib = NULL;
+static int libs_tried = 0;
+
+static bool (*p_mongoc_init)(void);
+static mongoc_client_t *(*p_mongoc_client_new)(const char *);
+static void (*p_mongoc_client_destroy)(mongoc_client_t *);
+static bool (*p_mongoc_client_command_simple)(mongoc_client_t *, const char *, const bson_t *, const mongoc_read_prefs_t *, bson_t *, BsonError *);
+static mongoc_collection_t *(*p_mongoc_client_get_collection)(mongoc_client_t *, const char *, const char *);
+static void (*p_mongoc_collection_destroy)(mongoc_collection_t *);
+static mongoc_change_stream_t *(*p_mongoc_collection_watch)(mongoc_collection_t *, const bson_t *, const bson_t *);
+static const bson_t *(*p_mongoc_change_stream_next)(mongoc_change_stream_t *);
+static bool (*p_mongoc_change_stream_error_document)(mongoc_change_stream_t *, BsonError *, const bson_t **);
+static void (*p_mongoc_change_stream_destroy)(mongoc_change_stream_t *);
+
+static bson_t *(*p_bson_new_from_json)(const uint8_t *, ssize_t, BsonError *);
+static bson_t *(*p_bson_new)(void);
+static void (*p_bson_destroy)(bson_t *);
+static char *(*p_bson_as_relaxed_extended_json)(const bson_t *, size_t *);
+static void (*p_bson_free)(void *);
+
+static void write_err(char *buf, size_t cap, size_t *len, const char *msg) {
+    if (!buf || cap == 0) { if (len) *len = 0; return; }
+    size_t n = strlen(msg);
+    if (n >= cap) n = cap - 1;
+    memcpy(buf, msg, n);
+    if (len) *len = n;
+}
+
+static void write_err_code(char *buf, size_t cap, size_t *len, uint32_t code, const char *msg) {
+    char tmp[768];
+    snprintf(tmp, sizeof(tmp), "%u: %s", code, msg);
+    write_err(buf, cap, len, tmp);
+}
+
+static int load_libs(void) {
+    if (libs_tried) return mongo_lib && bson_lib;
+    libs_tried = 1;
+    const char *bson_names[] = {"libbson-1.0.so.0", "libbson-1.0.so", NULL};
+    const char *mongo_names[] = {"libmongoc-1.0.so.0", "libmongoc-1.0.so", NULL};
+    for (int i = 0; bson_names[i] && !bson_lib; i++) bson_lib = dlopen(bson_names[i], RTLD_NOW | RTLD_LOCAL);
+    for (int i = 0; mongo_names[i] && !mongo_lib; i++) mongo_lib = dlopen(mongo_names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!bson_lib || !mongo_lib) return 0;
+#define LOAD_LIB(lib, var, sym) do { *(void **)(&var) = dlsym((lib), (sym)); if (!var) return 0; } while (0)
+    LOAD_LIB(mongo_lib, p_mongoc_init, "mongoc_init");
+    LOAD_LIB(mongo_lib, p_mongoc_client_new, "mongoc_client_new");
+    LOAD_LIB(mongo_lib, p_mongoc_client_destroy, "mongoc_client_destroy");
+    LOAD_LIB(mongo_lib, p_mongoc_client_command_simple, "mongoc_client_command_simple");
+    LOAD_LIB(mongo_lib, p_mongoc_client_get_collection, "mongoc_client_get_collection");
+    LOAD_LIB(mongo_lib, p_mongoc_collection_destroy, "mongoc_collection_destroy");
+    LOAD_LIB(mongo_lib, p_mongoc_collection_watch, "mongoc_collection_watch");
+    LOAD_LIB(mongo_lib, p_mongoc_change_stream_next, "mongoc_change_stream_next");
+    LOAD_LIB(mongo_lib, p_mongoc_change_stream_error_document, "mongoc_change_stream_error_document");
+    LOAD_LIB(mongo_lib, p_mongoc_change_stream_destroy, "mongoc_change_stream_destroy");
+    LOAD_LIB(bson_lib, p_bson_new_from_json, "bson_new_from_json");
+    LOAD_LIB(bson_lib, p_bson_new, "bson_new");
+    LOAD_LIB(bson_lib, p_bson_destroy, "bson_destroy");
+    LOAD_LIB(bson_lib, p_bson_as_relaxed_extended_json, "bson_as_relaxed_extended_json");
+    LOAD_LIB(bson_lib, p_bson_free, "bson_free");
+#undef LOAD_LIB
+    p_mongoc_init();
+    return 1;
+}
+
+typedef struct {
+    mongoc_client_t *client;
+} BcdcMongo;
+
+typedef struct {
+    mongoc_collection_t *coll;
+    mongoc_change_stream_t *stream;
+} BcdcMongoWatch;
+
+static char *make_cstr(const uint8_t *bytes, size_t len) {
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    if (len) memcpy(out, bytes, len);
+    out[len] = 0;
+    return out;
+}
+
+static int copy_json_out(const char *json, size_t json_len, unsigned char *out, size_t out_cap,
+                         size_t *out_len, char *err_buf, size_t err_cap, size_t *err_len) {
+    if (out_len) *out_len = json_len;
+    if (!out || json_len > out_cap) {
+        write_err(err_buf, err_cap, err_len, "output buffer too small");
+        return 2;
+    }
+    memcpy(out, json, json_len);
+    return 0;
+}
+
+void *blood_cdc_mongo_open(const uint8_t *uri, size_t uri_len, char *err_buf, size_t err_cap, size_t *err_len) {
+    if (err_len) *err_len = 0;
+    if (!load_libs()) {
+        write_err(err_buf, err_cap, err_len, "cannot load libmongoc-1.0 / libbson-1.0");
+        return NULL;
+    }
+    char *uri_c = make_cstr(uri, uri_len);
+    if (!uri_c) { write_err(err_buf, err_cap, err_len, "out of memory"); return NULL; }
+    mongoc_client_t *client = p_mongoc_client_new(uri_c);
+    free(uri_c);
+    if (!client) {
+        write_err(err_buf, err_cap, err_len, "mongoc_client_new failed (invalid URI or driver error)");
+        return NULL;
+    }
+    BcdcMongo *h = (BcdcMongo *)calloc(1, sizeof(BcdcMongo));
+    if (!h) { p_mongoc_client_destroy(client); write_err(err_buf, err_cap, err_len, "out of memory"); return NULL; }
+    h->client = client;
+    return h;
+}
+
+void blood_cdc_mongo_close(void *handle) {
+    BcdcMongo *h = (BcdcMongo *)handle;
+    if (!h) return;
+    if (h->client && p_mongoc_client_destroy) p_mongoc_client_destroy(h->client);
+    free(h);
+}
+
+int blood_cdc_mongo_command(void *handle, const uint8_t *db, size_t db_len,
+                            const uint8_t *cmd, size_t cmd_len,
+                            unsigned char *out, size_t out_cap, size_t *out_len,
+                            char *err_buf, size_t err_cap, size_t *err_len) {
+    if (out_len) *out_len = 0;
+    if (err_len) *err_len = 0;
+    BcdcMongo *h = (BcdcMongo *)handle;
+    if (!h) { write_err(err_buf, err_cap, err_len, "mongodb connection not open"); return 1; }
+    char *db_c = make_cstr(db, db_len);
+    if (!db_c) { write_err(err_buf, err_cap, err_len, "out of memory"); return 1; }
+    BsonError berr;
+    memset(&berr, 0, sizeof(berr));
+    bson_t *cmd_bson = p_bson_new_from_json(cmd, (ssize_t)cmd_len, &berr);
+    if (!cmd_bson) {
+        free(db_c);
+        write_err_code(err_buf, err_cap, err_len, berr.code, berr.message[0] ? berr.message : "invalid command JSON");
+        return 1;
+    }
+    bson_t *reply = p_bson_new();
+    if (!reply) { p_bson_destroy(cmd_bson); free(db_c); write_err(err_buf, err_cap, err_len, "out of memory"); return 1; }
+    memset(&berr, 0, sizeof(berr));
+    bool ok = p_mongoc_client_command_simple(h->client, db_c, cmd_bson, NULL, reply, &berr);
+    free(db_c);
+    if (!ok) {
+        p_bson_destroy(reply);
+        p_bson_destroy(cmd_bson);
+        write_err_code(err_buf, err_cap, err_len, berr.code, berr.message[0] ? berr.message : "command failed");
+        return 1;
+    }
+    size_t json_len = 0;
+    char *json = p_bson_as_relaxed_extended_json(reply, &json_len);
+    p_bson_destroy(reply);
+    p_bson_destroy(cmd_bson);
+    if (!json) { write_err(err_buf, err_cap, err_len, "command reply serialization failed"); return 1; }
+    int rc = copy_json_out(json, json_len, out, out_cap, out_len, err_buf, err_cap, err_len);
+    p_bson_free(json);
+    return rc;
+}
+
+void *blood_cdc_mongo_watch_start(void *handle, const uint8_t *db, size_t db_len,
+                                  const uint8_t *coll_name, size_t coll_len,
+                                  const uint8_t *opts_json, size_t opts_len,
+                                  char *err_buf, size_t err_cap, size_t *err_len) {
+    if (err_len) *err_len = 0;
+    BcdcMongo *h = (BcdcMongo *)handle;
+    if (!h) { write_err(err_buf, err_cap, err_len, "mongodb connection not open"); return NULL; }
+    char *db_c = make_cstr(db, db_len);
+    char *coll_c = make_cstr(coll_name, coll_len);
+    if (!db_c || !coll_c) { free(db_c); free(coll_c); write_err(err_buf, err_cap, err_len, "out of memory"); return NULL; }
+    BsonError berr;
+    memset(&berr, 0, sizeof(berr));
+    const char *opts_src = opts_len ? (const char *)opts_json : "{}";
+    size_t opts_src_len = opts_len ? opts_len : 2;
+    bson_t *opts = p_bson_new_from_json((const uint8_t *)opts_src, (ssize_t)opts_src_len, &berr);
+    if (!opts) {
+        free(db_c); free(coll_c);
+        write_err_code(err_buf, err_cap, err_len, berr.code, berr.message[0] ? berr.message : "invalid watch options JSON");
+        return NULL;
+    }
+    bson_t *pipeline = p_bson_new_from_json((const uint8_t *)"[]", 2, &berr);
+    if (!pipeline) {
+        p_bson_destroy(opts); free(db_c); free(coll_c);
+        write_err(err_buf, err_cap, err_len, "invalid empty pipeline");
+        return NULL;
+    }
+    mongoc_collection_t *coll = p_mongoc_client_get_collection(h->client, db_c, coll_c);
+    free(db_c); free(coll_c);
+    if (!coll) {
+        p_bson_destroy(pipeline); p_bson_destroy(opts);
+        write_err(err_buf, err_cap, err_len, "mongoc_client_get_collection failed");
+        return NULL;
+    }
+    mongoc_change_stream_t *stream = p_mongoc_collection_watch(coll, pipeline, opts);
+    p_bson_destroy(pipeline);
+    p_bson_destroy(opts);
+    if (!stream) {
+        p_mongoc_collection_destroy(coll);
+        write_err(err_buf, err_cap, err_len, "mongoc_collection_watch failed");
+        return NULL;
+    }
+    BcdcMongoWatch *w = (BcdcMongoWatch *)calloc(1, sizeof(BcdcMongoWatch));
+    if (!w) {
+        p_mongoc_change_stream_destroy(stream);
+        p_mongoc_collection_destroy(coll);
+        write_err(err_buf, err_cap, err_len, "out of memory");
+        return NULL;
+    }
+    w->coll = coll;
+    w->stream = stream;
+    return w;
+}
+
+// Returns 0 event (+json), 1 stream error (+code: message), 2 end, 3 output buffer too small.
+int blood_cdc_mongo_watch_next(void *watch_handle, unsigned char *out, size_t out_cap, size_t *out_len,
+                               char *err_buf, size_t err_cap, size_t *err_len) {
+    if (out_len) *out_len = 0;
+    if (err_len) *err_len = 0;
+    BcdcMongoWatch *w = (BcdcMongoWatch *)watch_handle;
+    if (!w) { write_err(err_buf, err_cap, err_len, "watch not open"); return 1; }
+    const bson_t *doc = p_mongoc_change_stream_next(w->stream);
+    if (doc) {
+        size_t json_len = 0;
+        char *json = p_bson_as_relaxed_extended_json(doc, &json_len);
+        if (!json) { write_err(err_buf, err_cap, err_len, "event serialization failed"); return 1; }
+        int rc = copy_json_out(json, json_len, out, out_cap, out_len, err_buf, err_cap, err_len);
+        p_bson_free(json);
+        return rc == 2 ? 3 : 0;
+    }
+    BsonError berr;
+    memset(&berr, 0, sizeof(berr));
+    const bson_t *reply = NULL;
+    bool has_err = p_mongoc_change_stream_error_document(w->stream, &berr, &reply);
+    if (has_err) {
+        write_err_code(err_buf, err_cap, err_len, berr.code, berr.message[0] ? berr.message : "change stream error");
+        return 1;
+    }
+    return 2;
+}
+
+void blood_cdc_mongo_watch_destroy(void *watch_handle) {
+    BcdcMongoWatch *w = (BcdcMongoWatch *)watch_handle;
+    if (!w) return;
+    if (w->stream) p_mongoc_change_stream_destroy(w->stream);
+    if (w->coll) p_mongoc_collection_destroy(w->coll);
+    free(w);
+}

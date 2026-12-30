@@ -1,0 +1,547 @@
+/// Consumer-side hydration for inline and Kvrocks-offloaded CDC envelopes.
+///
+/// The library parses the envelope, applies an optional pre-hydration filter before touching KV,
+/// fetches `ref` blobs from a read-only `BlobBackend` (a single MGET for chunked blobs and for
+/// batches), verifies the fixed 45-byte header, configured maximum size and SHA-256 digests,
+/// decompresses zstd, decodes the `ChangeRecord`, and classifies ACK/NACK/DeadLetter outcomes.
+namespace arteria.cdc.hydrate
+
+@derive(Eq, Show)
+pub enum HydrateError {
+    InvalidHeader
+    UnsupportedVersion
+    UnsupportedCodec
+    TooLarge
+    ChunkMismatch
+    Corrupt
+    HashMismatch
+    InvalidUtf8
+    BadJson
+    BlobMissing(str)
+    Kv(str)
+}
+
+pub fn HydrateError.is_blob_missing(e: HydrateError) -> bool {
+    match e {
+        .BlobMissing(_) => true,
+        _ => false,
+    }
+}
+
+pub fn HydrateError.is_hash_mismatch(e: HydrateError) -> bool {
+    match e {
+        .HashMismatch => true,
+        _ => false,
+    }
+}
+
+pub fn HydrateError.is_transient(e: HydrateError) -> bool {
+    match e {
+        .Kv(_) => true,
+        _ => false,
+    }
+}
+
+/// What the handler says after seeing the decoded record.
+@derive(Eq, Show)
+pub enum HandlerOutcome {
+    Ok
+    Retry(str)
+    DeadLetter(str)
+}
+
+/// The settlement decision for one delivery. Never `Ack`/`SkippedAck` on missing/corrupt blobs.
+@derive(Eq, Show)
+pub enum ConsumerOutcome {
+    Ack
+    SkippedAck
+    Retry(str)
+    DeadLetter(str)
+}
+
+/// Read-only blob operations used by consumers. Production layers talk to a Kvrocks replica;
+/// tests provide an in-memory layer. Consumers only ever call GET/MGET.
+pub service BlobBackend {
+    fn get(key: str) -> Option<Vec<u8>> fails { HydrateError }
+    fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError }
+}
+
+/// Read-only RESP layer that rotates across comma-separated or pre-split Kvrocks endpoints.
+pub layer RespBlob(move urls: Vec<str>): BlobBackend
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn get(key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        resp_get(urls, key)?
+    }
+    fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        resp_get_many(urls, keys)?
+    }
+}
+
+/// Splits a comma-separated KV endpoint list (`redis://a:6666,redis://b:6666`).
+pub fn parse_urls(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = text.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if t.len() > 0 {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Builds the root and chunk keys fetched for a chunked blob.
+pub fn chunk_keys(root_key: str, chunk_count: u16) -> Vec<str> {
+    let keys = Vec.with_capacity<str>(chunk_count.to_u64() + 1)
+    keys.push(root_key.clone())
+    for i in 0..chunk_count.to_u64() {
+        keys.push("${root_key}:${i}")
+    }
+    keys
+}
+
+priv fn redis_connect(url: str) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { HydrateError }
+{
+    let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(url)
+    match connected {
+        .Ok(client) => client,
+        .Err(e) => fail HydrateError.Kv(std.text.show(e)),
+    }
+}
+
+priv fn resp_get(urls: [str], key: str) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { HydrateError }
+{
+    if urls.len() == 0 {
+        fail HydrateError.Kv("no KV endpoints configured")
+    }
+    let last: HydrateError = HydrateError.Kv("no reachable KV endpoint")
+    for i in 0..urls.len() {
+        let fetched: Result<Option<Vec<u8>>, HydrateError> = try {
+            let client = redis_connect(urls[i])?
+            defer client.close()
+            let reply: Result<Option<Vec<u8>>, redis.Error> = try client.get(key)
+            match reply {
+                .Ok(value) => value,
+                .Err(e) => fail HydrateError.Kv(std.text.show(e)),
+            }
+        }
+        match fetched {
+            .Ok(value) => return value,
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+priv fn resp_get_many(urls: [str], keys: [str]) -> Vec<Option<Vec<u8>>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { HydrateError }
+{
+    if urls.len() == 0 {
+        fail HydrateError.Kv("no KV endpoints configured")
+    }
+    let last: HydrateError = HydrateError.Kv("no reachable KV endpoint")
+    for i in 0..urls.len() {
+        let fetched: Result<Vec<Option<Vec<u8>>>, HydrateError> = try {
+            let client = redis_connect(urls[i])?
+            defer client.close()
+            let reply: Result<Vec<Option<Vec<u8>>>, redis.Error> = try client.mget(keys)
+            match reply {
+                .Ok(values) => values,
+                .Err(e) => fail HydrateError.Kv(std.text.show(e)),
+            }
+        }
+        match fetched {
+            .Ok(values) => return values,
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+/// Parses an Arteria message body into an Envelope v1.
+pub fn parse_envelope(json: str) -> Result<arteria.cdc.Envelope, HydrateError> {
+    let decoded: Result<arteria.cdc.Envelope, std.json.Bad> = try arteria.cdc.decode_envelope(json)
+    match decoded {
+        .Ok(env) => {
+            if env.v != arteria.cdc.ENVELOPE_VERSION {
+                .Err(HydrateError.UnsupportedVersion)
+            } else {
+                .Ok(env)
+            }
+        },
+        .Err(_) => .Err(HydrateError.BadJson),
+    }
+}
+
+priv fn map_codec(e: arteria.cdc.CodecError) -> HydrateError {
+    match e {
+        .InvalidHeader(_) => HydrateError.InvalidHeader,
+        .UnsupportedVersion(_) => HydrateError.UnsupportedVersion,
+        .UnsupportedCodec(_) => HydrateError.UnsupportedCodec,
+        .TooLarge => HydrateError.TooLarge,
+        .ChunkMismatch => HydrateError.ChunkMismatch,
+        .Corrupt => HydrateError.Corrupt,
+        .HashMismatch => HydrateError.HashMismatch,
+        .InvalidUtf8 => HydrateError.InvalidUtf8,
+    }
+}
+
+priv fn decode_header(bytes: [u8]) -> arteria.cdc.BlobHeader fails { HydrateError } {
+    let header: Result<arteria.cdc.BlobHeader, arteria.cdc.CodecError> = try arteria.cdc.decode_header(bytes)
+    match header {
+        .Ok(h) => h,
+        .Err(e) => fail map_codec(e),
+    }
+}
+
+priv fn decode_record_json(json: str) -> arteria.cdc.ChangeRecord fails { HydrateError } {
+    let record: Result<arteria.cdc.ChangeRecord, std.json.Bad> = try arteria.cdc.decode_record(json)
+    match record {
+        .Ok(r) => r,
+        .Err(_) => fail HydrateError.BadJson,
+    }
+}
+
+priv fn decode_hex_blob(hex: str) -> Vec<u8> fails { HydrateError } {
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    match decoded {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail HydrateError.InvalidHeader,
+    }
+}
+
+priv fn hydrate_inline_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -> arteria.cdc.ChangeRecord
+    fails { HydrateError }
+{
+    let blob_hex = match env.payload {
+        .Inline { blob } => blob,
+        .Ref { .. } => fail HydrateError.InvalidHeader,
+    }
+    let bytes = decode_hex_blob(blob_hex)?
+    let header = decode_header(bytes.view_of())?
+    if (header.flags & arteria.cdc.FLAG_CHUNKED) != 0 {
+        fail HydrateError.InvalidHeader
+    }
+    if header.uncompressed_len.to_u64() > max_uncompressed {
+        fail HydrateError.TooLarge
+    }
+    let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_blob(bytes)
+    let json = match decoded {
+        .Ok(text) => text,
+        .Err(e) => fail map_codec(e),
+    }
+    decode_record_json(json)?
+}
+
+/// Decodes a non-chunked inline envelope. This never calls KV.
+pub fn hydrate_inline(env: arteria.cdc.Envelope, max_uncompressed: u64) -> Result<arteria.cdc.ChangeRecord, HydrateError> {
+    try hydrate_inline_inner(env, max_uncompressed)
+}
+
+priv fn decode_ref_blob(
+    key: str,
+    sha256: str,
+    uncompressed_len: u64,
+    compressed_len: u64,
+    chunked: bool,
+    chunk_count: u16,
+    max_uncompressed: u64,
+    root: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
+) -> arteria.cdc.ChangeRecord fails { HydrateError } {
+    if uncompressed_len > max_uncompressed {
+        fail HydrateError.TooLarge
+    }
+    let header = decode_header(root.view_of())?
+    if header.uncompressed_len.to_u64() > max_uncompressed {
+        fail HydrateError.TooLarge
+    }
+    if header.uncompressed_len.to_u64() != uncompressed_len {
+        fail HydrateError.ChunkMismatch
+    }
+    let header_chunked = (header.flags & arteria.cdc.FLAG_CHUNKED) != 0
+    if header_chunked != chunked {
+        fail HydrateError.ChunkMismatch
+    }
+    if header.chunk_count != chunk_count {
+        fail HydrateError.ChunkMismatch
+    }
+    let header_hex = std.enc.hex_str(header.sha256)
+    if !sha256.eq_ignore_ascii_case(header_hex) {
+        fail HydrateError.HashMismatch
+    }
+    let json: str = if chunked {
+        if root.len() != arteria.cdc.BLOB_HEADER_LEN {
+            fail HydrateError.InvalidHeader
+        }
+        let total: u64 = 0
+        for i in 0..chunks.len() {
+            total += chunks[i].len()
+        }
+        if total != compressed_len {
+            fail HydrateError.ChunkMismatch
+        }
+        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_chunked(root, chunks)
+        match decoded {
+            .Ok(text) => text,
+            .Err(e) => fail map_codec(e),
+        }
+    } else {
+        if chunks.len() != 0 {
+            fail HydrateError.ChunkMismatch
+        }
+        if root.len() < arteria.cdc.BLOB_HEADER_LEN {
+            fail HydrateError.InvalidHeader
+        }
+        if root.len() - arteria.cdc.BLOB_HEADER_LEN != compressed_len {
+            fail HydrateError.ChunkMismatch
+        }
+        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_blob(root)
+        match decoded {
+            .Ok(text) => text,
+            .Err(e) => fail map_codec(e),
+        }
+    }
+    decode_record_json(json)?
+}
+
+priv fn ref_fields(env: arteria.cdc.Envelope) -> (str, str, u64, u64, bool, u16) fails { HydrateError } {
+    match env.payload {
+        .Inline { .. } => fail HydrateError.InvalidHeader,
+        .Ref { key, sha256, uncompressed_len, compressed_len, chunked, chunk_count } => {
+            (key.clone(), sha256.clone(), uncompressed_len, compressed_len, chunked, chunk_count)
+        },
+    }
+}
+
+priv fn hydrate_ref_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -> arteria.cdc.ChangeRecord
+    needs { BlobBackend }
+    fails { HydrateError }
+{
+    let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields(env)?
+    if uncompressed_len > max_uncompressed {
+        fail HydrateError.TooLarge
+    }
+    if chunked {
+        if chunk_count == 0 {
+            fail HydrateError.ChunkMismatch
+        }
+        let keys = chunk_keys(key, chunk_count)
+        let values = BlobBackend.get_many(keys)?
+        if values.len() != chunk_count.to_u64() + 1 {
+            fail HydrateError.ChunkMismatch
+        }
+        let root_opt: Option<Vec<u8>> = .None
+        let chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(chunk_count.to_u64())
+        for i in 0..values.len() {
+            let found: Option<Vec<u8>> = match values.get_cloned(i) {
+                .Some(v) => v,
+                .None => Option<Vec<u8>>.None,
+            }
+            match found {
+                .Some(bytes) => {
+                    if i == 0 {
+                        root_opt = .Some(bytes)
+                    } else {
+                        chunks.push(bytes)
+                    }
+                },
+                .None => {
+                    let missing = if i == 0 { key.clone() } else { "${key}:${i - 1}" }
+                    fail HydrateError.BlobMissing(missing)
+                },
+            }
+        }
+        let .Some(root) = root_opt else { fail HydrateError.ChunkMismatch }
+        decode_ref_blob(key, sha256, uncompressed_len, compressed_len, true, chunk_count, max_uncompressed, root, chunks)?
+    } else {
+        let root_opt = BlobBackend.get(key)?
+        let .Some(root) = root_opt else { fail HydrateError.BlobMissing(key) }
+        decode_ref_blob(key, sha256, uncompressed_len, compressed_len, false, 0, max_uncompressed, root, Vec.new<Vec<u8>>())?
+    }
+}
+
+/// Hydrates one envelope: inline decodes locally, ref fetches the root blob (or all chunks in one
+/// MGET) through the provided `BlobBackend`.
+pub fn hydrate_envelope(env: arteria.cdc.Envelope, max_uncompressed: u64) -> Result<arteria.cdc.ChangeRecord, HydrateError>
+    needs { BlobBackend }
+{
+    let is_inline = match env.payload {
+        .Inline { .. } => true,
+        .Ref { .. } => false,
+    }
+    if is_inline {
+        try hydrate_inline_inner(env, max_uncompressed)
+    } else {
+        try hydrate_ref_inner(env, max_uncompressed)
+    }
+}
+
+priv struct BatchPlan {
+    env: arteria.cdc.Envelope,
+    root_at: Option<u64>,
+}
+
+priv fn value_at(values: [Option<Vec<u8>>], index: u64) -> Option<Vec<u8>> {
+    if index >= values.len() {
+        return .None
+    }
+    values[index].clone()
+}
+
+/// Hydrates a batch of envelopes with one MGET for all referenced roots and chunks.
+pub fn hydrate_batch(envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64)
+    -> Vec<Result<arteria.cdc.ChangeRecord, HydrateError>>
+    needs { BlobBackend }
+    fails { HydrateError }
+{
+    let plans = Vec.with_capacity<BatchPlan>(envelopes.len())
+    let keys: Vec<str> = []
+    for i in 0..envelopes.len() {
+        let env = envelopes[i].clone()
+        match env.payload {
+            .Inline { .. } => plans.push(BatchPlan { env: env, root_at: .None }),
+            .Ref { key, chunked, chunk_count, .. } => {
+                let at = keys.len()
+                keys.push(key.clone())
+                if chunked {
+                    for j in 0..chunk_count.to_u64() {
+                        keys.push("${key}:${j}")
+                    }
+                }
+                plans.push(BatchPlan { env: env, root_at: .Some(at) })
+            },
+        }
+    }
+    let values: Vec<Option<Vec<u8>>> = if keys.len() > 0 {
+        BlobBackend.get_many(keys)?
+    } else {
+        Vec.new<Option<Vec<u8>>>()
+    }
+    let out = Vec.with_capacity<Result<arteria.cdc.ChangeRecord, HydrateError>>(plans.len())
+    for i in 0..plans.len() {
+        let plan = plans[i].clone()
+        match plan.root_at {
+            .None => out.push(try hydrate_inline_inner(plan.env, max_uncompressed)),
+            .Some(at) => {
+                let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields(plan.env)?
+                if uncompressed_len > max_uncompressed {
+                    let err: Result<arteria.cdc.ChangeRecord, HydrateError> = .Err(HydrateError.TooLarge)
+                    out.push(err)
+                    continue
+                }
+                let root_opt = value_at(values.view_of(), at)
+                let root = match root_opt {
+                    .Some(r) => r,
+                    .None => {
+                        let err: Result<arteria.cdc.ChangeRecord, HydrateError> = .Err(HydrateError.BlobMissing(key))
+                        out.push(err)
+                        continue
+                    },
+                }
+                if chunked {
+                    if chunk_count == 0 {
+                        let err: Result<arteria.cdc.ChangeRecord, HydrateError> = .Err(HydrateError.ChunkMismatch)
+                        out.push(err)
+                        continue
+                    }
+                    let chunks = Vec.with_capacity<Vec<u8>>(chunk_count.to_u64())
+                    let missing: Option<str> = .None
+                    for c in 0..chunk_count.to_u64() {
+                        match value_at(values.view_of(), at + 1 + c) {
+                            .Some(bytes) => chunks.push(bytes),
+                            .None => {
+                                if missing.is_none() {
+                                    missing = .Some("${key}:${c}")
+                                }
+                            },
+                        }
+                    }
+                    if missing is .Some(mk) {
+                        let err: Result<arteria.cdc.ChangeRecord, HydrateError> = .Err(HydrateError.BlobMissing(mk))
+                        out.push(err)
+                        continue
+                    }
+                    let decoded: Result<arteria.cdc.ChangeRecord, HydrateError> = try decode_ref_blob(
+                        key, sha256, uncompressed_len, compressed_len, true, chunk_count,
+                        max_uncompressed, root, chunks)
+                    out.push(decoded)
+                } else {
+                    let decoded: Result<arteria.cdc.ChangeRecord, HydrateError> = try decode_ref_blob(
+                        key, sha256, uncompressed_len, compressed_len, false, 0,
+                        max_uncompressed, root, Vec.new<Vec<u8>>())
+                    out.push(decoded)
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Blood consumer state machine for a single delivery. It never deletes blobs.
+@derive(Copy)
+pub struct CdcConsumer {
+    pub max_uncompressed: u64 = arteria.cdc.DEFAULT_MAX_UNCOMPRESSED
+    pub dead_letter_on_missing: bool = false
+}
+
+pub fn CdcConsumer.new(max_uncompressed: u64 = arteria.cdc.DEFAULT_MAX_UNCOMPRESSED, dead_letter_on_missing: bool = false) -> CdcConsumer {
+    CdcConsumer { max_uncompressed, dead_letter_on_missing }
+}
+
+priv fn classify_hydrate_error(e: HydrateError, dead_on_missing: bool) -> ConsumerOutcome {
+    match e {
+        .BlobMissing(key) => {
+            if dead_on_missing {
+                ConsumerOutcome.DeadLetter("missing blob ${key}")
+            } else {
+                ConsumerOutcome.Retry("missing blob ${key}")
+            }
+        },
+        .HashMismatch => {
+            if dead_on_missing {
+                ConsumerOutcome.DeadLetter("blob SHA-256 mismatch")
+            } else {
+                ConsumerOutcome.Retry("blob SHA-256 mismatch")
+            }
+        },
+        .Kv(msg) => ConsumerOutcome.Retry("KV error: ${msg}"),
+        _ => ConsumerOutcome.DeadLetter("malformed blob"),
+    }
+}
+
+/// Runs the full delivery flow: parse envelope -> pre-hydration filter (ACK without KV) ->
+/// hydrate -> invoke handler -> ACK/retry/dead-letter decision.
+pub fn CdcConsumer.consume(
+    c: CdcConsumer,
+    body: str,
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> ConsumerOutcome
+    needs { BlobBackend }
+{
+    let parsed = parse_envelope(body)
+    let env = match parsed {
+        .Ok(e) => e,
+        .Err(_) => return ConsumerOutcome.DeadLetter("malformed CDC envelope"),
+    }
+    if !should_hydrate(env) {
+        return ConsumerOutcome.SkippedAck
+    }
+    let hydrated = hydrate_envelope(env, c.max_uncompressed)
+    let record = match hydrated {
+        .Ok(r) => r,
+        .Err(e) => return classify_hydrate_error(e, c.dead_letter_on_missing),
+    }
+    match handle(record) {
+        .Ok => ConsumerOutcome.Ack,
+        .Retry(reason) => ConsumerOutcome.Retry(reason),
+        .DeadLetter(reason) => ConsumerOutcome.DeadLetter(reason),
+    }
+}

@@ -1,0 +1,192 @@
+/// Pure tests for MongoDB EJSON decoding, keys, change normalization, watch options and errors.
+namespace arteria.cdc.mongodb
+
+priv fn cfg() -> MongoConfig {
+    MongoConfig {
+        source_id: "mongo-main",
+        uri: "mongodb://localhost:27017/?replicaSet=rs0",
+        database: "siscred",
+        collection: "orders",
+    }
+}
+
+test "config validation checks required fields and watch options" {
+    validate_config(cfg())?
+    let bad = MongoConfig { source_id: "x", uri: "mongodb://x", database: "a", collection: "b", full_document: "weird" }
+    let r: Result<(), arteria.cdc.SourceError> = try validate_config(bad)
+    assert r is .Err(.Unsupported(_))
+    let bad_db = MongoConfig { source_id: "x", uri: "mongodb://x", database: "a.b", collection: "c" }
+    let r2: Result<(), arteria.cdc.SourceError> = try validate_config(bad_db)
+    assert r2 is .Err(.Unsupported(_))
+    let bad_dollar = MongoConfig { source_id: "x", uri: "mongodb://x", database: "a", collection: "c$$d" }
+    let r3: Result<(), arteria.cdc.SourceError> = try validate_config(bad_dollar)
+    assert r3 is .Err(.Unsupported(_))
+}
+
+test "EJSON values preserve ObjectId numbers decimals UUIDs and binary" {
+    let oid = std.json.Value.parse(r#"{"$oid":"507f1f77bcf86cd799439011"}"#)?
+    assert parse_ejson_value(oid) == arteria.cdc.Value.ObjectId("507f1f77bcf86cd799439011")
+    let text = std.json.Value.parse(r#""hello""#)?
+    assert parse_ejson_value(text) == arteria.cdc.Value.Text("hello")
+    let int = std.json.Value.parse("42")?
+    assert parse_ejson_value(int) == arteria.cdc.Value.Int(42)
+    let long = std.json.Value.parse(r#"{"$numberLong":"-7"}"#)?
+    assert parse_ejson_value(long) == arteria.cdc.Value.Int(-7)
+    let dec = std.json.Value.parse(r#"{"$numberDecimal":"12.3400"}"#)?
+    assert parse_ejson_value(dec) == arteria.cdc.Value.Decimal("12.3400")
+    let uuid = std.json.Value.parse(r#"{"$uuid":"0f8fad5b-d9cb-469f-a165-70867728950e"}"#)?
+    assert parse_ejson_value(uuid) == arteria.cdc.Value.Uuid("0f8fad5b-d9cb-469f-a165-70867728950e")
+    let bin = std.json.Value.parse(r#"{"$binary":{"base64":"AQI=","subType":"00"}}"#)?
+    assert parse_ejson_value(bin) == arteria.cdc.Value.Bytes("0102")
+    let uuid_bin = std.json.Value.parse(r#"{"$binary":{"base64":"D4+tW9nLRp+hZXCGdyiVDg==","subType":"04"}}"#)?
+    assert parse_ejson_value(uuid_bin) == arteria.cdc.Value.Uuid("0f8fad5b-d9cb-469f-a165-70867728950e")
+    let nul = std.json.Value.parse("null")?
+    assert parse_ejson_value(nul) == arteria.cdc.Value.Null
+    let boolean = std.json.Value.parse("true")?
+    assert parse_ejson_value(boolean) == arteria.cdc.Value.Bool(true)
+}
+
+test "mongo key includes database collection and canonical id" {
+    assert mongo_key("siscred", "orders", arteria.cdc.Value.ObjectId("507f1f77bcf86cd799439011")) == "siscred.orders|_id=oid:507f1f77bcf86cd799439011"
+    assert mongo_key("siscred", "orders", arteria.cdc.Value.Text("a b")) == "siscred.orders|_id=s:a%20b"
+    assert mongo_key("siscred", "orders", arteria.cdc.Value.Int(7)) == "siscred.orders|_id=i:7"
+    assert map_operation("insert") == .Some(.Create)
+    assert map_operation("replace") == .Some(.Update)
+    assert map_operation("delete") == .Some(.Delete)
+    assert map_operation("drop") is .None
+}
+
+test "relaxed change stream insert update delete normalize to core records" {
+    let insert_json = r#"{
+        "_id": {"_data": "token-1"},
+        "operationType": "insert",
+        "clusterTime": {"$timestamp": {"t": 1700000000, "i": 1}},
+        "ns": {"db": "siscred", "coll": "orders"},
+        "documentKey": {"_id": {"$oid": "507f1f77bcf86cd799439011"}},
+        "fullDocument": {"_id": {"$oid": "507f1f77bcf86cd799439011"}, "status": "open"}
+    }"#
+    let change = parse_relaxed_event(insert_json)?
+    assert change.operation_type == "insert"
+    assert change.operation_time_ms == 1_700_000_000_000
+    let outcome = normalize_change(cfg(), change)?
+    match outcome {
+        .Record(rec) => {
+            assert rec.op == .Create
+            assert rec.table == "orders"
+            assert rec.key == "siscred.orders|_id=oid:507f1f77bcf86cd799439011"
+            assert rec.position == arteria.cdc.Position.MongoDb { resume_token: r#"{"_data":"token-1"}"#, operation_time_ms: 1_700_000_000_000 }
+            assert rec.schema.len() == 2 && rec.schema[0].primary_key
+            assert rec.after.is_some()
+            match rec.after {
+                .Some(vals) => assert vals.len() == 2 && vals[1] is .Document(_),
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let update_json = r#"{
+        "_id": {"_data": "token-2"},
+        "operationType": "update",
+        "ns": {"db": "siscred", "coll": "orders"},
+        "documentKey": {"_id": 7},
+        "fullDocumentBeforeChange": {"_id": 7, "status": "open"},
+        "fullDocument": {"_id": 7, "status": "paid"},
+        "updateDescription": {"updatedFields": {"status": "paid"}}
+    }"#
+    let update_out = normalize_change(cfg(), parse_relaxed_event(update_json)?)?
+    match update_out {
+        .Record(rec) => {
+            assert rec.op == .Update
+            assert rec.key == "siscred.orders|_id=i:7"
+            assert rec.before.is_some() && rec.after.is_some()
+        },
+        _ => assert false,
+    }
+
+    let delete_json = r#"{
+        "_id": {"_data": "token-3"},
+        "operationType": "delete",
+        "ns": {"db": "siscred", "coll": "orders"},
+        "documentKey": {"_id": "abc"}
+    }"#
+    let delete_out = normalize_change(cfg(), parse_relaxed_event(delete_json)?)?
+    match delete_out {
+        .Record(rec) => {
+            assert rec.op == .Delete
+            assert rec.before.is_none() && rec.after.is_none()
+        },
+        _ => assert false,
+    }
+}
+
+test "lifecycle operations map to lifecycle or stop outcomes" {
+    let drop_json = r#"{"_id":{"_data":"t-drop"},"operationType":"drop","ns":{"db":"siscred","coll":"orders"}}"#
+    let out = normalize_change(cfg(), parse_relaxed_event(drop_json)?)?
+    match out {
+        .Lifecycle { kind, db, collection, .. } => {
+            assert kind == "drop" && db == "siscred" && collection == "orders"
+        },
+        _ => assert false,
+    }
+    let inv_json = r#"{"_id":{"_data":"t-inv"},"operationType":"invalidate","ns":{"db":"siscred","coll":"orders"}}"#
+    let stop = normalize_change(cfg(), parse_relaxed_event(inv_json)?)?
+    assert stop is .Stop { .. }
+    let unknown = r#"{"_id":{"_data":"t-x"},"operationType":"replace","ns":{"db":"siscred","coll":"orders"}}"#
+    let bad: Result<MongoOutcome, arteria.cdc.SourceError> = try normalize_change(cfg(), parse_relaxed_event(unknown)?)
+    assert bad is .Err(.Protocol(_))
+    let bad_json: Result<MongoChange, arteria.cdc.SourceError> = try parse_relaxed_event("{not json")
+    assert bad_json is .Err(.Protocol(_))
+}
+
+test "watch options and snapshot find commands include resume and cluster time" {
+    let opts = watch_options_json(cfg(), .Some(r#"{"_data":"tok"}"#), .None, .None)?
+    assert opts.contains("\"fullDocument\":\"updateLookup\"")
+    assert opts.contains("\"resumeAfter\":{\"_data\":\"tok\"}")
+    let opts2 = watch_options_json(cfg(), .None, .Some(r#"{"_data":"tok2"}"#), .Some(1_700_000_000_000))?
+    assert opts2.contains("\"startAfter\":{\"_data\":\"tok2\"}")
+    assert opts2.contains("\"startAtOperationTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}")
+    let bad_opts: Result<str, arteria.cdc.SourceError> = try watch_options_json(cfg(), .Some("{bad"), .None, .None)
+    assert bad_opts is .Err(.Protocol(_))
+
+    let cmd = snapshot_find_command("siscred", "orders", .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#), 100, .Some(1700000000))?
+    assert cmd.contains("\"find\":\"orders\"")
+    assert cmd.contains("\"filter\":{\"_id\":{\"$$gt\":{\"$$oid\":\"507f1f77bcf86cd799439011\"}}}")
+    assert cmd.contains("\"readConcern\":{\"level\":\"majority\",\"atClusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}}")
+    let no_cursor = snapshot_find_command("siscred", "orders", .None, 10, .None)?
+    assert no_cursor.contains("\"filter\":{}")
+    let bad_cmd: Result<str, arteria.cdc.SourceError> = try snapshot_find_command("siscred", "orders", .Some("[bad"), 10, .None)
+    assert bad_cmd is .Err(.Protocol(_))
+}
+
+test "find batch and operation time extraction parse command replies" {
+    let reply = r#"{"cursor":{"firstBatch":[{"_id":{"$oid":"507f1f77bcf86cd799439011"},"a":1},{"_id":7,"b":"x"}],"id":0},"operationTime":{"$timestamp":{"t":1700000123,"i":5}},"ok":1}"#
+    let docs = parse_find_batch(reply)?
+    assert docs.len() == 2
+    assert docs[0].contains("\"a\":1")
+    assert extract_operation_time_sec(reply) == 1_700_000_123
+    assert extract_operation_time_sec(r#"{"ok":1.0}"#) == 0
+    let bad: Result<Vec<str>, arteria.cdc.SourceError> = try parse_find_batch("{bad")
+    assert bad is .Err(.Protocol(_))
+}
+
+test "MongoDB errors map history loss and oversized BSON" {
+    assert map_error_code(286, "gone") == .RetentionGap { expected: "resumeToken", available: "gone" }
+    assert map_error_code(10334, "big") is .Unsupported(_)
+    assert map_error_code(13, "denied") is .Io(_)
+    assert parse_error_text("286: ChangeStreamHistoryLost") == .RetentionGap { expected: "resumeToken", available: "ChangeStreamHistoryLost" }
+    assert parse_error_text("10334: BSONObjectTooLarge") is .Unsupported(_)
+    assert parse_error_text("plain") is .Io(_)
+
+    validate_change_size(16_777_216)?
+    let big: Result<(), arteria.cdc.SourceError> = try validate_change_size(16_777_217)
+    assert big is .Err(.Unsupported(_))
+}
+
+test "snapshot cursor encodes op time and after id" {
+    let c = SnapshotCursor { after_id_json: .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#), at_cluster_time_sec: .Some(1700000000) }
+    let json = std.json.encode(c)
+    let back: SnapshotCursor = std.json.decode<SnapshotCursor>(json)?
+    assert back == c
+    assert mongo_schema().len() == 2
+}

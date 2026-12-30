@@ -1,0 +1,91 @@
+/// Pure cost model comparing the hybrid Arteria + Kvrocks/S3 CDC topology against AWS MSK.
+namespace arteria.cdc.main
+
+/// Monthly cost assumptions and workload inputs (USD, decimal GB, 730 hours/month).
+@derive(Eq, Show, std.Json)
+pub struct CostInputs {
+    pub events_per_sec: u64 = 500
+    pub compressed_bytes: u64 = 400
+    pub local_retention_days: u64 = 7
+    pub archive_retention_days: u64 = 30
+    pub gp3_usd_per_gb_month: f64 = 0.08
+    pub s3_usd_per_gb_month: f64 = 0.023
+    pub arteria_instance_usd_month: f64 = 15.0
+    pub kvrocks_instance_usd_month: f64 = 12.0
+    pub kvrocks_disk_gb: f64 = 20.0
+    pub kvrocks_ebs_usd_per_gb_month: f64 = 0.08
+    pub broker_count: u64 = 3
+    pub broker_hour_usd: f64 = 0.21
+    pub msk_storage_gb_per_broker: f64 = 100.0
+    pub msk_storage_usd_per_gb_month: f64 = 0.10
+}
+
+/// Monthly cost estimate for the hybrid CDC stack vs MSK.
+@derive(Show)
+pub struct CostEstimate {
+    pub arteria_storage_gb: f64
+    pub arteria_storage_usd: f64
+    pub arteria_total_usd: f64
+    pub kvrocks_total_usd: f64,
+    pub s3_archive_gb: f64,
+    pub s3_archive_usd: f64,
+    pub cdc_total_usd: f64,
+    pub msk_total_usd: f64,
+    pub savings_usd: f64,
+    pub savings_percent: f64,
+}
+
+/// Decimal GB of compressed CDC payload produced per day.
+pub fn bytes_per_day(inputs: CostInputs) -> f64 {
+    inputs.events_per_sec.to_f64() * inputs.compressed_bytes.to_f64() * 86_400.0
+}
+
+/// Local Arteria retention size (decimal GB).
+pub fn local_storage_gb(inputs: CostInputs) -> f64 {
+    bytes_per_day(inputs) * inputs.local_retention_days.to_f64() / 1_000_000_000.0
+}
+
+/// Cold S3 archive size (decimal GB).
+pub fn archive_storage_gb(inputs: CostInputs) -> f64 {
+    bytes_per_day(inputs) * inputs.archive_retention_days.to_f64() / 1_000_000_000.0
+}
+
+/// Monthly AWS MSK cost (3-broker default + broker storage).
+pub fn msk_monthly_usd(inputs: CostInputs) -> f64 {
+    let brokers = inputs.broker_count.to_f64()
+    brokers * inputs.broker_hour_usd * 730.0 + brokers * inputs.msk_storage_gb_per_broker * inputs.msk_storage_usd_per_gb_month
+}
+
+/// Full monthly comparison estimate.
+pub fn estimate(inputs: CostInputs) -> CostEstimate {
+    let storage_gb = local_storage_gb(inputs)
+    let storage_usd = storage_gb * inputs.gp3_usd_per_gb_month
+    let arteria_total = storage_usd + inputs.arteria_instance_usd_month
+    let kvrocks_total = inputs.kvrocks_instance_usd_month + inputs.kvrocks_disk_gb * inputs.kvrocks_ebs_usd_per_gb_month
+    let archive_gb = archive_storage_gb(inputs)
+    let archive_usd = archive_gb * inputs.s3_usd_per_gb_month
+    let cdc_total = arteria_total + kvrocks_total + archive_usd
+    let msk_total = msk_monthly_usd(inputs)
+    let savings = msk_total - cdc_total
+    let pct = if msk_total > 0.0 { savings / msk_total * 100.0 } else { 0.0 }
+    CostEstimate {
+        arteria_storage_gb: storage_gb,
+        arteria_storage_usd: storage_usd,
+        arteria_total_usd: arteria_total,
+        kvrocks_total_usd: kvrocks_total,
+        s3_archive_gb: archive_gb,
+        s3_archive_usd: archive_usd,
+        cdc_total_usd: cdc_total,
+        msk_total_usd: msk_total,
+        savings_usd: savings,
+        savings_percent: pct,
+    }
+}
+
+/// Compact human-readable cost report for the CLI.
+pub fn estimate_report(e: CostEstimate) -> str {
+    let out = "arteria_storage_gb=${e.arteria_storage_gb} arteria_total_usd=${e.arteria_total_usd}\n"
+    out.push("kvrocks_total_usd=${e.kvrocks_total_usd} s3_archive_gb=${e.s3_archive_gb} s3_archive_usd=${e.s3_archive_usd}\n")
+    out.push("cdc_total_usd=${e.cdc_total_usd} msk_total_usd=${e.msk_total_usd} savings_usd=${e.savings_usd} savings_percent=${e.savings_percent}\n")
+    out
+}

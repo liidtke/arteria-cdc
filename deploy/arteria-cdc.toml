@@ -1,0 +1,56 @@
+# arteria-cdc engine configuration. Every key has a default; `engine/config.blood` is the source
+# of truth. Environment variables prefixed ARTERIA_CDC_* override these values.
+# Keep secrets out of this file: set the ARTERIA_CDC_* environment variables instead.
+
+[source]
+id = "siscred"
+kind = "sqlserver"          # sqlserver | mongodb
+# ODBC connection string for SQL Server or mongodb:// / mongodb+srv:// URI for MongoDB.
+connection = ""
+table = "dbo.Orders"
+capture_instance = "dbo_Orders"
+mongo_database = "siscred"
+mongo_collection = "orders"
+mongo_full_document = "updateLookup"
+
+[arteria]
+# Random-start entry node list; rotation handles CLOSE(Busy)/ShuttingDown.
+nodes = "127.0.0.1:5680"
+# Plain token: set ARTERIA_CDC_ARTERIA_TOKEN.
+# token = ""
+topic_prefix = "cdc"
+
+[kv]
+# RESP/Kvrocks: comma-separated endpoints (primary, replicas/failover endpoints).
+# Embedded: local directory under state.dir/kv.
+# S3: configure [kv.s3] (MinIO/Garage/Tigris/S3).
+kind = "resp"               # resp | embedded | s3
+endpoint = "redis://127.0.0.1:6666"
+# For multi-node Kvrocks/Garnet failover:
+# endpoint = "redis://kvr-primary:6666,redis://kvr-replica:6666"
+
+[kv.s3]
+endpoint = "https://s3.amazonaws.com"
+bucket = ""
+region = "us-east-1"
+# access_key/secret_key/prefix; secrets via ARTERIA_CDC_KV_S3_ACCESS_KEY / _SECRET_KEY.
+prefix = ""
+
+[pipeline]
+# Hybrid routing: compressed <= 64 KiB inline, larger payloads offloaded to KV.
+inline_max_bytes = 65536
+# 30 days of blob/checkpoint retention in Kvrocks.
+blob_ttl_ms = 2592000000
+# Split compressed bodies above this size into cdc:v1:blob:<source>:<event>:0..N-1.
+chunk_size = 262144
+max_events = 256
+max_bytes = 4194304
+poll_wait_ms = 1000
+
+[state]
+dir = "state"
+
+[backup]
+# Sidecar runs `arteria ctl snapshot` + `aws s3 sync` every interval_ms.
+interval_ms = 300000
+s3_uri = "s3://arteria-cdc-backups"

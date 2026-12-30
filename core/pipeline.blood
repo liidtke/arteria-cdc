@@ -1,0 +1,277 @@
+/// Bounded CDC publish pipeline: encode -> optional KV blob -> Arteria publish_batch ->
+/// durable checkpoint -> source acknowledge. Crash-point testable through trait fakes.
+namespace arteria.cdc
+
+/// Why an Arteria publish batch failed at the transport or broker level.
+@derive(Eq, Show)
+pub enum PublishError {
+    Io(str)
+    Rejected(u16, str)
+    Protocol(str)
+}
+
+/// One normalized message ready for Arteria's `publish_batch`.
+@derive(Eq, Show, std.Json)
+pub struct PublishMessage {
+    pub topic: str
+    pub key: str
+    /// Deterministic Arteria id derived from the event id (retries keep the same id).
+    pub id_hi: u64
+    pub id_lo: u64
+    pub body: Vec<u8>
+}
+
+/// Per-message broker confirmation; `code == 0` means stored.
+@derive(Copy, Eq, Show)
+pub struct Confirm {
+    pub code: u16 = 0
+    pub partition: u16 = 0
+    pub offset: u64 = 0
+}
+
+/// Minimal publisher boundary so `core/` stays socket-free.
+///
+/// The engine's Stage 4 adapter maps `PublishMessage` onto `arteria.client.Client.publish_batch`
+/// and maps every `arteria.wire.Outcome` back to `Confirm`.
+pub trait Publisher {
+    /// Publishes all messages in order and waits for one `CONFIRM` per message.
+    fn publish_batch(mut s: Self, move messages: Vec<PublishMessage>) -> Vec<Confirm> fails { PublishError }
+
+    /// Close the publisher connection.
+    fn close(move s: Self);
+}
+
+/// Pipeline orchestration errors, wrapping each subsystem's failure type.
+@derive(Eq, Show)
+pub enum PipelineError {
+    Source(SourceError)
+    Kv(KvError)
+    Publish(PublishError)
+    ConfirmCount { expected: u64, got: u64 }
+    ConfirmRejected { index: u64, code: u16 }
+    CheckpointConflict { source: str }
+    Codec(CodecError)
+    SourceMismatch { expected: str, got: str }
+}
+
+/// Routing and batching policy for the pipeline.
+@derive(Eq, Show)
+pub struct PipelineConfig {
+    pub source_id: str
+    /// Compressed blobs at or below this size are embedded inline; `0` offloads everything.
+    pub inline_max_bytes: u64 = 65_536
+    /// TTL for offloaded blob keys (30 days by default).
+    pub blob_ttl_ms: u64 = 2_592_000_000
+    /// TTL for checkpoint keys; `0` means no TTL.
+    pub checkpoint_ttl_ms: u64 = 0
+    /// Split compressed bodies larger than this into `:0`..`:N-1` chunks; `0` disables chunking.
+    pub chunk_size: u64 = 262_144
+    /// Topic prefix; topics are `<prefix>.<source>.<table>`.
+    pub topic_prefix: str = "cdc"
+}
+
+/// Creates the default pipeline config for a source id.
+pub fn PipelineConfig.for_source(source_id: str) -> PipelineConfig {
+    PipelineConfig { source_id: source_id.clone() }
+}
+
+/// Result of one crash-safe pipeline pass.
+@derive(Eq, Show, std.Json)
+pub struct Commit {
+    pub source: str
+    pub published: u64
+    pub offloaded: u64
+    pub chunked: u64
+    pub last_position: Option<Position> = .None
+    pub checkpoint_advanced: bool = false
+    pub acked: bool = false
+    /// True when the batch was already checkpointed by a previous attempt and only needed an ACK.
+    pub resumed: bool = false
+}
+
+priv fn is_topic_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+priv fn sanitize_topic_part(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for b in bs {
+        out.push_byte(if is_topic_byte(b) { b } else { '_' })
+    }
+}
+
+/// Builds the per-table topic `<topic_prefix>.<source>.<table>` with unsafe bytes mapped to `_`.
+pub fn topic_for(cfg: PipelineConfig, record: ChangeRecord) -> str {
+    let out = std.bytes.Bytes.new()
+    sanitize_topic_part(mut out, cfg.topic_prefix)
+    out.push_byte('.')
+    sanitize_topic_part(mut out, record.source)
+    out.push_byte('.')
+    sanitize_topic_part(mut out, record.table)
+    out.to_str() ?? ""
+}
+
+priv fn empty_commit(source: str) -> Commit {
+    Commit {
+        source: source.clone(),
+        published: 0,
+        offloaded: 0,
+        chunked: 0,
+        last_position: .None,
+        checkpoint_advanced: false,
+        acked: false,
+        resumed: false,
+    }
+}
+
+/// Runs one already-polled batch through the durability sequence:
+///
+/// 1. encode each record to canonical JSON and compute SHA-256;
+/// 2. compress and, when offloaded, `put_if_absent` the blob (and all chunks) before publishing;
+/// 3. `publish_batch` and require one zero-code `CONFIRM` per record;
+/// 4. compare-and-swap the checkpoint to the last record position;
+/// 5. acknowledge the source position.
+///
+/// If a previous attempt already advanced the checkpoint to this batch's last position, only the
+/// source ACK is retried (safe recovery between checkpoint and ACK).
+pub fn process_batch<S: ?Discard + CdcSource, K: ?Discard + KvStore, P: ?Discard + Publisher>(
+    cfg: PipelineConfig,
+    move records: Vec<ChangeRecord>,
+    mut source: S,
+    mut kv: K,
+    mut publisher: P,
+) -> Commit fails { PipelineError } {
+    if records.is_empty() {
+        return empty_commit(cfg.source_id)
+    }
+    let n = records.len()
+    let last = records[n - 1].position.clone()
+    let new_checkpoint = std.json.encode(last)
+    let cp_key = checkpoint_key(cfg.source_id)
+    let current: Option<Vec<u8>> = try { kv.get(cp_key.clone())? } catch {
+        e => fail PipelineError.Kv(e),
+    }
+    let already = match current {
+        .Some(existing) => std.bytes.eq(existing, std.bytes.of_str(new_checkpoint)),
+        .None => false,
+    }
+    if already {
+        try { source.acknowledge(last.clone())? } catch {
+            e => fail PipelineError.Source(e),
+        }
+        return Commit {
+            source: cfg.source_id.clone(),
+            published: 0,
+            offloaded: 0,
+            chunked: 0,
+            last_position: .Some(last),
+            checkpoint_advanced: false,
+            acked: true,
+            resumed: true,
+        }
+    }
+
+    let messages = Vec.with_capacity<PublishMessage>(n)
+    let offloaded: u64 = 0
+    let chunked_count: u64 = 0
+    for record in records {
+        if record.source != cfg.source_id {
+            fail PipelineError.SourceMismatch { expected: cfg.source_id.clone(), got: record.source.clone() }
+        }
+        let json = encode_record(record)
+        let encoded: EncodedBlob = try { encode_blob_chunked(json, cfg.chunk_size)? } catch {
+            e => fail PipelineError.Codec(e),
+        }
+        let id = event_id(record)
+        let aid = id.arteria_id()
+        let offload = encoded.compressed_len > cfg.inline_max_bytes
+        let envelope: Envelope = if offload {
+            let root = blob_key(cfg.source_id, id.hex())
+            let inserted_root: bool = try {
+                kv.put_if_absent(root, encoded.bytes.view_of(), cfg.blob_ttl_ms)?
+            } catch {
+                e => fail PipelineError.Kv(e),
+            }
+            let _ = inserted_root
+            if (encoded.header.flags & FLAG_CHUNKED) != 0 {
+                for i in 0..encoded.chunks.len() {
+                    let ck = chunk_key(root, i.to_u16())
+                    let inserted_chunk: bool = try {
+                        kv.put_if_absent(ck, encoded.chunks[i].view_of(), cfg.blob_ttl_ms)?
+                    } catch {
+                        e => fail PipelineError.Kv(e),
+                    }
+                    let _ = inserted_chunk
+                }
+                chunked_count += 1
+            }
+            offloaded += 1
+            Envelope.offload(record, root, encoded)
+        } else {
+            Envelope.inline(record, encoded)
+        }
+        let topic = topic_for(cfg, record)
+        messages.push(PublishMessage {
+            topic,
+            key: record.key.clone(),
+            id_hi: aid.hi,
+            id_lo: aid.lo,
+            body: std.bytes.of_str(Envelope.encode(envelope)),
+        })
+    }
+
+    let confirms: Vec<Confirm> = try { publisher.publish_batch(messages)? } catch {
+        e => fail PipelineError.Publish(e),
+    }
+    if confirms.len() != n {
+        fail PipelineError.ConfirmCount { expected: n, got: confirms.len() }
+    }
+    for i in 0..confirms.len() {
+        if confirms[i].code != 0 {
+            fail PipelineError.ConfirmRejected { index: i, code: confirms[i].code }
+        }
+    }
+
+    let swapped: bool = try {
+        kv.cas(cp_key, current, std.bytes.of_str(new_checkpoint), cfg.checkpoint_ttl_ms)?
+    } catch {
+        e => fail PipelineError.Kv(e),
+    }
+    if !swapped {
+        fail PipelineError.CheckpointConflict { source: cfg.source_id.clone() }
+    }
+
+    try { source.acknowledge(last.clone())? } catch {
+        e => fail PipelineError.Source(e),
+    }
+
+    Commit {
+        source: cfg.source_id.clone(),
+        published: n,
+        offloaded,
+        chunked: chunked_count,
+        last_position: .Some(last),
+        checkpoint_advanced: true,
+        acked: true,
+        resumed: false,
+    }
+}
+
+/// Polls one bounded batch from `source` and runs it through `process_batch`.
+pub fn poll_once<S: ?Discard + CdcSource, K: ?Discard + KvStore, P: ?Discard + Publisher>(
+    cfg: PipelineConfig,
+    from: Position,
+    max_events: u64,
+    max_bytes: u64,
+    max_wait_ms: u64,
+    mut source: S,
+    mut kv: K,
+    mut publisher: P,
+) -> Commit fails { PipelineError } {
+    let batch: Batch = try {
+        source.poll_batch(from, max_events, max_bytes, max_wait_ms)?
+    } catch {
+        e => fail PipelineError.Source(e),
+    }
+    process_batch(cfg, batch.records, mut source, mut kv, mut publisher)?
+}

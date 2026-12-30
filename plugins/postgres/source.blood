@@ -1,0 +1,2 @@
+namespace arteria.cdc.postgres
+// Stage 3 adapter implementing arteria.cdc.CdcSource.

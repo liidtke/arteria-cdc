@@ -1,0 +1,34 @@
+namespace arteria.cdc.main
+
+test "config parses TOML tables and applies defaults" {
+    let text = "[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n[arteria]\nnodes = \"broker:5680\"\ntoken = \"s3cret\"\n[kv]\nendpoint = \"kvrocks:6666\"\nkind = \"resp\"\n[pipeline]\ninline_max_bytes = 1024\nchunk_size = 0\n[state]\ndir = \"/var/lib/arteria-cdc\"\n"
+    let cfg = from_toml_text(text)?
+    assert cfg.source_id == "siscred"
+    assert cfg.source_kind == "sqlserver"
+    assert cfg.arteria_nodes == "broker:5680"
+    assert cfg.kv_endpoint == "kvrocks:6666"
+    assert cfg.inline_max_bytes == 1024
+    assert cfg.chunk_size == 0
+    assert cfg.blob_ttl_ms == 2_592_000_000
+    assert cfg.state_dir == "/var/lib/arteria-cdc"
+    assert cfg.arteria_token is .Some(_)
+}
+
+test "config uses defaults when tables are omitted" {
+    let cfg = from_toml_text("")?
+    assert cfg.source_id == "siscred"
+    assert cfg.inline_max_bytes == 65_536
+    assert cfg.arteria_token is .None
+}
+
+test "config reports invalid numeric values" {
+    let r: Result<EngineConfig, config.Error> = try from_toml_text("[pipeline]\ninline_max_bytes = \"nope\"\n")
+    assert r is .Err(_)
+}
+
+test "metric registry exports prefixed Prometheus text" {
+    let reg = new_registry()?
+    let text = render_prometheus(reg)
+    assert text == ""
+    reg.close()
+}

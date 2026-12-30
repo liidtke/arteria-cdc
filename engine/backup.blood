@@ -1,0 +1,129 @@
+/// Backup sidecar planning and rewind-drill command generation for the
+/// `arteria ctl snapshot` -> S3 sync -> source rewind recovery path.
+namespace arteria.cdc.main
+
+/// Backup sidecar configuration (one snapshot/sync run every `interval_ms`).
+@derive(Eq, Show, std.Json)
+pub struct BackupConfig {
+    pub source_id: str
+    pub config_path: str = "arteria-cdc.toml"
+    pub admin_addr: str = "127.0.0.1:5681"
+    pub backup_dir: str = "backups"
+    pub s3_uri: str = "s3://arteria-cdc-backups"
+    pub interval_ms: u64 = 300_000
+    /// Look-back margin before the snapshot timestamp used as the source rewind target.
+    pub safety_margin_ms: u64 = 300_000
+    /// Local arteria snapshot directory name prefix (`arteria-<ms>`).
+    pub snapshot_prefix: str = "arteria-"
+}
+
+/// Planned commands for one backup sidecar run.
+@derive(Eq, Show, std.Json)
+pub struct BackupPlan {
+    pub snapshot_command: str
+    pub sync_command: str
+    pub archive_uri: str
+    pub interval_ms: u64
+}
+
+/// One rewind drill step plan.
+@derive(Eq, Show, std.Json)
+pub struct RewindPlan {
+    pub restore_command: str
+    pub rewind_reference_ms: u64
+    pub rewind_command: str
+    pub verify_command: str
+    pub steps: Vec<str>
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// Builds the sidecar commands: `arteria ctl snapshot` then `aws s3 sync`.
+priv fn backup_plan(cfg: BackupConfig) -> BackupPlan fails { arteria.cdc.KvError } {
+    if cfg.s3_uri.len() == 0 || !cfg.s3_uri.starts_with("s3://") {
+        fail arteria.cdc.KvError.Invalid("backup s3_uri must start with s3://")
+    }
+    if cfg.admin_addr.len() == 0 || cfg.backup_dir.len() == 0 {
+        fail arteria.cdc.KvError.Invalid("backup requires admin_addr and backup_dir")
+    }
+    if cfg.interval_ms == 0 {
+        fail arteria.cdc.KvError.Invalid("backup interval_ms must be positive")
+    }
+    let archive = trim_trailing_slash(cfg.s3_uri)
+    let backup = trim_trailing_slash(cfg.backup_dir)
+    let snapshot_command = "arteria ctl --admin ${cfg.admin_addr} snapshot"
+    let sync_command = "aws s3 sync ${backup}/ ${archive}/arteria-snapshots/ --only-show-errors"
+    BackupPlan {
+        snapshot_command,
+        sync_command,
+        archive_uri: "${archive}/arteria-snapshots/",
+        interval_ms: cfg.interval_ms,
+    }
+}
+
+/// Parses `<prefix><milliseconds>` snapshot directory names, returning the timestamp.
+priv fn parse_snapshot_ms(name: str, prefix: str = "arteria-") -> Option<u64> {
+    if !name.starts_with(prefix) { return .None }
+    let tail = name[prefix.len()..]
+    if tail.len() == 0 { return .None }
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let parsed: u64 = try { std.num.parse_u64(tail)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(parsed)
+}
+
+/// Latest snapshot timestamp among candidate directory names.
+priv fn latest_snapshot_ms(names: [str], prefix: str = "arteria-") -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..names.len() {
+        if parse_snapshot_ms(names[i], prefix) is .Some(ms) {
+            match best {
+                .None => best = .Some(ms),
+                .Some(prev) => if ms > prev { best = .Some(ms) },
+            }
+        }
+    }
+    best
+}
+
+/// Builds the rewind drill after restoring the latest Arteria snapshot from S3.
+///
+/// The source is rewound to `snapshot_ms - safety_margin_ms` (clamped at 0), which overlaps the
+/// snapshot by a small margin so no change committed during snapshot copy is skipped.
+priv fn rewind_plan(cfg: BackupConfig, snapshot_ms: u64) -> RewindPlan fails { arteria.cdc.KvError } {
+    if cfg.s3_uri.len() == 0 || !cfg.s3_uri.starts_with("s3://") {
+        fail arteria.cdc.KvError.Invalid("backup s3_uri must start with s3://")
+    }
+    let backup = trim_trailing_slash(cfg.backup_dir)
+    let archive = "${trim_trailing_slash(cfg.s3_uri)}/arteria-snapshots/"
+    let reference = if cfg.safety_margin_ms >= snapshot_ms { 0 } else { snapshot_ms - cfg.safety_margin_ms }
+    let restore_command = "aws s3 sync ${archive} ${backup}/restore/ --only-show-errors"
+    let rewind_command = "arteria-cdc rewind --config ${cfg.config_path} --source ${cfg.source_id} --from-ms ${reference}"
+    let verify_command = "arteria-cdc status --config ${cfg.config_path}"
+    let steps: Vec<str> = [
+        "stop arteria and arteria-cdc",
+        restore_command.clone(),
+        "restore the newest ${cfg.snapshot_prefix}<ms> snapshot directory into the Arteria data_dir",
+        "start arteria and wait for /ready",
+        rewind_command.clone(),
+        "start arteria-cdc and run status until the checkpoint catches up",
+        verify_command.clone(),
+        "verify consumer watermark and replay counts before re-enabling traffic",
+    ]
+    RewindPlan {
+        restore_command,
+        rewind_reference_ms: reference,
+        rewind_command,
+        verify_command,
+        steps,
+    }
+}

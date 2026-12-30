@@ -1,0 +1,308 @@
+/// RESP KV adapter over Blood `pkg/redis` for Apache Kvrocks, Microsoft Garnet and Valkey.
+///
+/// `RespKv` keeps a linear `redis.Client` and a list of endpoint URLs (primary + replicas /
+/// failover endpoints). A transport or server failure closes the current client and rotates to
+/// the next endpoint on the next operation; callers retry the same batch without advancing the
+/// source checkpoint.
+namespace arteria.cdc.kv
+
+/// Splits a comma-separated endpoint list (`redis://a:6666,redis://b:6666`) into trimmed URLs.
+pub fn parse_urls(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = text.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if t.len() > 0 {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Lua CAS script keyed on one key. `ARGV[1]` is ttl_ms (0 = no expiry), `ARGV[2]` is the
+/// expected value (when `expected_present`), and the last argument is the new value.
+pub fn cas_script(expected_present: bool) -> str {
+    if expected_present {
+        "local cur = redis.call('GET', KEYS[1]); if cur and cur == ARGV[2] then if tonumber(ARGV[1]) > 0 then redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[1]) else redis.call('SET', KEYS[1], ARGV[3]) end; return 1 else return 0 end"
+    } else {
+        "if redis.call('EXISTS', KEYS[1]) == 0 then if tonumber(ARGV[1]) > 0 then redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[1]) else redis.call('SET', KEYS[1], ARGV[2]) end; return 1 else return 0 end"
+    }
+}
+
+/// Lua lease-renewal script: compare owner then `PEXPIRE`, returning 1 when renewed.
+pub const LEASE_RENEW_SCRIPT: str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end"
+
+priv fn map_redis_error(move e: redis.Error) -> arteria.cdc.KvError {
+    let detail = std.text.show(e)
+    match e {
+        .Config(s) => .Invalid(s.clone()),
+        .Auth(s) => .Invalid(s.clone()),
+        .Tls(s) => .Invalid(s.clone()),
+        .Timeout(_) => .Timeout,
+        _ => .Io(detail),
+    }
+}
+
+priv fn ttl_text(ttl_ms: u64) -> str {
+    let s = ""
+    s.push_u64(ttl_ms)
+    s
+}
+
+/// Linear multi-endpoint RESP KV client.
+pub linear struct RespKv {
+    priv urls: Vec<str>,
+    priv next: u64,
+    priv client: Option<redis.Client>,
+}
+
+/// Opens a RESP KV handle, connecting to the first reachable endpoint.
+pub fn RespKv.open(move urls: Vec<str>) -> RespKv
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    if urls.len() == 0 {
+        fail arteria.cdc.KvError.Invalid("RESP KV requires at least one endpoint URL")
+    }
+    let last_err: arteria.cdc.KvError = .Unavailable
+    for i in 0..urls.len() {
+        let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(urls[i])
+        match connected {
+            .Ok(client) => {
+                return RespKv { urls, next: i, client: .Some(client) }
+            },
+            .Err(e) => {
+                last_err = map_redis_error(e)
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Opens a RESP KV handle from a comma-separated URL list.
+pub fn RespKv.open_text(text: str) -> RespKv
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    let urls = parse_urls(text)
+    RespKv.open(urls)?
+}
+
+priv fn ensure(mut s: RespKv) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    if s.client is .Some(_) { return }
+    if s.urls.len() == 0 { fail arteria.cdc.KvError.Unavailable }
+    let last_err: arteria.cdc.KvError = .Unavailable
+    for offset in 0..s.urls.len() {
+        let i = (s.next + offset) % s.urls.len()
+        let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(s.urls[i])
+        match connected {
+            .Ok(client) => {
+                let old = std.mem.replace<Option<redis.Client>>(mut s.client, .Some(client))
+                match old {
+                    .Some(prev) => prev.close(),
+                    .None => (),
+                }
+                s.next = i
+                return
+            },
+            .Err(e) => {
+                last_err = map_redis_error(e)
+            },
+        }
+    }
+    fail last_err
+}
+
+priv fn restore_client(mut s: RespKv, move client: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<redis.Client>>(mut s.client, .Some(client))
+    match old {
+        .Some(prev) => prev.close(),
+        .None => (),
+    }
+}
+
+/// Rotates to the next endpoint after closing the current client.
+priv fn drop_and_rotate(mut s: RespKv, move client: redis.Client) needs { std.sys.Net, std.sys.Poll } {
+    client.close()
+    if s.urls.len() > 0 {
+        s.next = (s.next + 1) % s.urls.len()
+    }
+}
+
+/// Atomically stores `value` only when `key` is absent (SET NX [PX ttl]).
+pub fn RespKv.put_if_absent(mut s: RespKv, key: str, value: [u8], ttl_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let result: Result<bool, redis.Error> = try {
+        let options = redis.SetOptions { nx: true, px_millis: if ttl_ms > 0 { .Some(ttl_ms) } else { .None } }
+        let reply = client.set_with(key, value, options)?
+        !reply.is_null()
+    }
+    match result {
+        .Ok(inserted) => {
+            restore_client(mut s, move client)
+            inserted
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Reads raw bytes for `key`, or `None` when absent/expired on the server.
+pub fn RespKv.get(mut s: RespKv, key: str) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let result: Result<Option<Vec<u8>>, redis.Error> = try {
+        client.get(key)?
+    }
+    match result {
+        .Ok(value) => {
+            restore_client(mut s, move client)
+            value
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Batched `MGET` for chunked blobs (consumer helper).
+pub fn RespKv.get_many(mut s: RespKv, keys: [str]) -> Vec<Option<Vec<u8>>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let result: Result<Vec<Option<Vec<u8>>>, redis.Error> = try {
+        client.mget(keys)?
+    }
+    match result {
+        .Ok(values) => {
+            restore_client(mut s, move client)
+            values
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Deletes `key`, returning true when it existed.
+pub fn RespKv.delete(mut s: RespKv, key: str) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let result: Result<bool, redis.Error> = try {
+        client.del(key)? > 0
+    }
+    match result {
+        .Ok(deleted) => {
+            restore_client(mut s, move client)
+            deleted
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Atomic compare-and-swap via Lua on one key.
+pub fn RespKv.cas(mut s: RespKv, key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let has_expected = expected is .Some(_)
+    let args = Vec.with_capacity<redis.Arg>(if has_expected { 8 } else { 7 })
+    args.push(.Str("EVAL"))
+    args.push(.Str(cas_script(has_expected)))
+    args.push(.Str("1"))
+    args.push(.Str(key.clone()))
+    args.push(.Str(ttl_text(ttl_ms)))
+    if expected is .Some(prev) {
+        args.push(.Bytes(prev.clone()))
+    }
+    args.push(.Bytes(std.slice.to_vec(new_value)))
+    let result: Result<bool, redis.Error> = try {
+        let reply = client.cmd(args.view_of())?
+        reply.into_i64()? == 1
+    }
+    match result {
+        .Ok(swapped) => {
+            restore_client(mut s, move client)
+            swapped
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Renews a lease only while the stored owner matches `owner`.
+pub fn RespKv.renew_lease(mut s: RespKv, key: str, owner: str, ttl_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { arteria.cdc.KvError }
+{
+    ensure(mut s)?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut s.client, .None) else {
+        fail arteria.cdc.KvError.Unavailable
+    }
+    let args = Vec.with_capacity<redis.Arg>(7)
+    args.push(.Str("EVAL"))
+    args.push(.Str(LEASE_RENEW_SCRIPT))
+    args.push(.Str("1"))
+    args.push(.Str(key.clone()))
+    args.push(.Str(owner.clone()))
+    args.push(.Str(ttl_text(ttl_ms)))
+    let result: Result<bool, redis.Error> = try {
+        let reply = client.cmd(args.view_of())?
+        reply.into_i64()? == 1
+    }
+    match result {
+        .Ok(renewed) => {
+            restore_client(mut s, move client)
+            renewed
+        },
+        .Err(e) => {
+            drop_and_rotate(mut s, move client)
+            fail map_redis_error(e)
+        },
+    }
+}
+
+/// Closes the active RESP connection.
+pub fn RespKv.close(move s: RespKv) needs { std.sys.Net, std.sys.Poll } {
+    let RespKv { urls: _, next: _, client } = move s
+    match client {
+        .Some(c) => c.close(),
+        .None => (),
+    }
+}

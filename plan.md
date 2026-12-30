@@ -57,7 +57,7 @@ Arteria today deletes sealed segments as soon as every bound subscription ACKs p
    - Bound untrusted `Vec.with_capacity(n)` in `wire/frame.blood` and `broker/store/record.blood`.
 
 4. **Broker load-shedding (`CLOSE(Busy)`) & client library updates (`arteria` repo)**
-   - **Broker load-shedding signal (`CLOSE(Busy)`):** add `Code.Busy` to the wire protocol (updating `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs`, and `testdata/frames/` together) so an overloaded entry node (e.g., high connection/outbox pressure or disk watermark) can cleanly shed clients onto the next node in `nodes` via the same reconnect path as `CLOSE(ShuttingDown)`.
+   - **Broker load-shedding signal (`CLOSE(Busy)`):** add `Code.Busy` to the wire protocol (updating `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs`, `client/dotnet/Arteria.Client.CSharp/Wire.cs`, and `testdata/frames/` together) so an overloaded entry node (e.g., high connection/outbox pressure or disk watermark) can cleanly shed clients onto the next node in `nodes` via the same reconnect path as `CLOSE(ShuttingDown)`.
    - **Blood client (`client/blood/`, `arteria.client`):** already supports explicit batch publishing (`publish_batch`); fix `Client.new` (`client.blood:56`) to pick a **random starting node** (matching `docs/cluster.md` and F# `Arteria.Client` so Blood clients don't all pile onto `nodes[0]`), rotate cleanly on `CLOSE(Busy)`, add `min_age_ms` support on `DeclareTopic`, reuse `tx` buffer + cursor `rx` (`docs/audit-fix-plan.md` Phase 1), and add offline unit tests (`client_tests.blood`).
    - **F# client (`client/dotnet/Arteria.Client`):** add explicit ordered `PublishBatchAsync`, `min_age_ms` on `DeclareTopicAsync`, `CLOSE(Busy)` rotation, and C#-friendly overloads where needed.
    - **F# Wolverine transport (`client/dotnet/Arteria.Wolverine`):** expose an optional incoming delivery transform/hydration hook so F# Wolverine apps can hydrate CDC `ref` payloads transparently before handler dispatch.
@@ -100,11 +100,11 @@ arteria-cdc/
     mongodb/                      arteria.cdc.mongodb   (v1 plugin 2: MongoDB Change Streams via `libmongoc`)
     postgres/                     arteria.cdc.postgres  (future: PostgreSQL `pgoutput` logical replication)
     mariadb/                      arteria.cdc.mariadb   (future: MariaDB binlog + native MariaDB GTID)
-  clients/
-    blood/                        arteria.cdc.hydrate (Blood consumer hydration lib: inline + Kvrocks ref)
+  hydrate/                        CDC-specific consumer hydration adapters (optional; generic clients live in ../arteria)
+    blood/                        arteria.cdc.hydrate (Blood hydration lib: inline + Kvrocks ref)
     dotnet/
-      Arteria.Cdc.Client/         C# (`net10.0`) CDC consumer & Kvrocks hydration lib over `Arteria.Client`
-      Arteria.Cdc.Wolverine/      C# (`net10.0`, `WolverineFx`) Arteria + CDC Wolverine transport (mirrors F# `Arteria.Wolverine`)
+      Arteria.Cdc.Client/         C# (`net10.0`) CDC hydration lib over generic `Arteria.Client.CSharp`
+      Arteria.Cdc.Wolverine/      C# (`net10.0`, `WolverineFx`) `UseArteriaCdc` adapter over generic `Arteria.Wolverine.CSharp`
       Arteria.Cdc.Tests/          C# unit + integration tests (inline, ref, chunked MGET, Wolverine dispatch)
   engine/                         arteria.cdc.main (CLI & daemon)
     package.blood
@@ -230,7 +230,12 @@ Because CDC's **source database is already a durable, replicated log**, Arteria 
 
 ---
 
-## Stage 5 — Consumer Hydration & Client Libraries (Blood, F#, and new C# + Wolverine)
+## Stage 5 — Consumer Hydration & Client Libraries (Blood, F#, and C# + Wolverine)
+
+> **Architecture:** generic wire protocol and clients (Blood, F#, C# + Wolverine) live in
+> `../arteria` and receive CDC and non-CDC messages identically. `arteria-cdc` owns the producer
+> plus the optional CDC hydration adapters in `hydrate/`; apps reference a generic client from
+> `arteria` and an adapter here to activate hydration.
 
 Application handlers never deal with KV keys, chunking, `zstd`, or `SHA-256` directly. Hydration lives inside thin, interoperable consumer libraries sharing one cross-language wire & blob contract.
 
@@ -270,17 +275,18 @@ sha256: [u8; 32]         | body: [u8] (compressed bytes, or empty if chunked -> 
 
 ### Client libraries to update / build
 
-1. **Blood consumer lib (`arteria-cdc/clients/blood/`, `arteria.cdc.hydrate`)**
-   - Wraps `arteria.client.Client` + Blood `pkg/redis` (Kvrocks `GET`/`MGET`) + `std.compress` (zstd).
+1. **Blood hydration adapter (`arteria-cdc/hydrate/blood/`, `arteria.cdc.hydrate`)**
+   - Uses the generic `arteria.client` package from `../arteria` + Blood `pkg/redis` (Kvrocks `GET`/`MGET`) + `std.compress` (zstd).
    - Exposes `CdcConsumer` with pre-hydration filter callback and `ChangeRecord` handler.
 
-2. **Existing F# libs (`arteria/client/dotnet/Arteria.Client` + `Arteria.Wolverine`)**
-   - Update `Arteria.Client` with `PublishBatchAsync` and `min_age_ms` on `DeclareTopicAsync`.
-   - Update `Arteria.Wolverine` (`Transport.fs`) with an optional delivery transform/hydration hook so F# Wolverine apps can plug in Kvrocks hydration without duplicating transport code.
+2. **F# generic clients (`../arteria/client/dotnet/Arteria.Client` + `Arteria.Wolverine`)**
+   - `Arteria.Client` has `PublishBatchAsync`, `min_age_ms` on `DeclareTopicAsync`, node rotation, etc.
+   - `Arteria.Wolverine` has the optional delivery transform/hydration hook so F# Wolverine apps can plug in CDC hydration without duplicating transport code.
 
-3. **New C# + Wolverine libraries (`arteria-cdc/clients/dotnet/`, `net10.0`, `WolverineFx 6.63.0`)**
-   - **`Arteria.Cdc.Client` (C#):** idiomatic C# CDC consumer & Kvrocks hydrator wrapping `Arteria.Client` + `StackExchange.Redis` (talking to Kvrocks replica) + `ZstdSharp`, supporting `ChangeRecord` / typed `CdcChange<T>`, pre-hydration table/op filtering, chunked `MGET`, and `SHA-256` verification.
-   - **`Arteria.Cdc.Wolverine` (C# — mirrors F# `Arteria.Wolverine`):** full C# Wolverine transport (`opts.UseArteria(...)` / `opts.UseArteriaCdc(...)`) implementing `TransportBase`, `EnvelopeMapper`, `ArteriaEnvelope`, `ArteriaListener`, `ArteriaSender`, `RetryInBroker`, and `DeadLetter` semantics in idiomatic C# (no F#-specific `option`/list APIs leaking to C# callers), with built-in optional Kvrocks hydration before Wolverine dispatches to standard C# handlers:
+3. **C# generic clients and CDC hydration adapters (`net10.0`, `WolverineFx 6.63.0`)**
+   - **Generic C# client/Wolverine (`../arteria/client/dotnet/Arteria.Client.CSharp`, `Arteria.Wolverine.CSharp`):** feature parity with the F# client and Wolverine transport, with idiomatic C# APIs (no F# `option`/list leakage).
+   - **`arteria-cdc/hydrate/dotnet/Arteria.Cdc.Client`:** CDC models + Kvrocks hydrator over the generic C# `Arteria.Client.CSharp` + `StackExchange.Redis` + `ZstdSharp`, supporting `ChangeRecord` / typed `CdcChange<T>`, pre-hydration filtering, chunked `MGET`, and SHA-256 verification.
+   - **`arteria-cdc/hydrate/dotnet/Arteria.Cdc.Wolverine`:** `UseArteriaCdc(...)` adapter over the generic `Arteria.Wolverine.CSharp` transport, hydrating mapped CDC topics before standard C# handlers:
      ```csharp
      public static Task Handle(CdcChange<OrderRow> change, CancellationToken ct)
      ```
@@ -294,7 +300,7 @@ sha256: [u8; 32]         | body: [u8] (compressed bytes, or empty if chunked -> 
 2. **Stage 2 (in `/home/aldo/Projects/arteria-cdc`):** scaffold the separate Blood workspace, `arteria.cdc.core` (model, envelope, zstd codec, `CdcSource` & `KvStore` traits, pipeline, crash tests), and CLI skeleton.
 3. **Stage 3:** build `plugins/sqlserver` first (vertical slice against `Siscred.DB` container + shadow parity with Debezium), then `plugins/mongodb` (Change Streams via `libmongoc`).
 4. **Stage 4:** integrate **Apache Kvrocks via Blood `pkg/redis`** (hybrid `<= 64 KiB` inline), wire the `arteria ctl snapshot` -> S3 backup sidecar + rewind drill, benchmark cost vs AWS MSK.
-5. **Stage 5:** build `arteria.cdc.hydrate` (Blood) and the new C# libraries (`Arteria.Cdc.Client` + `Arteria.Cdc.Wolverine`), migrate consumers, and cut over.
+5. **Stage 5:** add feature-matched C# generic clients/Wolverine in `../arteria`, build CDC hydration adapters (`arteria.cdc.hydrate`, `Arteria.Cdc.Client`, `Arteria.Cdc.Wolverine`) in `hydrate/`, migrate consumers, and cut over.
 6. **Good to have (as needed):** add **PostgreSQL** and **MariaDB** plugins on the same `CdcSource` contract.
 
 ---

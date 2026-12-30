@@ -1,0 +1,289 @@
+/// Live SQL Server CDC source handle over the ODBC FFI boundary. Exposes the same operations as
+/// core `CdcSource` (`validate`, `snapshot`, `poll_batch`, `acknowledge`, `close`) as linear
+/// capability-bearing methods (`needs { OdbcSys }`), because Blood traits stay pure.
+namespace arteria.cdc.sqlserver
+
+/// Connection and capture-instance configuration for one SQL Server source.
+@derive(Eq, Show)
+pub struct Config {
+    pub connection_string: str
+    pub source_id: str
+    pub table: str
+    pub capture_instance: str
+}
+
+/// Snapshot pagination cursor persisted by the engine between snapshot pages.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotCursor {
+    pub high_lsn: str
+    pub after_raw: Vec<Option<str>>
+}
+
+/// Validates configuration fields and identifier safety.
+pub fn Config.validate(c: Config) fails { arteria.cdc.SourceError } {
+    if c.source_id.len() == 0 || c.connection_string.len() == 0 || c.table.len() == 0 || c.capture_instance.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("SQL Server source config has empty required field")
+    }
+    if !validate_identifier(c.capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture_instance")
+    }
+    let _ = quote_qualified(c.table)?
+}
+
+priv fn find_column_index(layout: TableLayout, name: str) -> Option<u64> {
+    for i in 0..layout.columns.len() {
+        if layout.columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn layout_columns_sql_list(layout: TableLayout) -> Vec<str> {
+    let out = Vec.with_capacity<str>(layout.columns.len())
+    for i in 0..layout.columns.len() {
+        out.push(layout.columns[i].name.clone())
+    }
+    out
+}
+
+priv fn layout_pk_columns(layout: TableLayout) -> Vec<str> {
+    let out = Vec.with_capacity<str>(layout.columns.len())
+    for i in 0..layout.columns.len() {
+        if layout.columns[i].primary_key {
+            out.push(layout.columns[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn load_layout(conn: std.ffi.MutPtr<u8>, c: Config) -> TableLayout needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let cols_rs = query_result(conn, capture_columns_sql(c.capture_instance)?, 10_000)?
+    let pk_rs = query_result(conn, primary_key_sql(c.capture_instance)?, 10_000)?
+    layout_from_metadata(c.source_id, c.table, c.capture_instance, cols_rs, pk_rs)?
+}
+
+priv fn read_max_lsn(conn: std.ffi.MutPtr<u8>) -> Option<str> needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let rs = query_result(conn, max_lsn_sql(), 1)?
+    let raw = optional_scalar(rs) ?? return .None
+    .Some(normalize_lsn(raw)?)
+}
+
+priv fn read_min_lsn(conn: std.ffi.MutPtr<u8>, capture_instance: str) -> Option<str> needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let rs = query_result(conn, min_lsn_sql(capture_instance)?, 1)?
+    let raw = optional_scalar(rs) ?? return .None
+    .Some(normalize_lsn(raw)?)
+}
+
+priv fn verify_snapshot_isolation(conn: std.ffi.MutPtr<u8>) -> () needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let rs = query_result(conn, snapshot_isolation_sql(), 1)?
+    let raw = require_scalar(rs, "snapshot isolation state")?
+    let state: u64 = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid snapshot_isolation_state"),
+        std.Overflow {} => fail arteria.cdc.SourceError.Protocol("snapshot_isolation_state overflow"),
+    }
+    if !snapshot_isolation_enabled(state) {
+        fail arteria.cdc.SourceError.Unsupported("ALLOW_SNAPSHOT_ISOLATION is not enabled")
+    }
+}
+
+/// Live SQL Server CDC source with its own linear ODBC connection.
+pub linear struct SqlServerSource {
+    priv conn: std.ffi.MutPtr<u8>,
+    pub config: Config,
+    pub layout: TableLayout,
+    priv pending: Option<CtRow>,
+    priv cursor: CtCursor,
+}
+
+/// Opens an ODBC connection and loads capture-instance/table metadata.
+pub fn SqlServerSource.open(config: Config) -> SqlServerSource needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    Config.validate(config)?
+    let conn = connect(config.connection_string)?
+    errdefer disconnect(conn)
+    let layout = load_layout(conn, config)?
+    SqlServerSource {
+        conn,
+        config: config.clone(),
+        layout,
+        pending: .None,
+        cursor: CtCursor { lsn: "00000000000000000000", seqval: "00000000000000000000", operation: 0 },
+    }
+}
+
+/// Verifies the capture instance exists, snapshot isolation is enabled and CDC LSNs are readable.
+pub fn SqlServerSource.validate(mut s: SqlServerSource) -> () needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let instances = parse_capture_instances(query_result(s.conn, change_tables_sql(), 10_000)?)?
+    let found: bool = for i in 0..instances.len() {
+        if instances[i].name == s.config.capture_instance {
+            if instances[i].source_table != s.config.table {
+                fail arteria.cdc.SourceError.Unsupported("capture instance belongs to a different source table")
+            }
+            break true
+        }
+    } else { false }
+    if !found {
+        fail arteria.cdc.SourceError.Unsupported("capture instance is not present in cdc.change_tables")
+    }
+    let max_opt = read_max_lsn(s.conn)?
+    if max_opt is .None {
+        fail arteria.cdc.SourceError.Rejected("CDC is not enabled or has no max LSN")
+    }
+    let _ = read_min_lsn(s.conn, s.config.capture_instance)?
+    verify_snapshot_isolation(s.conn)?
+}
+
+/// Polls bounded ordered CT rows, pairing `(3, 4)` updates and carrying a trailing before-image
+/// across batch boundaries. SQL Server `acknowledge` is a retention-based no-op.
+pub fn SqlServerSource.poll_batch(
+    mut s: SqlServerSource,
+    from: arteria.cdc.Position,
+    max_events: u64,
+    max_bytes: u64,
+    max_wait_ms: u64,
+) -> arteria.cdc.Batch needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let _ = max_bytes
+    let _ = max_wait_ms
+    if max_events == 0 {
+        return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
+    }
+    let base = CtCursor.from_position(from)?
+    let cursor = if cursor_after(s.cursor, base) { s.cursor.clone() } else { base }
+    let .Some(max_lsn) = read_max_lsn(s.conn)? else {
+        fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
+    }
+    let min_opt = read_min_lsn(s.conn, s.config.capture_instance)?
+    let effective = if is_zero_lsn(cursor.lsn) {
+        let .Some(min_lsn) = min_opt else {
+            return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
+        }
+        CtCursor { lsn: min_lsn, seqval: "00000000000000000000", operation: 0 }
+    } else {
+        check_retention(cursor.lsn, min_opt)?
+        cursor
+    }
+    let columns = layout_columns_sql_list(s.layout)
+    let sql = poll_changes_sql(s.config.capture_instance, columns.view_of(), effective, max_lsn, max_events)?
+    let rs = query_result(s.conn, sql, max_events)?
+    let row_count = rs.rows.len()
+    let rows = rows_to_ct_rows(s.layout.clone(), rs)?
+    let paired = pair_ct_rows(s.layout.clone(), rows, s.pending.clone())?
+    s.pending = paired.pending
+    match paired.last_cursor {
+        .Some(cur) => s.cursor = cur,
+        .None => s.cursor = effective,
+    }
+    arteria.cdc.Batch {
+        records: paired.records,
+        next_position: paired.last_completed,
+        has_more: row_count >= max_events,
+    }
+}
+
+/// SQL Server has no source-side acknowledgement; retention handles replay windows.
+pub fn SqlServerSource.acknowledge(mut s: SqlServerSource, pos: arteria.cdc.Position) {
+    let _ = s
+    let _ = pos
+}
+
+/// Reads one keyset-paginated consistent snapshot page (`op = r`) with a captured high watermark.
+pub fn SqlServerSource.snapshot(
+    mut s: SqlServerSource,
+    table: str,
+    cursor: Option<Vec<u8>>,
+    max_rows: u64,
+) -> arteria.cdc.SnapshotBatch needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    if max_rows == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
+    }
+    if table.len() > 0 && table != s.config.table {
+        fail arteria.cdc.SourceError.Unsupported("snapshot table does not match configured source table")
+    }
+    let state: SnapshotCursor = match cursor {
+        .None => {
+            let .Some(max_lsn) = read_max_lsn(s.conn)? else {
+                fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
+            }
+            SnapshotCursor { high_lsn: max_lsn, after_raw: [] }
+        },
+        .Some(bytes) => {
+            let text: str = try { std.bytes.to_str(bytes)? } catch {
+                std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("snapshot cursor is not UTF-8"),
+            }
+            let decoded: SnapshotCursor = try { std.json.decode<SnapshotCursor>(text)? } catch {
+                std.json.Bad { .. } => fail arteria.cdc.SourceError.Protocol("invalid snapshot cursor JSON"),
+            }
+            let high = normalize_lsn(decoded.high_lsn)?
+            SnapshotCursor { high_lsn: high, after_raw: decoded.after_raw }
+        },
+    }
+    let columns = layout_columns_sql_list(s.layout)
+    let pk_columns = layout_pk_columns(s.layout)
+    if pk_columns.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot table has no primary key")
+    }
+    let after_values = Vec.with_capacity<arteria.cdc.Value>(pk_columns.len())
+    if state.after_raw.len() > 0 {
+        if state.after_raw.len() != pk_columns.len() {
+            fail arteria.cdc.SourceError.Protocol("snapshot cursor primary key width mismatch")
+        }
+        for i in 0..pk_columns.len() {
+            let col_index = find_column_index(s.layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot cursor column missing from layout")
+            let type_name = s.layout.columns[col_index].type_name.clone()
+            after_values.push(parse_value(type_name, state.after_raw[i].clone())?)
+        }
+    }
+    let sql = snapshot_page_sql(s.config.table, columns.view_of(), pk_columns.view_of(), after_values.view_of(), max_rows)?
+    let rs = query_result(s.conn, sql, max_rows)?
+    let row_count = rs.rows.len()
+    let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(row_count)
+    let high_pos = arteria.cdc.Position.SqlServer { lsn: state.high_lsn.clone(), seqval: "00000000000000000000" }
+    let last_raw: Vec<Option<str>> = []
+    for r in 0..row_count {
+        let row = rs.rows[r]
+        let values = Vec.with_capacity<arteria.cdc.Value>(s.layout.columns.len())
+        for c in 0..s.layout.columns.len() {
+            let cell = row[c].clone()
+            values.push(parse_value(s.layout.columns[c].type_name.clone(), cell)?)
+        }
+        let key = s.layout.key_for(values.view_of())?
+        let schema = Vec.with_capacity<arteria.cdc.ColumnSchema>(s.layout.columns.len())
+        for c in 0..s.layout.columns.len() {
+            schema.push(s.layout.columns[c].clone())
+        }
+        records.push(arteria.cdc.ChangeRecord {
+            source: s.config.source_id.clone(),
+            table: s.config.table.clone(),
+            op: .Snapshot,
+            key,
+            position: high_pos.clone(),
+            schema,
+            before: .None,
+            after: .Some(values),
+            ts_ms: 0,
+        })
+    }
+    let done = row_count < max_rows
+    let next_cursor: Option<Vec<u8>> = if done {
+        .None
+    } else if row_count > 0 {
+        let last = rs.rows[row_count - 1]
+        for i in 0..pk_columns.len() {
+            let idx = find_column_index(s.layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot primary key absent from layout")
+            last_raw.push(last[idx].clone())
+        }
+        let next = SnapshotCursor { high_lsn: state.high_lsn.clone(), after_raw: last_raw }
+        .Some(std.bytes.of_str(std.json.encode(next)))
+    } else {
+        .None
+    }
+    arteria.cdc.SnapshotBatch {
+        records,
+        next_cursor,
+        watermark: .Some(high_pos),
+    }
+}
+
+/// Closes the ODBC connection.
+pub fn SqlServerSource.close(move s: SqlServerSource) needs { OdbcSys } {
+    let SqlServerSource { conn, .. } = move s
+    disconnect(conn)
+}

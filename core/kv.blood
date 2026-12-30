@@ -1,0 +1,38 @@
+/// The KV store contract used for checkpoints, leases and offloaded blobs.
+namespace arteria.cdc
+
+/// Why a KV operation failed.
+@derive(Eq, Show)
+pub enum KvError {
+    Io(str)
+    Timeout
+    Unavailable
+    Invalid(str)
+}
+
+/// Minimal durable KV interface implemented by embedded `pkg/kv`, RESP (`pkg/redis`), S3/HTTP,
+/// and the in-memory test fake.
+///
+/// Implementations are linear handles: `close(move s)` consumes the connection. Every
+/// `put_if_absent` call is atomic per key and idempotent on retry; `cas` is atomic and returns
+/// false when the expected previous value does not match.
+pub trait KvStore {
+    /// Atomically writes `value` only when `key` is absent. Returns `true` when inserted and
+    /// `false` when a value already existed (the existing value stays untouched).
+    fn put_if_absent(mut s: Self, key: str, value: [u8], ttl_ms: u64) -> bool fails { KvError }
+
+    /// Returns the stored value, or `None` when the key is absent (or its TTL expired).
+    fn get(mut s: Self, key: str) -> Option<Vec<u8>> fails { KvError }
+
+    /// Deletes `key`, returning `true` when it existed.
+    fn delete(mut s: Self, key: str) -> bool fails { KvError }
+
+    /// Atomically replaces `key` when its current value equals `expected`.
+    fn cas(mut s: Self, key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { KvError }
+
+    /// Extends the lease on `key` only if it is currently owned by `owner`.
+    fn renew_lease(mut s: Self, key: str, owner: str, ttl_ms: u64) -> bool fails { KvError }
+
+    /// Close the KV connection and release its native resources.
+    fn close(move s: Self);
+}

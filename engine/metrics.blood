@@ -1,0 +1,21 @@
+/// Prometheus metrics registry bootstrap using Blood `pkg/metrics`.
+namespace arteria.cdc.main
+
+/// Metric names used by the engine; registered by the Stage 4 runtime wiring.
+pub const METRIC_EVENTS_PUBLISHED: str = "events_published_total"
+pub const METRIC_EVENTS_OFFLOADED: str = "events_offloaded_total"
+pub const METRIC_EVENTS_INLINE: str = "events_inline_total"
+pub const METRIC_BYTES_UNCOMPRESSED: str = "bytes_uncompressed_total"
+pub const METRIC_BYTES_COMPRESSED: str = "bytes_compressed_total"
+pub const METRIC_COMMIT_LATENCY: str = "batch_commit_seconds"
+pub const METRIC_BLOB_PUT_FAILURES: str = "blob_put_failures_total"
+
+/// Creates a prefixed registry (`arteria_cdc_*`).
+priv fn new_registry() -> metrics.Registry fails { metrics.Error } {
+    metrics.Registry.with_prefix("arteria_cdc")?
+}
+
+/// Renders `registry` in Prometheus text exposition format.
+priv fn render_prometheus(registry: metrics.Registry) -> str {
+    registry.export_prometheus()
+}

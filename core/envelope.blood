@@ -1,0 +1,265 @@
+/// Envelope v1 (inline | ref), canonical printable PK keys, and deterministic 16-byte IDs.
+namespace arteria.cdc
+
+/// Envelope schema version.
+pub const ENVELOPE_VERSION: u8 = 1
+
+/// Domain separator for deterministic event identity hashing.
+priv const EVENT_ID_DOMAIN: str = "arteria-cdc.event.v1"
+
+/// A 16-byte deterministic event identifier derived from the record identity.
+@derive(Copy, Eq, Show)
+pub struct EventId {
+    pub bytes: [u8; 16]
+}
+
+/// The two 64-bit halves Arteria carries as a message id.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ArteriaId {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Lowercase hexadecimal form of an event id (32 characters).
+pub fn EventId.hex(e: EventId) -> str {
+    std.enc.hex_str(e.bytes)
+}
+
+/// First 8 bytes as a big-endian integer.
+pub fn EventId.hi(e: EventId) -> u64 {
+    loop (i: u64 = 0, v: u64 = 0) {
+        if i == 8 { break v }
+        continue(i + 1, (v << 8) | e.bytes[i].to_u64())
+    }
+}
+
+/// Last 8 bytes as a big-endian integer.
+pub fn EventId.lo(e: EventId) -> u64 {
+    loop (i: u64 = 8, v: u64 = 0) {
+        if i == 16 { break v }
+        continue(i + 1, (v << 8) | e.bytes[i].to_u64())
+    }
+}
+
+/// Arteria wire id derived from the same 16 bytes (retries keep the same id).
+pub fn EventId.arteria_id(e: EventId) -> ArteriaId {
+    ArteriaId { hi: e.hi(), lo: e.lo() }
+}
+
+/// Parses a 32-character lowercase/uppercase hex event id.
+pub fn EventId.from_hex(text: str) -> Option<EventId> {
+    if text.len() != 32 {
+        return .None
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let decoded: Result<u64, std.Malformed> = try std.enc.hex_decode(text, mut out)
+    match decoded {
+        .Ok(n) => if n == 16 { .Some(EventId { bytes: out }) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct EventIdentity {
+    domain: str
+    source: str
+    table: str
+    op: Op
+    key: str
+    position: Position
+}
+
+/// Deterministic event id: SHA-256 over the stable record identity (source, table, op, key, position).
+pub fn event_id(record: ChangeRecord) -> EventId {
+    let identity = EventIdentity {
+        domain: EVENT_ID_DOMAIN,
+        source: record.source.clone(),
+        table: record.table.clone(),
+        op: record.op,
+        key: record.key.clone(),
+        position: record.position.clone(),
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(identity)))
+    let bytes: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        bytes[i] = digest[i]
+    }
+    EventId { bytes }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
+
+/// Percent-encodes every byte outside RFC 3986 unreserved characters with uppercase hex.
+priv fn push_component(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    for b in bs {
+        if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[b.to_u64() >> 4])
+            out.push_byte(HEX_UPPER[b.to_u64() & 15])
+        }
+    }
+}
+
+priv fn push_tagged_str(mut out: std.bytes.Bytes, tag: str, s: str) {
+    out.push_str(tag)
+    push_component(mut out, s)
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Null => out.push_str("n"),
+        .Bool(b) => out.push_str(if b { "b:1" } else { "b:0" }),
+        .Int(n) => {
+            out.push_str("i:")
+            out.push_i64(n)
+        },
+        .UInt(n) => {
+            out.push_str("u:")
+            out.push_u64(n)
+        },
+        .Decimal(s) => push_tagged_str(mut out, "d:", s),
+        .Timestamp(s) => push_tagged_str(mut out, "ts:", s),
+        .Uuid(s) => push_tagged_str(mut out, "uu:", s),
+        .ObjectId(s) => push_tagged_str(mut out, "oid:", s),
+        .Bytes(hex) => {
+            out.push_str("x:")
+            out.push_str(hex)
+        },
+        .Text(s) => push_tagged_str(mut out, "s:", s),
+        .Document(s) => push_tagged_str(mut out, "json:", s),
+        .ToastUnchanged => out.push_str("unchanged"),
+    }
+}
+
+/// Canonical printable encoding of one value (`i:`, `u:`, `b:`, `s:`, `d:`, `ts:`, `uu:`, `x:`,
+/// `json:`, `n`, `unchanged`).
+pub fn canonical_value(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, v)
+    out.to_str() ?? ""
+}
+
+/// Printable canonical primary key: `escaped_name=value&escaped_name=value`.
+///
+/// Every string byte outside unreserved ASCII is percent-encoded, so separators and control
+/// characters can never collide with key structure. Values carry a type tag (`i:`, `u:`, `b:`,
+/// `s:`, `d:`, `ts:`, `uu:`, `x:`, `json:`, `n`, `unchanged`).
+pub fn canonical_key(parts: [KeyPart]) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for part in parts {
+        if !first { out.push_str("&") }
+        first = false
+        push_component(mut out, part.name)
+        out.push_str("=")
+        push_value(mut out, part.value)
+    }
+    out.to_str() ?? ""
+}
+
+/// One payload variant in the envelope.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "mode", rename_all: "lowercase")
+pub enum Payload {
+    /// Compressed blob header + body embedded as lowercase hex.
+    Inline { pub blob: str }
+    /// Reference to `cdc:v1:blob:<source>:<event_id>` in the KV store.
+    Ref {
+        pub key: str
+        pub sha256: str
+        pub uncompressed_len: u64
+        pub compressed_len: u64
+        pub chunked: bool
+        pub chunk_count: u16
+    }
+}
+
+/// Envelope v1 carried in the Arteria message body (canonical JSON).
+@derive(Eq, Show, std.Json)
+pub struct Envelope {
+    pub v: u8 = ENVELOPE_VERSION
+    pub source: str
+    pub table: str
+    pub op: Op
+    pub key: str
+    pub event_id: str
+    pub payload: Payload
+}
+
+/// Builds the inline envelope for a record and its encoded blob.
+pub fn Envelope.inline(record: ChangeRecord, encoded: EncodedBlob) -> Envelope {
+    let id = event_id(record)
+    Envelope {
+        v: ENVELOPE_VERSION,
+        source: record.source.clone(),
+        table: record.table.clone(),
+        op: record.op,
+        key: record.key.clone(),
+        event_id: id.hex(),
+        payload: .Inline { blob: std.enc.hex_str(encoded.bytes) },
+    }
+}
+
+/// Builds the ref envelope after the blob has been stored at `key`.
+pub fn Envelope.offload(record: ChangeRecord, key: str, encoded: EncodedBlob) -> Envelope {
+    let id = event_id(record)
+    let chunked = (encoded.header.flags & FLAG_CHUNKED) != 0
+    Envelope {
+        v: ENVELOPE_VERSION,
+        source: record.source.clone(),
+        table: record.table.clone(),
+        op: record.op,
+        key: record.key.clone(),
+        event_id: id.hex(),
+        payload: .Ref {
+            key: key.clone(),
+            sha256: std.enc.hex_str(encoded.sha256),
+            uncompressed_len: encoded.uncompressed_len,
+            compressed_len: encoded.compressed_len,
+            chunked,
+            chunk_count: encoded.header.chunk_count,
+        },
+    }
+}
+
+/// Canonical JSON bytes for the envelope.
+pub fn Envelope.encode(e: Envelope) -> str {
+    std.json.encode(e)
+}
+
+/// Decodes an envelope from its JSON body.
+pub fn decode_envelope(json: str) -> Envelope fails { std.json.Bad } {
+    std.json.decode<Envelope>(json)?
+}
+
+/// KV key of an offloaded blob.
+pub fn blob_key(source: str, event_hex: str) -> str {
+    "cdc:v1:blob:${source}:${event_hex}"
+}
+
+/// KV key of one chunk of a chunked blob.
+pub fn chunk_key(root_key: str, index: u16) -> str {
+    "${root_key}:${index}"
+}
+
+/// KV key of the producer checkpoint for `source`.
+pub fn checkpoint_key(source: str) -> str {
+    "cdc:v1:checkpoint:${source}"
+}
+
+/// KV key of the active-engine lease for `source`.
+pub fn lease_key(source: str) -> str {
+    "cdc:v1:lease:${source}"
+}
+
+/// KV key of a consumer watermark under `source`.
+pub fn watermark_key(source: str, consumer: str) -> str {
+    "cdc:v1:watermark:${source}:${consumer}"
+}

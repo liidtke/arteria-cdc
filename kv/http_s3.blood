@@ -1,0 +1,389 @@
+/// S3 / MinIO / Garage / Tigris object-store adapter over Blood `pkg/http` with pure AWS SigV4
+/// signing. Per-object expiry is stored in `x-amz-meta-cdc-expires` until a bucket lifecycle rule
+/// takes over; conditional writes use `If-None-Match: *` / `If-Match: <etag>`.
+namespace arteria.cdc.kv
+
+/// S3 connection and bucket settings.
+pub struct S3Config {
+    pub endpoint: str
+    pub bucket: str
+    pub r#region: str = "us-east-1"
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str = ""
+    /// Optional object-name prefix inside the bucket.
+    pub prefix: str = ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cmp_header_names(a: str, b: str) -> Ordering {
+    let al = ascii_lower(a)
+    let bl = ascii_lower(b)
+    let ab: [u8] = al
+    let bb: [u8] = bl
+    let n = std.num.min(ab.len, bb.len)
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+/// Percent-encodes `text` per RFC 3986; `/` is preserved unless `encode_slash` is true.
+pub fn s3_uri_encode(text: str, encode_slash: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex_digits: [u8; 16] = b"0123456789ABCDEF"
+    let bs: [u8] = text
+    for b in bs {
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved || (!encode_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digits[b.to_u64() >> 4])
+            out.push_byte(hex_digits[b.to_u64() & 15])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// UTC `YYYYMMDDTHHMMSSZ` and `YYYYMMDD` strings for SigV4.
+pub fn amz_dates(epoch_sec: i64) -> (str, str) {
+    let dt = std.time.utc(std.time.Timestamp { ns: epoch_sec * 1_000_000_000 })
+    let amz = std.time.format_civil(dt, "%Y%m%dT%H%M%SZ")
+    let day = std.time.format_civil(dt, "%Y%m%d")
+    (amz, day)
+}
+
+priv fn validate_s3_config(c: S3Config) fails { arteria.cdc.KvError } {
+    if c.endpoint.len() == 0 || c.bucket.len() == 0 || c.r#region.len() == 0 || c.access_key.len() == 0 || c.secret_key.len() == 0 {
+        fail arteria.cdc.KvError.Invalid("S3 config requires endpoint, bucket, region, access_key and secret_key")
+    }
+    if !c.endpoint.starts_with("http://") && !c.endpoint.starts_with("https://") {
+        fail arteria.cdc.KvError.Invalid("S3 endpoint must be an http:// or https:// URL")
+    }
+}
+
+/// Extracts the authority (`host[:port]`) from an S3 endpoint URL.
+pub fn endpoint_host(endpoint: str) -> str fails { arteria.cdc.KvError } {
+    let rest: view str = if endpoint.starts_with("https://") {
+        endpoint[8..]
+    } else if endpoint.starts_with("http://") {
+        endpoint[7..]
+    } else {
+        fail arteria.cdc.KvError.Invalid("S3 endpoint must start with http:// or https://")
+    }
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    let host = rest[0..slash].trim()
+    if host.len() == 0 {
+        fail arteria.cdc.KvError.Invalid("S3 endpoint has no host")
+    }
+    host.clone()
+}
+
+priv fn trim_end_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Returns `(url, canonical_uri)` for one object key.
+pub fn object_location(config: S3Config, key: str) -> (str, str) fails { arteria.cdc.KvError } {
+    if key.len() == 0 {
+        fail arteria.cdc.KvError.Invalid("S3 object key is empty")
+    }
+    let prefix = config.prefix.trim()
+    let full = if prefix.len() > 0 { "${prefix}/${key}" } else { key.clone() }
+    let canonical_uri = "/${config.bucket}/${s3_uri_encode(full, false)}"
+    let url = "${trim_end_slash(config.endpoint)}${canonical_uri}"
+    (url, canonical_uri)
+}
+
+priv fn hmac_string(key: [u8], data: str) -> [u8; 32] {
+    let bytes = std.bytes.of_str(data)
+    std.crypto.hmac_sha256(key, bytes.view_of())
+}
+
+/// Derives the SigV4 signing key for S3.
+pub fn signing_key(secret_key: str, date_stamp: str, r#region: str) -> [u8; 32] {
+    let first = "AWS4"
+    first.push(secret_key)
+    let kb = std.bytes.of_str(first)
+    let h1: [u8; 32] = std.crypto.hmac_sha256(kb.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let d2 = std.bytes.of_str(r#region)
+    let h2: [u8; 32] = std.crypto.hmac_sha256(h1, d2.view_of())
+    let d3 = std.bytes.of_str("s3")
+    let h3: [u8; 32] = std.crypto.hmac_sha256(h2, d3.view_of())
+    let d4 = std.bytes.of_str("aws4_request")
+    std.crypto.hmac_sha256(h3, d4.view_of())
+}
+
+/// Canonical request components used to derive SigV4 headers.
+@derive(Eq, Show)
+pub struct S3CanonicalRequest {
+    pub method: str
+    pub canonical_uri: str
+    pub canonical_query: str
+    pub payload_sha256: str
+}
+
+/// Builds and signs S3 request headers (`host`, `x-amz-*`, optional session token, extra headers,
+/// and `Authorization`). `extra_headers` names participate in the signature.
+pub fn s3_sign_headers(
+    config: S3Config,
+    request: S3CanonicalRequest,
+    epoch_sec: i64,
+    extra_headers: Vec<(str, str)>,
+) -> Vec<(str, str)> fails { arteria.cdc.KvError } {
+    validate_s3_config(config)?
+    let host = endpoint_host(config.endpoint)?
+    let (amz_date, date_stamp) = amz_dates(epoch_sec)
+    let headers = Vec.with_capacity<(str, str)>(8)
+    headers.push(("host", host))
+    headers.push(("x-amz-content-sha256", request.payload_sha256.clone()))
+    headers.push(("x-amz-date", amz_date.clone()))
+    if config.session_token.len() > 0 {
+        headers.push(("x-amz-security-token", config.session_token.clone()))
+    }
+    for i in 0..extra_headers.len() {
+        headers.push((extra_headers[i].0.clone(), extra_headers[i].1.clone()))
+    }
+    headers.sort_by { a, b => cmp_header_names(a.0, b.0) }
+
+    let canonical_headers = ""
+    let signed_headers = ""
+    for i in 0..headers.len() {
+        if i > 0 { signed_headers.push_byte(';') }
+        let lower = ascii_lower(headers[i].0)
+        signed_headers.push(lower)
+        canonical_headers.push(lower)
+        canonical_headers.push_byte(':')
+        canonical_headers.push(headers[i].1.trim())
+        canonical_headers.push_byte('\n')
+    }
+    let canonical_request = "${request.method}\n${request.canonical_uri}\n${request.canonical_query}\n${canonical_headers}\n${signed_headers}\n${request.payload_sha256}"
+    let scope = "${date_stamp}/${config.r#region}/s3/aws4_request"
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical_request)))
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${hash}"
+    let key = signing_key(config.secret_key, date_stamp, config.r#region)
+    let signature = std.enc.hex_32(hmac_string(key, string_to_sign))
+    let auth = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+    headers.push(("Authorization", auth))
+    headers
+}
+
+struct S3Object {
+    body: Vec<u8>
+    etag: Option<str>
+    expires_ms: Option<u64>
+}
+
+struct S3Reply {
+    status: u16
+    body: Vec<u8>
+    etag: Option<str>
+    expires_ms: Option<u64>
+}
+
+priv fn parse_expiry(text: str) -> Option<u64> {
+    let parsed: u64 = try { std.num.parse_u64(text.trim())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn body_sha256(body: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(body))
+}
+
+priv fn s3_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn send_s3(
+    config: S3Config,
+    method: http.Method,
+    key: str,
+    move body: Vec<u8>,
+    extra_headers: Vec<(str, str)>,
+) -> S3Reply needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
+    let (url, canonical_uri) = object_location(config, key)?
+    let epoch_sec = std.sys.Clock.wall().ns / 1_000_000_000
+    let payload_hash = body_sha256(body.view_of())
+    let canonical = S3CanonicalRequest { method: http.method_name(method), canonical_uri, canonical_query: "", payload_sha256: payload_hash }
+    let signed = s3_sign_headers(config, canonical, epoch_sec, extra_headers)?
+    let req = http.ClientRequest.new(method, url)
+    let req = if method is .Put { req.with_bytes_body(move body) } else { req }
+    let mut_req = req
+    for i in 0..signed.len() {
+        if ascii_lower(signed[i].0) == "host" { continue }
+        match try mut_req.with_header(signed[i].0, signed[i].1) {
+            .Ok(next) => { mut_req = next },
+            .Err(_) => fail arteria.cdc.KvError.Invalid("invalid S3 request header"),
+        }
+    }
+    let response: http.ClientResponse = match try http.Client.execute(mut_req) {
+        .Ok(resp) => resp,
+        .Err(e) => {
+            let detail = std.text.show(e)
+            fail arteria.cdc.KvError.Io("S3 request failed: ${detail}")
+        },
+    }
+    let status = response.status
+    let etag = response.header("etag")
+    let expiry: Option<u64> = match response.header("x-amz-meta-cdc-expires") {
+        .Some(raw) => parse_expiry(raw),
+        .None => Option<u64>.None,
+    }
+    S3Reply { status, body: response.body, etag, expires_ms: expiry }
+}
+
+priv fn expiry_header(ttl_ms: u64) -> str needs { std.sys.Clock } {
+    let s = ""
+    s.push_u64(s3_now_ms().saturating_add(ttl_ms))
+    s
+}
+
+priv fn put_conditional(
+    config: S3Config,
+    key: str,
+    value: [u8],
+    ttl_ms: u64,
+    condition_name: str,
+    condition_value: str,
+) -> bool needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
+    let extra = Vec.with_capacity<(str, str)>(2)
+    if condition_name.len() > 0 {
+        extra.push((condition_name.clone(), condition_value.clone()))
+    }
+    if ttl_ms > 0 {
+        extra.push(("x-amz-meta-cdc-expires", expiry_header(ttl_ms)))
+    }
+    let reply = send_s3(config, .Put, key, std.slice.to_vec(value), extra)?
+    if reply.status >= 200 && reply.status < 300 { return true }
+    if reply.status == 412 { return false }
+    fail arteria.cdc.KvError.Io("S3 PUT returned HTTP ${reply.status}")
+}
+
+priv fn fetch_object(config: S3Config, key: str) -> Option<S3Object>
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let extra = Vec.new<(str, str)>()
+    let reply = send_s3(config, .Get, key, Vec.new<u8>(), extra)?
+    if reply.status == 404 { return .None }
+    if reply.status < 200 || reply.status >= 300 {
+        fail arteria.cdc.KvError.Io("S3 GET returned HTTP ${reply.status}")
+    }
+    .Some(S3Object { body: reply.body, etag: reply.etag, expires_ms: reply.expires_ms })
+}
+
+/// Linear S3 KV handle.
+pub linear struct S3Kv {
+    priv config: S3Config,
+}
+
+/// Validates config and creates an S3 handle.
+pub fn S3Kv.open(config: S3Config) -> S3Kv fails { arteria.cdc.KvError } {
+    validate_s3_config(config)?
+    let _ = endpoint_host(config.endpoint)?
+    S3Kv { config: config.clone() }
+}
+
+/// Conditional PUT (`If-None-Match: *`) implementing put-if-absent.
+pub fn S3Kv.put_if_absent(mut s: S3Kv, key: str, value: [u8], ttl_ms: u64) -> bool
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    put_conditional(s.config, key, value, ttl_ms, "if-none-match", "*")?
+}
+
+/// Reads an object, honoring the stored expiry metadata.
+pub fn S3Kv.get(mut s: S3Kv, key: str) -> Option<Vec<u8>>
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let .Some(obj) = fetch_object(s.config, key)? else {
+        return .None
+    }
+    if obj.expires_ms is .Some(exp) {
+        if exp <= s3_now_ms() {
+            let _ = delete_object(s.config, key)?
+            return .None
+        }
+    }
+    .Some(obj.body)
+}
+
+priv fn delete_object(config: S3Config, key: str) -> bool
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let extra = Vec.new<(str, str)>()
+    let reply = send_s3(config, .Delete, key, Vec.new<u8>(), extra)?
+    if reply.status >= 200 && reply.status < 300 { return true }
+    if reply.status == 404 { return false }
+    fail arteria.cdc.KvError.Io("S3 DELETE returned HTTP ${reply.status}")
+}
+
+/// Deletes an object, returning true when it existed.
+pub fn S3Kv.delete(mut s: S3Kv, key: str) -> bool
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    delete_object(s.config, key)?
+}
+
+/// Conditional compare-and-swap using the object's ETag (`If-Match` / `If-None-Match: *`).
+pub fn S3Kv.cas(mut s: S3Kv, key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let current = fetch_object(s.config, key)?
+    match current {
+        .None => {
+            if expected is .Some(_) { return false }
+            put_conditional(s.config, key, new_value, ttl_ms, "if-none-match", "*")?
+        },
+        .Some(obj) => {
+            let .Some(want) = expected else {
+                return false
+            }
+            if !std.bytes.eq(obj.body, want) {
+                return false
+            }
+            let .Some(etag) = obj.etag else {
+                fail arteria.cdc.KvError.Invalid("S3 response missing ETag")
+            }
+            put_conditional(s.config, key, new_value, ttl_ms, "if-match", etag)?
+        },
+    }
+}
+
+/// Renews a lease by conditionally updating expiry metadata while the value still equals owner.
+pub fn S3Kv.renew_lease(mut s: S3Kv, key: str, owner: str, ttl_ms: u64) -> bool
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let current = fetch_object(s.config, key)?
+    let .Some(obj) = current else {
+        return false
+    }
+    if !std.bytes.eq(obj.body, std.bytes.of_str(owner)) {
+        return false
+    }
+    let .Some(etag) = obj.etag else {
+        fail arteria.cdc.KvError.Invalid("S3 response missing ETag")
+    }
+    put_conditional(s.config, key, obj.body.view_of(), ttl_ms, "if-match", etag)?
+}
+
+/// S3 is stateless; closes the adapter handle.
+pub fn S3Kv.close(move s: S3Kv) {
+    let S3Kv { config: _ } = move s
+}

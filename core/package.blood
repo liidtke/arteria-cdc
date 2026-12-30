@@ -1,0 +1,8 @@
+/// Pure, socket-free CDC core (`namespace arteria.cdc`): canonical models, envelope, zstd/SHA-256
+/// codec, source and KV traits, crash-safe publish pipeline, and snapshot state.
+Package {
+    name: "arteria.cdc.core"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

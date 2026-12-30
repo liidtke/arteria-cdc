@@ -1,0 +1,62 @@
+/// The source adapter contract implemented by SQL Server, MongoDB, PostgreSQL and MariaDB plugins.
+namespace arteria.cdc
+
+/// Why a source plugin could not validate, snapshot, poll, or acknowledge.
+@derive(Eq, Show)
+pub enum SourceError {
+    Io(str)
+    Auth(str)
+    Unsupported(str)
+    Protocol(str)
+    /// The source's retention window no longer covers the checkpoint position.
+    RetentionGap { expected: str, available: str }
+    /// The source rejected an operation or configuration.
+    Rejected(str)
+}
+
+/// A bounded batch of change records and the new source position they end at.
+@derive(Eq, Show, std.Json)
+pub struct Batch {
+    pub records: Vec<ChangeRecord>
+    pub next_position: Option<Position> = .None
+    /// Set by plugins that retain a server-side log cursor separately from record positions.
+    pub has_more: bool = false
+}
+
+/// One bounded snapshot page returned by a source adapter.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotBatch {
+    pub records: Vec<ChangeRecord>
+    /// Opaque cursor for the next page; `None` means the scan is complete.
+    pub next_cursor: Option<Vec<u8>> = .None
+    /// High-watermark position captured before scanning, so streaming can resume without gaps.
+    pub watermark: Option<Position> = .None
+}
+
+/// Contract for every database CDC plugin.
+///
+/// Implementations are linear handles: `close(move s)` consumes the connection and every path
+/// must either close it or return it. `core/` never calls sockets or FFI; adapters live in
+/// `plugins/<db>/` behind this trait.
+pub trait CdcSource {
+    /// Verify credentials, CDC/publication settings, primary key metadata and retention window.
+    fn validate(mut s: Self) -> () fails { SourceError }
+
+    /// Read one bounded snapshot page (`op = r`) at a consistent watermark.
+    fn snapshot(mut s: Self, table: str, cursor: Option<Vec<u8>>, max_rows: u64) -> SnapshotBatch fails { SourceError }
+
+    /// Read the next ordered change batch starting after `from`.
+    fn poll_batch(
+        mut s: Self,
+        from: Position,
+        max_events: u64,
+        max_bytes: u64,
+        max_wait_ms: u64,
+    ) -> Batch fails { SourceError }
+
+    /// Advance source-side feedback (PostgreSQL `confirmed_flush_lsn`; a no-op for others).
+    fn acknowledge(mut s: Self, pos: Position) -> () fails { SourceError }
+
+    /// Close the source connection, releasing credentials, cursors and native handles.
+    fn close(move s: Self);
+}
