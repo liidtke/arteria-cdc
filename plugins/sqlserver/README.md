@@ -17,7 +17,15 @@ Implements the SQL Server side of the core CDC contract without FFI in `core/`:
   images install unixODBC + Microsoft `msodbcsql18` (or FreeTDS ODBC) and pass an ODBC connection
   string (including TLS/encryption settings). Exposes `SqlServerSource` (`open`, `validate`,
   `poll_batch`, `snapshot`, `acknowledge`, `close`) as linear `needs { OdbcSys }` methods because
-  Blood traits are strictly pure.
+  Blood traits are strictly pure. The shim retains a growable result buffer so results larger than
+  the caller's first scratch buffer are copied out without re-executing SQL; the source reuses
+  that scratch buffer across queries and resolves column SQL types once per table layout.
 
-Tests: `blood test plugins/sqlserver` (11 deterministic tests, no database required).
-Live vertical slice against the compose SQL Server container is the next deployment step.
+Tests: `blood test plugins/sqlserver` (12 deterministic tests, no database required).
+Live validation was run against SQL Server 2022 via FreeTDS ODBC: snapshot pagination,
+insert/update/delete, `(3,4)` pairing at `max_events=1`, Unicode/typed values, chunked refs,
+capture-instance rotation surfacing and retention gaps. Runtime Unicode SQL is sent through wide
+ODBC APIs and cells are decoded from UTF-16 to UTF-8 by the shim; wide `SQLGetData` chunk budgets
+stay even so multichunk LOBs do not split UTF-16 code units. Tables with LOB columns larger than
+64 KiB captured by CDC also require `sp_configure 'max text repl size', -1` (the compose init
+script sets it).

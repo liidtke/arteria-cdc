@@ -18,9 +18,9 @@ Package {
         linux: Link {
             c_sources: ["mongodb_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
     }
-    caps: []
-    test_caps: []
+    caps: [.Clock]
+    test_caps: [.Clock]
 }

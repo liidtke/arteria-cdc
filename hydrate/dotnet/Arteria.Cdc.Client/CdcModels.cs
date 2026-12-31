@@ -106,6 +106,11 @@ public sealed class ChangeRecord
         return row;
     }
 
+    private static readonly JsonSerializerOptions DefaultRowJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
     /// <summary>Deserializes the before or after image into a typed row using column names.</summary>
     public T? DecodeRow<T>(bool after, JsonSerializerOptions? options = null)
     {
@@ -116,9 +121,12 @@ public sealed class ChangeRecord
         }
         var row = Row(after);
         var opts = options is null
-            ? new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
-            : new JsonSerializerOptions(options) { PropertyNameCaseInsensitive = true };
-        return JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(row, opts), opts);
+            ? DefaultRowJsonOptions
+            : options.PropertyNameCaseInsensitive
+                ? options
+                : new JsonSerializerOptions(options) { PropertyNameCaseInsensitive = true };
+        var json = JsonSerializer.SerializeToUtf8Bytes(row, opts);
+        return JsonSerializer.Deserialize<T>(json, opts);
     }
 }
 
@@ -157,8 +165,8 @@ public sealed class HydratedChange
 {
     public required CdcEnvelope Envelope { get; init; }
     public required ChangeRecord Record { get; init; }
-    public required string Json { get; init; }
     public required byte[] Utf8Json { get; init; }
+    public string Json => Encoding.UTF8.GetString(Utf8Json);
 
     public CdcChange<T> ToChange<T>()
     {
@@ -372,38 +380,7 @@ public static class CdcJson
         try
         {
             using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                throw new CdcFormatException("record is not a JSON object");
-            }
-            var schema = new List<CdcColumnSchema>();
-            if (root.TryGetProperty("schema", out var schemaElement) && schemaElement.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var item in schemaElement.EnumerateArray())
-                {
-                    schema.Add(new CdcColumnSchema
-                    {
-                        Name = RequiredString(item, "name"),
-                        TypeName = RequiredString(item, "type_name"),
-                        Nullable = OptionalBool(item, "nullable", true),
-                        PrimaryKey = OptionalBool(item, "primary_key", false),
-                        Ordinal = checked((uint)OptionalUInt64(item, "ordinal", 0)),
-                    });
-                }
-            }
-            return new ChangeRecord
-            {
-                Source = RequiredString(root, "source"),
-                Table = RequiredString(root, "table"),
-                Op = CdcOps.Parse(RequiredString(root, "op")),
-                Key = RequiredString(root, "key"),
-                Position = ParsePosition(RequiredProperty(root, "position")),
-                Schema = schema,
-                Before = ParseValueArray(root, "before"),
-                After = ParseValueArray(root, "after"),
-                TsMs = OptionalUInt64(root, "ts_ms", 0),
-            };
+            return ParseRecordRoot(doc.RootElement);
         }
         catch (JsonException e)
         {
@@ -417,6 +394,63 @@ public static class CdcJson
         {
             throw new CdcFormatException($"invalid ChangeRecord number: {e.Message}", e);
         }
+    }
+
+    /// <summary>Parses canonical ChangeRecord JSON directly from UTF-8 bytes.</summary>
+    public static ChangeRecord ParseRecord(ReadOnlyMemory<byte> utf8)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(utf8);
+            return ParseRecordRoot(doc.RootElement);
+        }
+        catch (JsonException e)
+        {
+            throw new CdcFormatException($"invalid ChangeRecord JSON: {e.Message}", e);
+        }
+        catch (OverflowException e)
+        {
+            throw new CdcFormatException("ChangeRecord number is out of range", e);
+        }
+        catch (FormatException e)
+        {
+            throw new CdcFormatException($"invalid ChangeRecord number: {e.Message}", e);
+        }
+    }
+
+    private static ChangeRecord ParseRecordRoot(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new CdcFormatException("record is not a JSON object");
+        }
+        var schema = new List<CdcColumnSchema>();
+        if (root.TryGetProperty("schema", out var schemaElement) && schemaElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in schemaElement.EnumerateArray())
+            {
+                schema.Add(new CdcColumnSchema
+                {
+                    Name = RequiredString(item, "name"),
+                    TypeName = RequiredString(item, "type_name"),
+                    Nullable = OptionalBool(item, "nullable", true),
+                    PrimaryKey = OptionalBool(item, "primary_key", false),
+                    Ordinal = checked((uint)OptionalUInt64(item, "ordinal", 0)),
+                });
+            }
+        }
+        return new ChangeRecord
+        {
+            Source = RequiredString(root, "source"),
+            Table = RequiredString(root, "table"),
+            Op = CdcOps.Parse(RequiredString(root, "op")),
+            Key = RequiredString(root, "key"),
+            Position = ParsePosition(RequiredProperty(root, "position")),
+            Schema = schema,
+            Before = ParseValueArray(root, "before"),
+            After = ParseValueArray(root, "after"),
+            TsMs = OptionalUInt64(root, "ts_ms", 0),
+        };
     }
 
     private static CdcPosition ParsePosition(JsonElement element)

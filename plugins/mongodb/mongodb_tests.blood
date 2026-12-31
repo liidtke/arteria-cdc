@@ -32,6 +32,8 @@ test "EJSON values preserve ObjectId numbers decimals UUIDs and binary" {
     assert parse_ejson_value(int) == arteria.cdc.Value.Int(42)
     let long = std.json.Value.parse(r#"{"$numberLong":"-7"}"#)?
     assert parse_ejson_value(long) == arteria.cdc.Value.Int(-7)
+    let int32 = std.json.Value.parse(r#"{"$numberInt":"42"}"#)?
+    assert parse_ejson_value(int32) == arteria.cdc.Value.Int(42)
     let dec = std.json.Value.parse(r#"{"$numberDecimal":"12.3400"}"#)?
     assert parse_ejson_value(dec) == arteria.cdc.Value.Decimal("12.3400")
     let uuid = std.json.Value.parse(r#"{"$uuid":"0f8fad5b-d9cb-469f-a165-70867728950e"}"#)?
@@ -129,9 +131,11 @@ test "lifecycle operations map to lifecycle or stop outcomes" {
         },
         _ => assert false,
     }
-    let inv_json = r#"{"_id":{"_data":"t-inv"},"operationType":"invalidate","ns":{"db":"siscred","coll":"orders"}}"#
+    let inv_json = r#"{"_id":{"_data":"t-inv"},"operationType":"invalidate","clusterTime":{"$timestamp":{"t":1700000000,"i":1}}}"#
     let stop = normalize_change(cfg(), parse_relaxed_event(inv_json)?)?
     assert stop is .Stop { .. }
+    let no_ns: Result<MongoChange, arteria.cdc.SourceError> = try parse_relaxed_event(r#"{"_id":{"_data":"t-x"},"operationType":"insert"}"#)
+    assert no_ns is .Err(.Protocol(_))
     let unknown = r#"{"_id":{"_data":"t-x"},"operationType":"replace","ns":{"db":"siscred","coll":"orders"}}"#
     let bad: Result<MongoOutcome, arteria.cdc.SourceError> = try normalize_change(cfg(), parse_relaxed_event(unknown)?)
     assert bad is .Err(.Protocol(_))
@@ -142,19 +146,27 @@ test "lifecycle operations map to lifecycle or stop outcomes" {
 test "watch options and snapshot find commands include resume and cluster time" {
     let opts = watch_options_json(cfg(), .Some(r#"{"_data":"tok"}"#), .None, .None)?
     assert opts.contains("\"fullDocument\":\"updateLookup\"")
+    assert opts.contains("\"fullDocumentBeforeChange\":\"whenAvailable\"")
     assert opts.contains("\"resumeAfter\":{\"_data\":\"tok\"}")
     let opts2 = watch_options_json(cfg(), .None, .Some(r#"{"_data":"tok2"}"#), .Some(1_700_000_000_000))?
     assert opts2.contains("\"startAfter\":{\"_data\":\"tok2\"}")
     assert opts2.contains("\"startAtOperationTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}")
+    assert watch_await_ms(1_000) == 50
+    assert watch_await_ms(10) == 10
+    assert watch_await_ms(0) == 0
+    let opts3 = watch_options_json(cfg(), .None, .None, .None, watch_await_ms(1_000))?
+    assert opts3.contains("\"maxAwaitTimeMS\":50")
+    assert !opts3.contains("\"maxAwaitTimeMS\":1000")
     let bad_opts: Result<str, arteria.cdc.SourceError> = try watch_options_json(cfg(), .Some("{bad"), .None, .None)
     assert bad_opts is .Err(.Protocol(_))
 
     let cmd = snapshot_find_command("siscred", "orders", .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#), 100, .Some(1700000000))?
     assert cmd.contains("\"find\":\"orders\"")
-    assert cmd.contains("\"filter\":{\"_id\":{\"$$gt\":{\"$$oid\":\"507f1f77bcf86cd799439011\"}}}")
-    assert cmd.contains("\"readConcern\":{\"level\":\"majority\",\"atClusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}}")
+    assert cmd.contains("\"filter\":{\"$$expr\":{\"$$gt\":[\"$$_id\",{\"$$oid\":\"507f1f77bcf86cd799439011\"}]}}")
+    assert cmd.contains("\"readConcern\":{\"level\":\"snapshot\",\"atClusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}}")
     let no_cursor = snapshot_find_command("siscred", "orders", .None, 10, .None)?
     assert no_cursor.contains("\"filter\":{}")
+    assert no_cursor.contains("\"readConcern\":{\"level\":\"majority\"}")
     let bad_cmd: Result<str, arteria.cdc.SourceError> = try snapshot_find_command("siscred", "orders", .Some("[bad"), 10, .None)
     assert bad_cmd is .Err(.Protocol(_))
 }

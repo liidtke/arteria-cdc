@@ -1,6 +1,8 @@
-# Local development stack for Stage 2-4: SQL Server (CDC), MongoDB replica set, Kvrocks, Arteria.
-# Bring up with: docker compose -f deploy/compose/docker-compose.yml up -d
-# Future PostgreSQL/MariaDB fixtures belong here as optional profiles.
+# Local development and integration-test stack for arteria-cdc:
+# SQL Server (CDC), MongoDB replica set, Kvrocks, Arteria and MinIO.
+# Bring up with:
+#   podman compose -f deploy/compose/docker-compose.yml up -d --build
+# (or `docker compose ...`). Assumes the sibling checkout ../arteria.
 services:
   mssql:
     image: mcr.microsoft.com/mssql/server:2022-latest
@@ -8,8 +10,9 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: "ChangeMe_Cdc_12345!"
       MSSQL_PID: "Developer"
+      MSSQL_AGENT_ENABLED: "true"
     ports:
-      - "1433:1433"
+      - "${CDC_MSSQL_PORT:-1433}:1433"
     healthcheck:
       test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
       interval: 10s
@@ -17,70 +20,226 @@ services:
       retries: 12
 
   mongo:
-    image: mongo:7
+    image: ${CDC_MONGO_IMAGE:-mongo:7}
     command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "27017:27017"
+      - "${CDC_MONGO_PORT:-27017}:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
       timeout: 5s
       retries: 12
 
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      mssql:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MSSQL_SA_PASSWORD: "ChangeMe_Cdc_12345!"
+    volumes:
+      - ./mssql-init.sql:/init.sql:ro,z
+    entrypoint: ["/bin/bash", "-c"]
+    command: ["/opt/mssql-tools18/bin/sqlcmd -C -S mssql -U sa -P \"$$MSSQL_SA_PASSWORD\" -i /init.sql"]
+
   mongo-init:
-    image: mongo:7
+    image: ${CDC_MONGO_IMAGE:-mongo:7}
     depends_on:
       mongo:
         condition: service_healthy
     restart: "no"
-    entrypoint: ["mongosh", "--host", "mongo:27017", "--quiet", "--eval"]
-    command: ["rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]})"]
+    volumes:
+      - ./mongo-init.js:/init.js:ro,z
+    entrypoint: ["mongosh", "--host", "mongo:27017", "--quiet", "/init.js"]
 
   minio:
-    image: minio/minio:latest
+    image: ${CDC_MINIO_IMAGE:-minio/minio:latest}
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: "minioadmin"
       MINIO_ROOT_PASSWORD: "minioadmin"
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${CDC_MINIO_PORT:-9000}:9000"
+      - "${CDC_MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio-init:
+    image: ${CDC_MC_IMAGE:-minio/mc:latest}
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "mc alias set local http://minio:9000 minioadmin minioadmin && mc mb --ignore-existing local/arteria-cdc-backups && mc mb --ignore-existing local/cdc-kv"
 
   kvrocks:
     image: apache/kvrocks:2.11.0
-    command: ["--bind", "0.0.0.0", "--dir", "/var/lib/kvrocks"]
+    entrypoint: ["kvrocks", "-c", "/etc/kvrocks/kvrocks.conf"]
     ports:
-      - "6666:6666"
+      - "${CDC_KV_PORT:-6666}:6666"
     volumes:
+      - ./kvrocks.conf:/etc/kvrocks/kvrocks.conf:ro,z
       - kvrocks-data:/var/lib/kvrocks
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/6666' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
 
-  # Build the broker from ../arteria (mount it or publish an image) in the parent workspace.
-  arteria:
-    image: arteria:local
-    command: ["serve", "--config", "/etc/arteria/arteria.toml"]
+  kvrocks-replica:
+    image: apache/kvrocks:2.11.0
+    profiles: ["ha"]
+    depends_on:
+      kvrocks:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        kvrocks -c /etc/kvrocks/kvrocks.conf &
+        pid=$$!
+        trap 'kill -TERM $$pid 2>/dev/null; wait $$pid 2>/dev/null' TERM INT
+        for i in $$(seq 1 50); do
+          redis-cli -p 6666 ping >/dev/null 2>&1 && break
+          sleep 0.2
+        done
+        redis-cli -p 6666 SLAVEOF kvrocks 6666
+        wait $$pid
     ports:
-      - "5680:5680"
-      - "127.0.0.1:5681:5681"
+      - "${CDC_KV_REPLICA_PORT:-6667}:6666"
     volumes:
-      - ../arteria.toml:/etc/arteria/arteria.toml:ro
-      - arteria-data:/data
+      - ./kvrocks.conf:/etc/kvrocks/kvrocks.conf:ro,z
+      - kvrocks-replica-data:/var/lib/kvrocks
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 6666 INFO replication | grep -q 'master_link_status:up'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
 
-  # Stage 4 image: `check`, `status`, `rewind`, `blobd`, `cost` work; live `run` waits on the arteria.client package pin.
+  arteria-backup-init:
+    image: apache/kvrocks:2.11.0
+    user: "0:0"
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /backups && chmod 0777 /backups"]
+    volumes:
+      - arteria-backups:/backups
+
+  arteria:
+    build:
+      context: ../../../arteria
+      dockerfile: Dockerfile
+    image: arteria:local
+    depends_on:
+      arteria-backup-init:
+        condition: service_completed_successfully
+    command: ["serve"]
+    environment:
+      ARTERIA_CONFIG: "/etc/arteria/arteria.toml"
+      ARTERIA_LISTEN: "0.0.0.0:5680"
+      ARTERIA_ADMIN_LISTEN: "0.0.0.0:5681"
+      ARTERIA_DATA_DIR: "/data"
+      ARTERIA_BACKUP_DIR: "/backups"
+    ports:
+      - "${CDC_ARTERIA_PORT:-5680}:5680"
+      - "127.0.0.1:${CDC_ARTERIA_ADMIN_PORT:-5681}:5681"
+    volumes:
+      - ../arteria.toml:/etc/arteria/arteria.toml:ro,z
+      - arteria-data:/data
+      - arteria-backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5680' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
   arteria-cdc:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile
     image: arteria-cdc:local
     depends_on:
-      - kvrocks
-      - arteria
+      mssql-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      kvrocks:
+        condition: service_healthy
+      arteria:
+        condition: service_healthy
     environment:
-      ARTERIA_CDC_ARTERIA_TOKEN: "change-me"
+      ARTERIA_CDC_ARTERIA_NODES: "arteria:5680"
+      ARTERIA_CDC_ARTERIA_TOKEN: "secret"
+      ARTERIA_CDC_KV_ENDPOINT: "redis://kvrocks:6666"
+      ARTERIA_CDC_SOURCE_KIND: "sqlserver"
+      ARTERIA_CDC_SOURCE_URL: "Driver=FreeTDS;Server=mssql;Port=1433;Database=cdc_test;UID=sa;PWD=ChangeMe_Cdc_12345!;TDS_Version=7.4;Encrypt=no;TrustServerCertificate=yes"
+      ARTERIA_CDC_SOURCE_TABLE: "dbo.Orders"
+      ARTERIA_CDC_SOURCE_CAPTURE_INSTANCE: "dbo_Orders"
+      ARTERIA_CDC_STATE_DIR: "/var/lib/arteria-cdc/state"
+      ARTERIA_CDC_METRICS_LISTEN: "0.0.0.0:9100"
+      ARTERIA_CDC_LEASE_TTL_MS: "${CDC_LEASE_TTL_MS:-5000}"
+      ARTERIA_CDC_INLINE_MAX_BYTES: "${CDC_INLINE_MAX_BYTES:-65536}"
+      ARTERIA_CDC_CHUNK_SIZE: "${CDC_INLINE_CHUNK_SIZE:-262144}"
+    ports:
+      - "127.0.0.1:${CDC_SQL_METRICS_PORT:-9101}:9100"
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     volumes:
-      - ../arteria-cdc.toml:/etc/arteria-cdc/arteria-cdc.toml:ro
+      - ../arteria-cdc.toml:/etc/arteria-cdc/arteria-cdc.toml:ro,z
       - cdc-state:/var/lib/arteria-cdc/state
+
+  arteria-cdc-mongo:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile
+    image: arteria-cdc:local
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      kvrocks:
+        condition: service_healthy
+      arteria:
+        condition: service_healthy
+    environment:
+      ARTERIA_CDC_SOURCE_ID: "mongo-it"
+      ARTERIA_CDC_ARTERIA_NODES: "arteria:5680"
+      ARTERIA_CDC_ARTERIA_TOKEN: "secret"
+      ARTERIA_CDC_KV_ENDPOINT: "redis://kvrocks:6666"
+      ARTERIA_CDC_SOURCE_KIND: "mongodb"
+      ARTERIA_CDC_SOURCE_URL: "mongodb://mongo:27017/?replicaSet=rs0"
+      ARTERIA_CDC_SOURCE_MONGO_DATABASE: "cdc_test"
+      ARTERIA_CDC_SOURCE_MONGO_COLLECTION: "orders"
+      ARTERIA_CDC_STATE_DIR: "/var/lib/arteria-cdc/state"
+      ARTERIA_CDC_METRICS_LISTEN: "0.0.0.0:9100"
+      ARTERIA_CDC_LEASE_TTL_MS: "${CDC_LEASE_TTL_MS:-5000}"
+      ARTERIA_CDC_INLINE_MAX_BYTES: "${CDC_INLINE_MAX_BYTES:-65536}"
+      ARTERIA_CDC_CHUNK_SIZE: "${CDC_INLINE_CHUNK_SIZE:-262144}"
+    ports:
+      - "127.0.0.1:${CDC_MONGO_METRICS_PORT:-9102}:9100"
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9100' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - ../arteria-cdc.toml:/etc/arteria-cdc/arteria-cdc.toml:ro,z
+      - cdc-mongo-state:/var/lib/arteria-cdc/state
 
 volumes:
   minio-data:
   kvrocks-data:
+  kvrocks-replica-data:
   arteria-data:
+  arteria-backups:
   cdc-state:
+  cdc-mongo-state:

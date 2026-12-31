@@ -53,7 +53,8 @@ public sealed class CdcHydrator
     private const byte CodecZstd = 1;
     private const byte FlagChunked = 1;
     private const int BlobHeaderLen = 45;
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly ThreadLocal<Decompressor> Decompressors =
+        new(() => new Decompressor());
 
     private readonly ICdcBlobStore _store;
     private readonly CdcHydratorOptions _options;
@@ -130,11 +131,13 @@ public sealed class CdcHydrator
         ct.ThrowIfCancellationRequested();
         var keys = new List<string>();
         var plans = new BatchPlan?[envelopes.Count];
+        var hydrate = new bool[envelopes.Count];
 
         for (var i = 0; i < envelopes.Count; i++)
         {
             var env = envelopes[i];
-            if (!ShouldHydrate(env))
+            hydrate[i] = ShouldHydrate(env);
+            if (!hydrate[i])
             {
                 plans[i] = new BatchPlan(null, -1, Array.Empty<int>());
                 continue;
@@ -171,7 +174,7 @@ public sealed class CdcHydrator
 
         IReadOnlyList<byte[]?> values = keys.Count == 0
             ? Array.Empty<byte[]?>()
-            : await _store.GetManyAsync(keys, ct).ConfigureAwait(false);
+            : await FetchManyAsync(keys, ct).ConfigureAwait(false);
         if (values.Count != keys.Count)
         {
             throw new CdcTransientException($"KV MGET returned {values.Count} values for {keys.Count} keys");
@@ -180,11 +183,11 @@ public sealed class CdcHydrator
         var results = new List<HydratedChange>(envelopes.Count);
         for (var i = 0; i < envelopes.Count; i++)
         {
-            var env = envelopes[i];
-            if (!ShouldHydrate(env))
+            if (!hydrate[i])
             {
                 continue;
             }
+            var env = envelopes[i];
             if (env.Payload.Mode == CdcPayloadMode.Inline)
             {
                 var bytes = DecodeHex(env.Payload.Blob, "payload.blob");
@@ -212,12 +215,9 @@ public sealed class CdcHydrator
     }
 
     /// <summary>Hydrates all envelopes that pass the pre-hydration filter.</summary>
-    public async ValueTask<IReadOnlyList<HydratedChange>> HydrateAsync(
-        IReadOnlyList<CdcEnvelope> envelopes, CancellationToken ct = default)
-    {
-        var filtered = envelopes.Where(ShouldHydrate).ToArray();
-        return await HydrateBatchAsync(filtered, ct).ConfigureAwait(false);
-    }
+    public ValueTask<IReadOnlyList<HydratedChange>> HydrateAsync(
+        IReadOnlyList<CdcEnvelope> envelopes, CancellationToken ct = default) =>
+        HydrateBatchAsync(envelopes, ct);
 
     private async ValueTask<byte[]?> FetchAsync(string key, CancellationToken ct)
     {
@@ -250,6 +250,10 @@ public sealed class CdcHydrator
             return await _store.GetManyAsync(keys, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (CdcBlobMissingException)
         {
             throw;
         }
@@ -365,7 +369,7 @@ public sealed class CdcHydrator
             var expected = checked((int)header.UncompressedLen);
             try
             {
-                using var decompressor = new Decompressor();
+                var decompressor = Decompressors.Value!;
                 var unwrapped = decompressor.Unwrap(compressed, expected);
                 raw = unwrapped.ToArray();
             }
@@ -414,21 +418,11 @@ public sealed class CdcHydrator
             }
         }
 
-        string json;
-        try
-        {
-            json = StrictUtf8.GetString(raw);
-        }
-        catch (DecoderFallbackException e)
-        {
-            throw new CdcFormatException("decompressed payload is not valid UTF-8", e);
-        }
-        var record = CdcJson.ParseRecord(json);
+        var record = CdcJson.ParseRecord(raw);
         return new HydratedChange
         {
             Envelope = envelope,
             Record = record,
-            Json = json,
             Utf8Json = raw,
         };
     }

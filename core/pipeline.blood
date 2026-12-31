@@ -124,6 +124,92 @@ priv fn empty_commit(source: str) -> Commit {
     }
 }
 
+/// One idempotent KV write prepared by [[prepare_batch]] (root blob or chunk).
+@derive(Eq, Show)
+pub struct KvWrite {
+    pub key: str
+    pub value: Vec<u8>
+    pub ttl_ms: u64
+}
+
+/// Pure encoding result for one batch: Arteria messages plus the KV blob/chunk writes that must
+/// be durable before those messages are published.
+@derive(Eq, Show)
+pub struct PreparedBatch {
+    pub messages: Vec<PublishMessage>,
+    pub writes: Vec<KvWrite>,
+    pub offloaded: u64,
+    pub chunked: u64,
+    pub bytes_uncompressed: u64 = 0,
+    pub bytes_compressed: u64 = 0,
+    pub last_position: Option<Position> = .None,
+}
+
+/// Encodes and routes one batch without I/O. Neither `core` tests nor the live engine need to
+/// duplicate header/envelope/chunk construction: the engine applies `writes` through its KV
+/// service, publishes `messages`, and then commits the checkpoint.
+pub fn prepare_batch(cfg: PipelineConfig, move records: Vec<ChangeRecord>) -> PreparedBatch fails { PipelineError } {
+    let n = records.len()
+    let messages = Vec.with_capacity<PublishMessage>(n)
+    let writes = Vec.new<KvWrite>()
+    let offloaded: u64 = 0
+    let chunked_count: u64 = 0
+    let bytes_uncompressed: u64 = 0
+    let bytes_compressed: u64 = 0
+    let last_position: Option<Position> = if n == 0 { .None } else { .Some(records[n - 1].position.clone()) }
+    for record in records {
+        if record.source != cfg.source_id {
+            fail PipelineError.SourceMismatch { expected: cfg.source_id.clone(), got: record.source.clone() }
+        }
+        let json = encode_record(record)
+        let encoded: EncodedBlob = try { encode_blob_chunked(json, cfg.chunk_size)? } catch {
+            e => fail PipelineError.Codec(e),
+        }
+        let id = event_id(record)
+        let aid = id.arteria_id()
+        bytes_uncompressed += encoded.uncompressed_len
+        bytes_compressed += encoded.compressed_len
+        let offload = encoded.compressed_len > cfg.inline_max_bytes
+        let envelope: Envelope = if offload {
+            let root = blob_key(cfg.source_id, id.hex())
+            let chunked_flag = (encoded.header.flags & FLAG_CHUNKED) != 0
+            let envelope = Envelope.offload_with_id(record, id, root, encoded)
+            writes.push(KvWrite { key: root.clone(), value: encoded.bytes, ttl_ms: cfg.blob_ttl_ms })
+            if chunked_flag {
+                let chunks = encoded.chunks
+                let i: u64 = 0
+                for piece in move chunks {
+                    let ck = chunk_key(root, i.to_u16())
+                    writes.push(KvWrite { key: ck, value: piece, ttl_ms: cfg.blob_ttl_ms })
+                    i += 1
+                }
+                chunked_count += 1
+            }
+            offloaded += 1
+            envelope
+        } else {
+            Envelope.inline_with_id(record, id, encoded)
+        }
+        let topic = topic_for(cfg, record)
+        messages.push(PublishMessage {
+            topic,
+            key: record.key.clone(),
+            id_hi: aid.hi,
+            id_lo: aid.lo,
+            body: std.bytes.of_str(Envelope.encode(envelope)),
+        })
+    }
+    PreparedBatch {
+        messages,
+        writes,
+        offloaded,
+        chunked: chunked_count,
+        bytes_uncompressed,
+        bytes_compressed,
+        last_position,
+    }
+}
+
 /// Runs one already-polled batch through the durability sequence:
 ///
 /// 1. encode each record to canonical JSON and compute SHA-256;
@@ -171,56 +257,16 @@ pub fn process_batch<S: ?Discard + CdcSource, K: ?Discard + KvStore, P: ?Discard
         }
     }
 
-    let messages = Vec.with_capacity<PublishMessage>(n)
-    let offloaded: u64 = 0
-    let chunked_count: u64 = 0
-    for record in records {
-        if record.source != cfg.source_id {
-            fail PipelineError.SourceMismatch { expected: cfg.source_id.clone(), got: record.source.clone() }
+    let prepared = prepare_batch(cfg, move records)?
+    for i in 0..prepared.writes.len() {
+        let _ = try {
+            kv.put_if_absent(prepared.writes[i].key, prepared.writes[i].value.view_of(), prepared.writes[i].ttl_ms)?
+        } catch {
+            e => fail PipelineError.Kv(e),
         }
-        let json = encode_record(record)
-        let encoded: EncodedBlob = try { encode_blob_chunked(json, cfg.chunk_size)? } catch {
-            e => fail PipelineError.Codec(e),
-        }
-        let id = event_id(record)
-        let aid = id.arteria_id()
-        let offload = encoded.compressed_len > cfg.inline_max_bytes
-        let envelope: Envelope = if offload {
-            let root = blob_key(cfg.source_id, id.hex())
-            let inserted_root: bool = try {
-                kv.put_if_absent(root, encoded.bytes.view_of(), cfg.blob_ttl_ms)?
-            } catch {
-                e => fail PipelineError.Kv(e),
-            }
-            let _ = inserted_root
-            if (encoded.header.flags & FLAG_CHUNKED) != 0 {
-                for i in 0..encoded.chunks.len() {
-                    let ck = chunk_key(root, i.to_u16())
-                    let inserted_chunk: bool = try {
-                        kv.put_if_absent(ck, encoded.chunks[i].view_of(), cfg.blob_ttl_ms)?
-                    } catch {
-                        e => fail PipelineError.Kv(e),
-                    }
-                    let _ = inserted_chunk
-                }
-                chunked_count += 1
-            }
-            offloaded += 1
-            Envelope.offload(record, root, encoded)
-        } else {
-            Envelope.inline(record, encoded)
-        }
-        let topic = topic_for(cfg, record)
-        messages.push(PublishMessage {
-            topic,
-            key: record.key.clone(),
-            id_hi: aid.hi,
-            id_lo: aid.lo,
-            body: std.bytes.of_str(Envelope.encode(envelope)),
-        })
     }
 
-    let confirms: Vec<Confirm> = try { publisher.publish_batch(messages)? } catch {
+    let confirms: Vec<Confirm> = try { publisher.publish_batch(move prepared.messages)? } catch {
         e => fail PipelineError.Publish(e),
     }
     if confirms.len() != n {
@@ -248,9 +294,9 @@ pub fn process_batch<S: ?Discard + CdcSource, K: ?Discard + KvStore, P: ?Discard
     Commit {
         source: cfg.source_id.clone(),
         published: n,
-        offloaded,
-        chunked: chunked_count,
-        last_position: .Some(last),
+        offloaded: prepared.offloaded,
+        chunked: prepared.chunked,
+        last_position: prepared.last_position,
         checkpoint_advanced: true,
         acked: true,
         resumed: false,

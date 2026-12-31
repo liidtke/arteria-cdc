@@ -19,17 +19,8 @@ pub struct CaptureSelection {
     pub pending_rotation: Option<str> = .None
 }
 
-priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn same_table(a: str, b: str) -> bool {
-    ascii_lower(a) == ascii_lower(b)
+    std.text.eq_ignore_ascii_case(a, b)
 }
 
 /// Fails with `RetentionGap` when `checkpoint_lsn < min_lsn` or `min_lsn` is NULL.

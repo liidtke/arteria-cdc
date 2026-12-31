@@ -1,0 +1,170 @@
+/// Live consumer loop over the generic Blood `arteria.client.Client`.
+///
+/// The app references both `arteria.client` and this CDC hydration adapter, then calls
+/// `CdcConsumer.run(...)` (or `settle_delivery` one delivery at a time). Message protocol,
+/// reconnects, node rotation, declarations and subscriptions stay in `arteria.client`; this file
+/// only parses/hydrates CDC payloads and maps the decision to ACK/NACK.
+namespace arteria.cdc.hydrate
+
+/// Settles one broker delivery according to the CDC hydration outcome.
+///
+/// `Ack`/`SkippedAck` -> ACK; `Retry` -> retry NACK; `DeadLetter` -> dead NACK. The generic
+/// client owns reconnects/retry policy; a missing blob or SHA-256 mismatch is never ACKed.
+pub fn CdcConsumer.settle_delivery(
+    c: CdcConsumer,
+    mut client: arteria.client.Client,
+    delivery: arteria.wire.Delivery,
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> ConsumerOutcome
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { arteria.client.Error }
+{
+    let tag = delivery.tag
+    let body_text: Result<str, std.Malformed> = try std.bytes.to_str(delivery.body)
+    let body = match body_text {
+        .Ok(text) => text,
+        .Err(_) => {
+            client.nack(tag, true, "CDC envelope is not UTF-8", 0)?
+            return ConsumerOutcome.DeadLetter("CDC envelope is not UTF-8")
+        },
+    }
+    let outcome = c.consume(body, should_hydrate, handle)
+    match outcome {
+        .Ack | .SkippedAck => client.ack(tag)?,
+        .Retry(reason) => client.nack(tag, false, reason, 0)?,
+        .DeadLetter(reason) => client.nack(tag, true, reason, 0)?,
+    }
+    outcome
+}
+
+/// Declares a subscription, subscribes with `credit`, and runs poll/consume/settle until
+/// `max_deliveries` is reached or, when no maximum is set, forever. Returns the number of
+/// deliveries processed. The caller owns and closes the linear client.
+///
+/// `poll_timeout_ms` is passed to `arteria.client.Client.next_delivery`; with a finite
+/// `max_deliveries`, a `None` delivery ends the loop so `--once`/tests do not spin.
+priv fn settle_outcome(
+    mut client: arteria.client.Client,
+    tag: u64,
+    outcome: ConsumerOutcome,
+) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { arteria.client.Error }
+{
+    match outcome {
+        .Ack | .SkippedAck => client.ack(tag)?,
+        .Retry(reason) => client.nack(tag, false, reason, 0)?,
+        .DeadLetter(reason) => client.nack(tag, true, reason, 0)?,
+    }
+}
+
+pub fn CdcConsumer.run(
+    c: CdcConsumer,
+    mut client: arteria.client.Client,
+    subscription: str,
+    topics: [str],
+    credit: u32,
+    poll_timeout_ms: u64,
+    max_deliveries: Option<u64>,
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> u64
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { arteria.client.Error }
+{
+    client.declare_subscription(subscription, topics)?
+    client.subscribe(subscription, credit)?
+    let processed: u64 = 0
+    loop {
+        if max_deliveries is .Some(limit) && processed >= limit {
+            break
+        }
+        let next = client.next_delivery(.Some(poll_timeout_ms))?
+        match next {
+            .Some(delivery) => {
+                let _ = c.settle_delivery(mut client, delivery, should_hydrate, handle)?
+                processed += 1
+            },
+            .None => {
+                if max_deliveries is .Some(_) {
+                    break
+                }
+            },
+        }
+    }
+    processed
+}
+
+
+/// Batch variant of [[CdcConsumer.run]]: collects up to `max_batch` deliveries available
+/// together, hydrates refs with one coalesced `MGET`, and settles each delivery in order.
+/// Non-UTF-8 bodies are dead-lettered immediately. Returns deliveries processed.
+pub fn CdcConsumer.run_batch(
+    c: CdcConsumer,
+    mut client: arteria.client.Client,
+    subscription: str,
+    topics: [str],
+    credit: u32,
+    poll_timeout_ms: u64,
+    max_batch: u64,
+    max_deliveries: Option<u64>,
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> u64
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { arteria.client.Error }
+{
+    client.declare_subscription(subscription, topics)?
+    client.subscribe(subscription, credit)?
+    let window = if max_batch == 0 { 1 } else { max_batch }
+    let processed: u64 = 0
+    loop {
+        if max_deliveries is .Some(limit) && processed >= limit {
+            break
+        }
+        let .Some(first) = client.next_delivery(.Some(poll_timeout_ms))? else {
+            if max_deliveries is .Some(_) {
+                break
+            }
+            continue
+        }
+        let deliveries = Vec.with_capacity<arteria.wire.Delivery>(window)
+        deliveries.push(first)
+        while deliveries.len() < window {
+            if max_deliveries is .Some(limit) && processed + deliveries.len() >= limit {
+                break
+            }
+            let next = client.next_delivery(.Some(0))?
+            match next {
+                .Some(delivery) => deliveries.push(delivery),
+                .None => break,
+            }
+        }
+        let tags = Vec.with_capacity<u64>(deliveries.len())
+        let bodies = Vec.with_capacity<str>(deliveries.len())
+        for i in 0..deliveries.len() {
+            let tag = deliveries[i].tag
+            let body_text: Result<str, std.Malformed> = try std.bytes.to_str(deliveries[i].body)
+            match body_text {
+                .Ok(body) => {
+                    tags.push(tag)
+                    bodies.push(body)
+                },
+                .Err(_) => {
+                    client.nack(tag, true, "CDC envelope is not UTF-8", 0)?
+                    processed += 1
+                },
+            }
+        }
+        if bodies.len() > 0 {
+            let outcomes = c.consume_batch(bodies.view_of(), should_hydrate, handle)
+            for i in 0..outcomes.len() {
+                settle_outcome(mut client, tags[i], outcomes[i].clone())?
+            }
+            processed += bodies.len()
+        }
+        if deliveries.len() == 0 { break }
+    }
+    processed
+}

@@ -21,7 +21,9 @@ provide { RespBlob(parse_urls("redis://kvr-replica-1:6666,redis://kvr-replica-2:
 
 - `hydrate_inline(envelope, max_uncompressed)` / `hydrate_envelope(envelope, max_uncompressed)`
   decode one record. `hydrate_batch(envelopes, max_uncompressed)` coalesces all ref roots and
-  chunk keys into one `MGET`; inline envelopes require no KV call.
+  chunk keys into one `MGET`; inline envelopes require no KV call. `CdcConsumer.consume_batch`
+  applies the same filtering/classification per delivery in order, and `CdcConsumer.run_batch`
+  drains available deliveries in bounded batches with one coalesced `MGET` per round.
 - `ConsumerOutcome`: `Ack`, `SkippedAck`, `Retry(reason)`, or `DeadLetter(reason)`. Missing blobs
   and SHA-256 mismatches are **never ACKed**; default is `Retry` (transient KV failures are also
   `Retry`). Set `dead_letter_on_missing = true` only for an explicit dead-letter policy.
@@ -48,3 +50,14 @@ blood test hydrate/blood
 Covers inline decode (zero KV calls), pre-hydration skip, ref and chunked ref hydration (chunked
 uses one `MGET` including root), batch `MGET` coalescing, max-size limit, missing blob retry/dead
 policy, hash mismatch classification, malformed envelope dead-letter, and handler outcomes.
+
+Live tests are gated by `ARTERIA_TEST` (broker `host:port`), `ARTERIA_TEST_TOKEN` (default
+`secret`) and `ARTERIA_TEST_KV` (Kvrocks URL such as `redis://127.0.0.1:6666`); the test broker
+token must allow publish/consume `cdc.*` and declarations. Replay tests use the broker admin API
+via `ARTERIA_TEST_ADMIN` (default `127.0.0.1:15681`) and `ARTERIA_TEST_ADMIN_TOKEN` (default
+`admin-secret`), so the broker must expose an admin token with `/api/*` access. They cover inline
+delivery, chunked ref hydration through real `RespBlob` with blobs retained after ACK,
+missing/corrupt blob and missing-chunk NACK/retry until repaired, unreachable-KV retry, `run_batch`
+multi-ref hydration, redelivery of an unACKed in-flight delivery after consumer connection loss,
+and admin subscription replay (`POST /api/subscriptions/<urlencoded>/replay?earliest=true`) with
+`min_age_ms` metadata retention, second hydration from Kvrocks, and test-only blob cleanup.

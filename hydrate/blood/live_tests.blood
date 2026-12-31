@@ -1,0 +1,922 @@
+/// Live tests against a running broker at `ARTERIA_TEST` (`127.0.0.1:5680`), using
+/// `ARTERIA_TEST_TOKEN` (default `secret`). Skipped when `ARTERIA_TEST` is unset.
+namespace arteria.cdc.hydrate
+
+priv fn live_target() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var("ARTERIA_TEST")
+}
+
+priv fn live_token() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ARTERIA_TEST_TOKEN") ?? "secret"
+}
+
+priv fn live_record() -> arteria.cdc.ChangeRecord {
+    arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Update,
+        key: "id=i:42",
+        position: .SqlServer { lsn: "0000000000000001", seqval: "0000000000000001" },
+        schema: [
+            arteria.cdc.ColumnSchema { name: "id", type_name: "int", nullable: false, primary_key: true, ordinal: 0 },
+            arteria.cdc.ColumnSchema { name: "status", type_name: "nvarchar(32)", nullable: false, primary_key: false, ordinal: 1 },
+        ],
+        before: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("open")]),
+        after: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("paid")]),
+        ts_ms: 1_700_000_000_000,
+    }
+}
+
+priv fn live_allow_all(_e: arteria.cdc.Envelope) -> bool {
+    true
+}
+
+priv fn live_handler(record: arteria.cdc.ChangeRecord) -> HandlerOutcome {
+    assert record.source == "siscred"
+    assert record.table == "orders"
+    HandlerOutcome.Ok
+}
+
+priv fn live_http(method: str, path: str) -> (u16, str)
+    needs { std.sys.Net, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let admin = std.sys.Env.var("ARTERIA_TEST_ADMIN") ?? "127.0.0.1:15681"
+    let token = std.sys.Env.var("ARTERIA_TEST_ADMIN_TOKEN") ?? "admin-secret"
+    let addr = std.sys.SocketAddr.parse(admin)?
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let fd = std.sys.Net.connect(addr, .Some(timeout))?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = "$method $path HTTP/1.1\r\nHost: $admin\r\nAuthorization: Bearer $token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let request_bytes = std.bytes.of_str(request)
+    std.sys.Net.send(fd, request_bytes.view_of())?
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 4096)?
+        if got == 0 { break }
+    }
+    let text = std.text.from_utf8_slice(raw.view_of())?
+    let head_end = match (try text.find("\r\n\r\n")) {
+        .Ok(i) => i,
+        .Err(_) => return (0, text.clone()),
+    }
+    let head = text[0..head_end].clone()
+    let lines = head.split("\r\n")
+    let first = lines.get_cloned(0) ?? ""
+    let parts = first.split(" ")
+    let status = if parts.len() >= 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    let body = if head_end + 4 < text.len() { text[head_end + 4..].clone() } else { "" }
+    (status.to_u16(), body)
+}
+
+priv fn live_topic_min_age_ms(topics_json: str, topic: str) -> Option<u64> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(topics_json)
+    let .Ok(doc) = parsed else { return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        let .Some(name_node) = item.get("name") else { continue }
+        let .Some(name) = name_node.as_str() else { continue }
+        if name == topic {
+            let .Some(min_node) = item.get("min_age_ms") else { return .None }
+            return min_node.as_u64()
+        }
+    }
+    .None
+}
+
+priv layer NoBlob(move _unused: u64): BlobBackend {
+    fn get(_key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        .None
+    }
+    fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        let out = Vec.with_capacity<Option<Vec<u8>>>(keys.len())
+        for _ in 0..keys.len() {
+            out.push(.None)
+        }
+        out
+    }
+}
+
+test "live: Blood CdcConsumer hydrates an inline delivery and ACKs it" {
+    provide { std.sys.Host, NoBlob(0) } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let cfg = arteria.client.Config {
+            nodes: [arteria.client.Address.parse(target)?],
+            name: "live-cdc",
+            token: live_token(),
+        }
+        let run = std.time.wall_ns().to_u64()
+        let topic = "cdc.LiveCdc-${run}"
+        let subscription = "cdc.live-cdc-${run}"
+        let rec = live_record()
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let env = arteria.cdc.Envelope.inline(rec, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let client = arteria.client.Client.new(cfg)
+        let ran: Result<u64, arteria.client.Error> = try {
+            client.declare_topic(topic, 1)?
+            client.declare_subscription(subscription, [topic.clone()])?
+            let outcome = client.publish(arteria.wire.Message {
+                topic: topic.clone(),
+                key: "id=i:42",
+                id: arteria.wire.Id { hi: run, lo: 1 },
+                headers: [],
+                body: body.clone(),
+            })?
+            if outcome.code != 0 {
+                fail arteria.client.Error.Protocol("publish refused")
+            }
+            let consumer = CdcConsumer.new()
+            consumer.run(mut client, subscription, [topic.clone()], 8, 2_000, .Some(1), live_allow_all, live_handler)?
+        }
+        arteria.client.Client.close(move client)
+        match ran {
+            .Ok(n) => assert n == 1,
+            .Err(e) => {
+                dbg("live err: ${std.text.show(e)}")
+                fail e
+            },
+        }
+    }
+}
+
+priv fn live_kv() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var("ARTERIA_TEST_KV")
+}
+
+priv fn live_record_keyed(key: str) -> arteria.cdc.ChangeRecord {
+    let rec = live_record()
+    rec.key = key.clone()
+    rec
+}
+
+priv fn live_sys_exists(path: str) -> bool needs { std.sys.Fs } fails { arteria.client.Error } {
+    let exists: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match exists {
+        .Ok(v) => v,
+        .Err(e) => fail arteria.client.Error.Io(std.text.show(e)),
+    }
+}
+
+priv fn live_sys_write(path: str, text: str) -> () needs { std.sys.Fs } fails { arteria.client.Error } {
+    let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(path, text)
+    match wrote {
+        .Ok(_) => (),
+        .Err(e) => fail arteria.client.Error.Io(std.text.show(e)),
+    }
+}
+
+priv fn live_subscription_state(json_text: str, sub: str) -> Option<(u64, u64)> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(json_text)
+    let .Ok(doc) = parsed else { return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        let .Some(name_node) = item.get("name") else { continue }
+        let .Some(name) = name_node.as_str() else { continue }
+        if name == sub {
+            let .Some(lag_node) = item.get("lag") else { return .None }
+            let .Some(inflight_node) = item.get("in_flight") else { return .None }
+            let .Some(lag) = lag_node.as_u64() else { return .None }
+            let .Some(in_flight) = inflight_node.as_u64() else { return .None }
+            return .Some((lag, in_flight))
+        }
+    }
+    .None
+}
+
+test "live: Blood CdcConsumer hydrates a chunked ref from real Kvrocks and ACKs without deleting blobs" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:ref-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob_chunked(json, 24)?
+        assert encoded.chunks.len() > 1
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcRef-${run}"
+        let subscription = "cdc.live-cdc-ref-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let seeder = redis.Client.connect_url(kv_text)?
+            defer seeder.close()
+            seeder.set_bytes(root, encoded.bytes.view_of())?
+            for i in 0..encoded.chunks.len() {
+                seeder.set_bytes(
+                    arteria.cdc.chunk_key(root, i.to_u16()),
+                    encoded.chunks[i].view_of())?
+            }
+
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-ref",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription(subscription, [topic.clone()])?
+                let published = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client.subscribe(subscription, 8)?
+                let .Some(delivery) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no ref delivery")
+                }
+                let consumer = CdcConsumer.new()
+                consumer.settle_delivery(mut client, delivery, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live ref err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+
+            let verify = redis.Client.connect_url(kv_text)?
+            defer verify.close()
+            assert verify.exists(root)?
+            assert verify.exists(arteria.cdc.chunk_key(root, 0))?
+            for i in 0..encoded.chunks.len() {
+                let _ = verify.del(arteria.cdc.chunk_key(root, i.to_u16()))?
+            }
+            let _ = verify.del(root)?
+        }
+    }
+}
+
+test "live: Blood CdcConsumer retries a missing blob until it is seeded and never ACKs early" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:missing-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcMissing-${run}"
+        let subscription = "cdc.live-cdc-missing-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let pool = redis.Client.connect_url(kv_text)?
+            defer pool.close()
+            let _ = pool.del(root)?
+
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-missing",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription_with(subscription, [topic.clone()], .Shared,
+                    arteria.wire.Retry { max_attempts: 5, min_ms: 10, max_ms: 50 })?
+                let published = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client.subscribe(subscription, 8)?
+                let .Some(first) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no first delivery")
+                }
+                let consumer = CdcConsumer.new()
+                let first_outcome = consumer.settle_delivery(mut client, first, live_allow_all, live_handler)?
+                if first_outcome == ConsumerOutcome.Ack {
+                    fail arteria.client.Error.Protocol("missing blob was ACKed")
+                }
+                // Seed the blob; the broker redelivers the NACKed message.
+                let seeded: Result<(), redis.Error> = try pool.set_bytes(root, encoded.bytes.view_of())
+                match seeded {
+                    .Ok(_) => (),
+                    .Err(e) => fail arteria.client.Error.Io(std.text.show(e)),
+                }
+                let .Some(second) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no retry delivery")
+                }
+                consumer.settle_delivery(mut client, second, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live missing err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            let _ = pool.del(root)?
+        }
+    }
+}
+
+test "live: Blood CdcConsumer.run_batch hydrates multiple refs from real Kvrocks and ACKs them" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec1 = live_record_keyed("id=i:batch-${run}-1")
+        let rec2 = live_record_keyed("id=i:batch-${run}-2")
+        let json1 = arteria.cdc.encode_record(rec1)
+        let json2 = arteria.cdc.encode_record(rec2)
+        let enc1 = arteria.cdc.encode_blob(json1)?
+        let enc2 = arteria.cdc.encode_blob_chunked(json2, 24)?
+        assert enc2.chunks.len() > 1
+        let root1 = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec1).hex())
+        let root2 = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec2).hex())
+        let env1 = arteria.cdc.Envelope.offload(rec1, root1, enc1)
+        let env2 = arteria.cdc.Envelope.offload(rec2, root2, enc2)
+        let topic = "cdc.LiveCdcBatch-${run}"
+        let subscription = "cdc.live-cdc-batch-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let seeder = redis.Client.connect_url(kv_text)?
+            defer seeder.close()
+            seeder.set_bytes(root1, enc1.bytes.view_of())?
+            seeder.set_bytes(root2, enc2.bytes.view_of())?
+            for i in 0..enc2.chunks.len() {
+                seeder.set_bytes(
+                    arteria.cdc.chunk_key(root2, i.to_u16()),
+                    enc2.chunks[i].view_of())?
+            }
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-batch",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<u64, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription(subscription, [topic.clone()])?
+                let p1 = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec1.key.clone(),
+                    id: arteria.wire.Id { hi: run, lo: 1 },
+                    headers: [],
+                    body: std.bytes.of_str(arteria.cdc.Envelope.encode(env1)),
+                })?
+                let p2 = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec2.key.clone(),
+                    id: arteria.wire.Id { hi: run, lo: 2 },
+                    headers: [],
+                    body: std.bytes.of_str(arteria.cdc.Envelope.encode(env2)),
+                })?
+                if p1.code != 0 || p2.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                let consumer = CdcConsumer.new()
+                consumer.run_batch(mut client, subscription, [topic.clone()], 8, 2_000, 8, .Some(2),
+                    live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(count) => assert count == 2,
+                .Err(e) => {
+                    dbg("live batch err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            assert seeder.exists(root1)?
+            assert seeder.exists(root2)?
+            for i in 0..enc2.chunks.len() {
+                let _ = seeder.del(arteria.cdc.chunk_key(root2, i.to_u16()))?
+            }
+            let _ = seeder.del(root1)?
+            let _ = seeder.del(root2)?
+        }
+    }
+}
+
+test "live: Blood CdcConsumer retries a corrupt root blob until it is repaired and never ACKs early" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:corrupt-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcCorrupt-${run}"
+        let subscription = "cdc.live-cdc-corrupt-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let pool = redis.Client.connect_url(kv_text)?
+            defer pool.close()
+            let corrupted = encoded.bytes.clone()
+            corrupted[13] = corrupted[13] ^ 1
+            let _ = pool.set_bytes(root, corrupted.view_of())?
+
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-corrupt",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription_with(subscription, [topic.clone()], .Shared,
+                    arteria.wire.Retry { max_attempts: 5, min_ms: 10, max_ms: 50 })?
+                let published = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client.subscribe(subscription, 8)?
+                let .Some(first) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no corrupt delivery")
+                }
+                let consumer = CdcConsumer.new()
+                let first_outcome = consumer.settle_delivery(mut client, first, live_allow_all, live_handler)?
+                assert first_outcome is .Retry(_)
+                // Repair the root blob; the broker redelivers the NACKed message.
+                let repaired: Result<(), redis.Error> = try pool.set_bytes(root, encoded.bytes.view_of())
+                match repaired {
+                    .Ok(_) => (),
+                    .Err(e) => fail arteria.client.Error.Io(std.text.show(e)),
+                }
+                let .Some(second) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no redelivery after repair")
+                }
+                consumer.settle_delivery(mut client, second, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live corrupt err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            let _ = pool.del(root)?
+        }
+    }
+}
+
+test "live: Blood CdcConsumer retries a missing chunk until it is seeded and never ACKs early" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:chunk-missing-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob_chunked(json, 24)?
+        assert encoded.chunks.len() > 1
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let missing_key = arteria.cdc.chunk_key(root, 0)
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcMissingChunk-${run}"
+        let subscription = "cdc.live-cdc-missing-chunk-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let pool = redis.Client.connect_url(kv_text)?
+            defer pool.close()
+            let _ = pool.set_bytes(root, encoded.bytes.view_of())?
+            for i in 0..encoded.chunks.len() {
+                let _ = pool.set_bytes(
+                    arteria.cdc.chunk_key(root, i.to_u16()),
+                    encoded.chunks[i].view_of())?
+            }
+            let _ = pool.del(missing_key)?
+
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-missing-chunk",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription_with(subscription, [topic.clone()], .Shared,
+                    arteria.wire.Retry { max_attempts: 5, min_ms: 10, max_ms: 50 })?
+                let published = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client.subscribe(subscription, 8)?
+                let .Some(first) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no chunk-missing delivery")
+                }
+                let consumer = CdcConsumer.new()
+                let first_outcome = consumer.settle_delivery(mut client, first, live_allow_all, live_handler)?
+                assert first_outcome is .Retry(_)
+                // Seed the missing chunk; the broker redelivers the NACKed message.
+                let seeded: Result<(), redis.Error> = try pool.set_bytes(
+                    missing_key, encoded.chunks[0].view_of())
+                match seeded {
+                    .Ok(_) => (),
+                    .Err(e) => fail arteria.client.Error.Io(std.text.show(e)),
+                }
+                let .Some(second) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no redelivery after chunk seed")
+                }
+                consumer.settle_delivery(mut client, second, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live missing chunk err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            for i in 0..encoded.chunks.len() {
+                let _ = pool.del(arteria.cdc.chunk_key(root, i.to_u16()))?
+            }
+            let _ = pool.del(root)?
+        }
+    }
+}
+
+test "live: Blood CdcConsumer retries a ref delivery when KV is unreachable" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:kv-down-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcKvDown-${run}"
+        let subscription = "cdc.live-cdc-kvdown-${run}"
+
+        provide { tls.Disabled, RespBlob(parse_urls("redis://127.0.0.1:1")) } {
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-kvdown",
+                token: live_token(),
+            }
+            let client = arteria.client.Client.new(cfg)
+            let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client.declare_topic(topic, 1)?
+                client.declare_subscription(subscription, [topic.clone()])?
+                let published = client.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client.subscribe(subscription, 8)?
+                let .Some(delivery) = client.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no kv-down delivery")
+                }
+                let consumer = CdcConsumer.new()
+                consumer.settle_delivery(mut client, delivery, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client)
+            match ran {
+                .Ok(outcome) => {
+                    assert outcome is .Retry(_)
+                    assert !(outcome == ConsumerOutcome.Ack)
+                },
+                .Err(e) => {
+                    dbg("live kv-down err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+        }
+    }
+}
+
+test "live: Blood CdcConsumer redelivers an unACKed delivery after consumer reconnect" {
+    provide { std.sys.Host, NoBlob(0) } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let topic = "cdc.LiveCdcReconnect-${run}"
+        let subscription = "cdc.live-cdc-reconnect-${run}"
+        let rec = live_record_keyed("id=i:reconnect-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let env = arteria.cdc.Envelope.inline(rec, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let cfg1 = arteria.client.Config {
+            nodes: [arteria.client.Address.parse(target)?],
+            name: "live-cdc-reconnect-1",
+            token: live_token(),
+        }
+        let client1 = arteria.client.Client.new(cfg1)
+        let received: Result<Option<arteria.wire.Delivery>, arteria.client.Error> = try {
+            client1.declare_topic(topic, 1)?
+            client1.declare_subscription(subscription, [topic.clone()])?
+            let published = client1.publish(arteria.wire.Message {
+                topic: topic.clone(),
+                key: rec.key.clone(),
+                id: arteria.wire.Id { hi: run, lo: 1 },
+                headers: [],
+                body: body.clone(),
+            })?
+            if published.code != 0 {
+                fail arteria.client.Error.Protocol("publish refused")
+            }
+            client1.subscribe(subscription, 8)?
+            client1.next_delivery(.Some(2_000))?
+        }
+        // Drop the first consumer without ACKing the in-flight delivery.
+        arteria.client.Client.close(move client1)
+        let first = match received {
+            .Ok(.Some(delivery)) => delivery,
+            .Ok(.None) => fail arteria.client.Error.Protocol("no initial delivery"),
+            .Err(e) => {
+                dbg("live reconnect initial err: ${std.text.show(e)}")
+                fail e
+            },
+        }
+        assert first.id == arteria.wire.Id { hi: run, lo: 1 }
+
+        // The broker eventually retries the unacked delivery to the new consumer.
+        let cfg2 = arteria.client.Config {
+            nodes: [arteria.client.Address.parse(target)?],
+            name: "live-cdc-reconnect-2",
+            token: live_token(),
+        }
+        let client2 = arteria.client.Client.new(cfg2)
+        let redelivered: Result<u64, arteria.client.Error> = try {
+            let consumer = CdcConsumer.new()
+            consumer.run(mut client2, subscription, [topic.clone()], 8, 5_000, .Some(1),
+                live_allow_all, live_handler)?
+        }
+        arteria.client.Client.close(move client2)
+        match redelivered {
+            .Ok(count) => assert count == 1,
+            .Err(e) => {
+                dbg("live reconnect err: ${std.text.show(e)}")
+                fail e
+            },
+        }
+    }
+}
+
+test "live: Blood CdcConsumer redelivers an in-flight delivery after broker process restart" {
+    provide { std.sys.Host, NoBlob(0) } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let ready_path = std.sys.Env.var("ARTERIA_TEST_RESTART_READY") ?? ""
+        let go_path = std.sys.Env.var("ARTERIA_TEST_RESTART_GO") ?? ""
+        if ready_path.is_empty() || go_path.is_empty() {
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let topic = "cdc.LiveCdcRestart-${run}"
+        let subscription = "cdc.live-cdc-restart-${run}"
+        let rec = live_record_keyed("id=i:restart-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let env = arteria.cdc.Envelope.inline(rec, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let expected_id = arteria.wire.Id { hi: run, lo: 1 }
+        let cfg = arteria.client.Config {
+            nodes: [arteria.client.Address.parse(target)?],
+            name: "live-cdc-restart",
+            token: live_token(),
+        }
+        let client = arteria.client.Client.new(cfg)
+        let ran: Result<ConsumerOutcome, arteria.client.Error> = try {
+            client.declare_topic(topic, 1)?
+            client.declare_subscription(subscription, [topic.clone()])?
+            let published = client.publish(arteria.wire.Message {
+                topic: topic.clone(),
+                key: rec.key.clone(),
+                id: expected_id,
+                headers: [],
+                body: body.clone(),
+            })?
+            if published.code != 0 {
+                fail arteria.client.Error.Protocol("publish refused")
+            }
+            client.subscribe(subscription, 8)?
+            let .Some(first) = client.next_delivery(.Some(5_000))? else {
+                fail arteria.client.Error.Protocol("no initial delivery")
+            }
+            if first.id != expected_id {
+                fail arteria.client.Error.Protocol("initial delivery had an unexpected id")
+            }
+            // Keep the delivery unACKed and let the shell harness kill/restart the broker.
+            live_sys_write(ready_path, "in-flight\n")?
+            let consumer = CdcConsumer.new()
+            // The broken connection makes next_delivery reconnect with backoff; the restarted
+            // broker redelivers the unACKed message after replaying the subscription.
+            let .Some(second) = client.next_delivery(.Some(30_000))? else {
+                fail arteria.client.Error.Protocol("no redelivery after broker process restart")
+            }
+            if !live_sys_exists(go_path)? {
+                fail arteria.client.Error.Protocol("redelivery arrived before the broker restart signal")
+            }
+            if second.id != expected_id {
+                fail arteria.client.Error.Protocol("redelivered message id did not match")
+            }
+            if second.body != body {
+                fail arteria.client.Error.Protocol("redelivered body did not match")
+            }
+            let outcome = consumer.settle_delivery(mut client, second, live_allow_all, live_handler)?
+            client.ping()?
+            if client.take_error() is .Some(e) {
+                dbg("live restart settle error: ${std.text.show(e)}")
+                fail arteria.client.Error.Protocol("ACK/NACK error after reconnect")
+            }
+            outcome
+        }
+        arteria.client.Client.close(move client)
+        match ran {
+            .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+            .Err(e) => {
+                dbg("live restart err: ${std.text.show(e)}")
+                fail e
+            },
+        }
+        let (status, subs_body) = live_http("GET", "/api/subscriptions")?
+        assert status == 200
+        let .Some((lag, in_flight)) = live_subscription_state(subs_body, subscription) else {
+            assert false
+            return
+        }
+        assert lag == 0
+        assert in_flight == 0
+    }
+}
+
+test "live: Blood CdcConsumer replays an ACKed ref from min_age retention" {
+    provide { std.sys.Host } {
+        let .Some(target) = live_target() else {
+            assert live_target().is_none()
+            return
+        }
+        let .Some(kv_text) = live_kv() else {
+            assert live_kv().is_none()
+            return
+        }
+        let run = std.time.wall_ns().to_u64()
+        let rec = live_record_keyed("id=i:replay-${run}")
+        let json = arteria.cdc.encode_record(rec)
+        let encoded = arteria.cdc.encode_blob(json)?
+        let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+        let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+        let body = std.bytes.of_str(arteria.cdc.Envelope.encode(env))
+        let topic = "cdc.LiveCdcReplay-${run}"
+        let subscription = "cdc.live-cdc-replay-${run}"
+        let min_age_ms: u64 = 172_800_000
+
+        provide { tls.Disabled, RespBlob(parse_urls(kv_text)) } {
+            let seeder = redis.Client.connect_url(kv_text)?
+            defer seeder.close()
+            seeder.set_bytes(root, encoded.bytes.view_of())?
+
+            let cfg = arteria.client.Config {
+                nodes: [arteria.client.Address.parse(target)?],
+                name: "live-cdc-replay",
+                token: live_token(),
+            }
+            let client1 = arteria.client.Client.new(cfg)
+            let first: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client1.declare_topic_with(topic, 1, 0, 0, min_age_ms)?
+                client1.declare_subscription(subscription, [topic.clone()])?
+                let published = client1.publish(arteria.wire.Message {
+                    topic: topic.clone(),
+                    key: rec.key.clone(),
+                    id: arteria.wire.Id { hi: run, lo: 1 },
+                    headers: [],
+                    body: body.clone(),
+                })?
+                if published.code != 0 {
+                    fail arteria.client.Error.Protocol("publish refused")
+                }
+                client1.subscribe(subscription, 8)?
+                let .Some(delivery) = client1.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no replay source delivery")
+                }
+                let consumer = CdcConsumer.new()
+                let outcome = consumer.settle_delivery(mut client1, delivery, live_allow_all, live_handler)?
+                // A round trip proves the ACK was applied before the replay request.
+                client1.ping()?
+                outcome
+            }
+            arteria.client.Client.close(move client1)
+            match first {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live replay first err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            assert seeder.exists(root)?
+
+            let (topics_status, topics_body) = live_http("GET", "/api/topics")?
+            assert topics_status == 200
+            let min_age = live_topic_min_age_ms(topics_body, topic) ?? 0
+            assert min_age > 0
+            assert min_age == min_age_ms
+
+            let encoded_subscription = ""
+            std.enc.push_percent(mut encoded_subscription, subscription, std.enc.PercentSet.Component)
+            let replay_path = "/api/subscriptions/${encoded_subscription}/replay?earliest=true"
+            let (replay_status, replay_body) = live_http("POST", replay_path)?
+            assert replay_status == 200
+            assert replay_body.contains(subscription)
+            assert replay_body.contains(topic)
+
+            let client2 = arteria.client.Client.new(cfg)
+            let second: Result<ConsumerOutcome, arteria.client.Error> = try {
+                client2.declare_subscription(subscription, [topic.clone()])?
+                client2.subscribe(subscription, 8)?
+                let .Some(delivery) = client2.next_delivery(.Some(2_000))? else {
+                    fail arteria.client.Error.Protocol("no replayed delivery")
+                }
+                assert delivery.id == arteria.wire.Id { hi: run, lo: 1 }
+                let consumer = CdcConsumer.new()
+                consumer.settle_delivery(mut client2, delivery, live_allow_all, live_handler)?
+            }
+            arteria.client.Client.close(move client2)
+            match second {
+                .Ok(outcome) => assert outcome == ConsumerOutcome.Ack,
+                .Err(e) => {
+                    dbg("live replay second err: ${std.text.show(e)}")
+                    fail e
+                },
+            }
+            assert seeder.exists(root)?
+            let _ = seeder.del(root)?
+        }
+    }
+}

@@ -23,7 +23,7 @@ pub enum Position {
     /// SQL Server CDC `(start_lsn, seqval)` in lowercase hex.
     SqlServer { pub lsn: str, pub seqval: str }
     /// MongoDB change-stream resume token plus the capture operation time.
-    MongoDb { pub resume_token: str, pub operation_time_ms: u64 = 0 }
+    MongoDb { pub resume_token: str, pub operation_time_ms: u64 = 0, pub operation_time_inc: u32 = 0 }
     /// PostgreSQL WAL LSN (the `pgoutput` confirmed flush position).
     Postgres { pub lsn: u64 }
     /// MariaDB GTID `domain_id-server_id-seq_no`.

@@ -4,7 +4,7 @@
 #   docker build -f deploy/Dockerfile -t arteria-cdc .
 #   docker run --rm -v "$PWD/deploy/arteria-cdc.toml:/etc/arteria-cdc/arteria-cdc.toml" \
 #     -e ARTERIA_CDC_ARTERIA_TOKEN=change-me arteria-cdc check
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.28
 ARG VERSION=0.1.0
 
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
@@ -38,7 +38,12 @@ ARG VERSION
 LABEL org.opencontainers.image.title="arteria-cdc" \
       org.opencontainers.image.description="CDC engine with Arteria and KV offload" \
       org.opencontainers.image.version="${VERSION}"
-RUN useradd --system --no-create-home --home-dir /var/lib/arteria-cdc --shell /sbin/nologin cdc \
+RUN zypper --non-interactive install --no-recommends unixODBC libtdsodbc0 libmongoc2 libbson2 ca-certificates \
+  && zypper clean --all \
+  && mkdir -p /etc/unixODBC \
+  && printf '[ODBC Drivers]\nFreeTDS=Installed\n\n[FreeTDS]\nDescription=FreeTDS\nDriver=/usr/lib64/libtdsodbc.so.0\nUsageCount=1\n' > /etc/unixODBC/odbcinst.ini \
+  && cp /etc/unixODBC/odbcinst.ini /etc/odbcinst.ini \
+  && useradd --system --no-create-home --home-dir /var/lib/arteria-cdc --shell /sbin/nologin cdc \
   && mkdir -p /var/lib/arteria-cdc /etc/arteria-cdc \
   && chown cdc /var/lib/arteria-cdc
 COPY --from=build /out/arteria-cdc /usr/local/bin/arteria-cdc

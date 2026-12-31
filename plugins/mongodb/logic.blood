@@ -183,6 +183,13 @@ pub fn parse_ejson_value(v: std.json.Value) -> arteria.cdc.Value {
             }
             return arteria.cdc.Value.Int(parsed)
         }
+        if v.get_view(r"$numberInt") is .Some(n) && n.as_str() is .Some(text) {
+            let parsed: i64 = try { std.num.parse_i64(text.trim())? } catch {
+                std.Malformed { .. } => return arteria.cdc.Value.Document(encode_json_value(v)),
+                std.Overflow {} => return arteria.cdc.Value.Document(encode_json_value(v)),
+            }
+            return arteria.cdc.Value.Int(parsed)
+        }
         if v.get_view(r"$numberDecimal") is .Some(d) && d.as_str() is .Some(text) {
             return arteria.cdc.Value.Decimal(text)
         }
@@ -237,9 +244,14 @@ pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceE
     }
     if !root.is_object() { fail json_bad() }
     let op = field_str(root, "operationType") ?? fail json_bad()
-    let ns = root.get_view("ns") ?? fail json_bad()
-    let db = field_str(ns, "db") ?? ""
-    let coll = field_str(ns, "coll") ?? ""
+    let db = ""
+    let coll = ""
+    if root.get_view("ns") is .Some(ns) {
+        db = field_str(ns, "db") ?? ""
+        coll = field_str(ns, "coll") ?? ""
+    }
+    // MongoDB's `invalidate` notification has no namespace; every other event needs one.
+    if op != "invalidate" && (db.len() == 0 || coll.len() == 0) { fail json_bad() }
     let token_val = root.get_view("_id") ?? fail arteria.cdc.SourceError.Protocol("change event missing resume token _id")
     let resume_token = encode_json_value(token_val)
     let document_id: Option<arteria.cdc.Value> = if root.get_view("documentKey") is .Some(dk) {
@@ -268,14 +280,26 @@ pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceE
     }
 }
 
+/// Short server-side await used to drain a partial batch without stalling for `poll_wait_ms`.
+pub const MONGO_WATCH_MAX_AWAIT_MS: u64 = 50
+
+/// Caps the change-stream `maxAwaitTimeMS` so partial batches publish promptly while idle polls
+/// can still loop up to `poll_wait_ms`.
+pub fn watch_await_ms(max_wait_ms: u64) -> u64 {
+    if max_wait_ms == 0 { return 0 }
+    std.num.min(max_wait_ms, MONGO_WATCH_MAX_AWAIT_MS)
+}
+
 /// Builds Change Stream watch options JSON (`fullDocument`, resume/start point).
 pub fn watch_options_json(
     cfg: MongoConfig,
     resume_token: Option<str>,
     start_after_token: Option<str>,
     start_at_operation_time_ms: Option<u64>,
+    max_await_ms: u64 = 0,
+    start_at_operation_time_inc: u32 = 0,
 ) -> str fails { arteria.cdc.SourceError } {
-    let out = "{\"fullDocument\":\"${cfg.full_document}\""
+    let out = "{\"fullDocument\":\"${cfg.full_document}\",\"fullDocumentBeforeChange\":\"whenAvailable\""
     if resume_token is .Some(tok) {
         validate_json_token(tok)?
         out.push(",\"resumeAfter\":")
@@ -289,7 +313,13 @@ pub fn watch_options_json(
     if start_at_operation_time_ms is .Some(ms) {
         out.push(",\"startAtOperationTime\":{\"$$timestamp\":{\"t\":")
         out.push_u64(ms / 1000)
-        out.push(",\"i\":0}}")
+        out.push(",\"i\":")
+        out.push_u64(start_at_operation_time_inc.to_u64())
+        out.push("}}")
+    }
+    if max_await_ms > 0 {
+        out.push(",\"maxAwaitTimeMS\":")
+        out.push_u64(max_await_ms)
     }
     out.push_byte('}')
     out
@@ -313,6 +343,7 @@ pub fn snapshot_find_command(
     after_id_json: Option<str>,
     limit: u64,
     at_cluster_time_sec: Option<u64>,
+    at_cluster_time_inc: u32 = 0,
 ) -> str fails { arteria.cdc.SourceError } {
     if db.len() == 0 || collection.len() == 0 || limit == 0 {
         fail arteria.cdc.SourceError.Unsupported("snapshot find requires db/collection and positive limit")
@@ -320,21 +351,24 @@ pub fn snapshot_find_command(
     let out = "{\"find\":\"${collection}\",\"filter\":"
     if after_id_json is .Some(raw) {
         validate_json_token(raw)?
-        out.push("{\"_id\":{\"$$gt\":")
+        out.push("{\"$$expr\":{\"$$gt\":[\"$$_id\",")
         out.push(raw)
-        out.push("}}")
+        out.push("]}}")
     } else {
         out.push("{}")
     }
     out.push(",\"sort\":{\"_id\":1},\"limit\":")
     out.push_u64(limit)
-    out.push(",\"readConcern\":{\"level\":\"majority\"")
     if at_cluster_time_sec is .Some(sec) {
-        out.push(",\"atClusterTime\":{\"$$timestamp\":{\"t\":")
+        out.push(",\"readConcern\":{\"level\":\"snapshot\",\"atClusterTime\":{\"$$timestamp\":{\"t\":")
         out.push_u64(sec)
-        out.push(",\"i\":0}}")
+        out.push(",\"i\":")
+        out.push_u64(at_cluster_time_inc.to_u64())
+        out.push("}}}")
+    } else {
+        out.push(",\"readConcern\":{\"level\":\"majority\"}")
     }
-    out.push("}}")
+    out.push("}")
     out
 }
 
@@ -372,6 +406,23 @@ pub fn extract_operation_time_sec(reply_json: str) -> u64 {
         }
     }
     timestamp_sec_from_cluster(root)
+}
+
+/// Extracts the timestamp increment (`i`) from `operationTime` or `$clusterTime`.
+pub fn extract_operation_time_inc(reply_json: str) -> u32 {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(reply_json)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return 0,
+    }
+    if root.get_view("operationTime") is .Some(ot) {
+        if ot.get_view(r"$timestamp") is .Some(ts) {
+            if ts.get_view("i") is .Some(i) && i.as_u64() is .Some(inc) {
+                return inc.to_u32()
+            }
+        }
+    }
+    0
 }
 
 /// Maps a MongoDB error code/message to a core `SourceError`.

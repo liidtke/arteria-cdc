@@ -6,6 +6,8 @@ test "RESP endpoint parsing and scripts" {
     assert cas_script(false).contains("EXISTS")
     assert cas_script(true).contains("ARGV[2]")
     assert LEASE_RENEW_SCRIPT.contains("PEXPIRE")
+    assert LEASE_RELEASE_SCRIPT.contains("DEL")
+    assert LEASE_RELEASE_SCRIPT.contains("ARGV[1]")
 }
 
 test "embedded KV put_if_absent CAS lease and TTL" {
@@ -27,7 +29,11 @@ test "embedded KV put_if_absent CAS lease and TTL" {
         assert store.put_if_absent("lease", b"owner-a", 500)?
         assert !store.renew_lease("lease", "owner-b", 500)?
         assert store.renew_lease("lease", "owner-a", 500)?
-        assert store.delete("lease")?
+        assert !store.release_lease("lease", "owner-b")?
+        assert store.get("lease")? is .Some(_)
+        assert store.release_lease("lease", "owner-a")?
+        assert store.get("lease")? is .None
+        assert !store.release_lease("lease", "owner-a")?
         assert !store.delete("lease")?
 
         std.sys.Clock.Test.advance(std.time.nanos(1_001_000_000u64))
@@ -96,6 +102,229 @@ test "S3 SigV4 signing and object locations are deterministic" {
     assert body_hash == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 }
 
+priv fn kv_test_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    (listener, port)
+}
+
+priv fn kv_test_count_text(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found: Option<u64> = match try haystack.find_from(needle, at) {
+            .Ok(i) => .Some(i),
+            .Err(NotFound {}) => .None,
+        }
+        let .Some(i) = found else { break }
+        count += 1
+        at = i + needle.len()
+    }
+    count
+}
+
+priv fn kv_test_serve_close(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match accepted {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn kv_test_serve_pipeline(move listener: std.os.Fd, expected: u64) -> bool needs { std.sys.Net } {
+    let accepted_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(accepted) = accepted_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let text: str = match try std.bytes.to_str(inbox.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        if kv_test_count_text(text, "$3\r\nSET\r\n") >= expected
+            && kv_test_count_text(text, "$4\r\nEXEC\r\n") >= 1
+        {
+            break
+        }
+        let got: u64 = try { std.sys.Net.recv_upto(accepted, mut inbox, 4096)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 { break }
+    }
+    let text: str = match try std.bytes.to_str(inbox.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+    let enough = kv_test_count_text(text, "$3\r\nSET\r\n") >= expected
+        && text.contains("$5\r\nMULTI\r\n")
+        && text.contains("$2\r\nNX\r\n")
+        && text.contains("$2\r\nPX\r\n")
+        && kv_test_count_text(text, "$4\r\nEXEC\r\n") >= 1
+    let sent = false
+    if enough {
+        let replies = std.bytes.Bytes.new()
+        replies.push_str("+OK\r\n")
+        for i in 0..expected { replies.push_str("+QUEUED\r\n") }
+        replies.push_str("*${expected}\r\n")
+        for i in 0..expected {
+            if i + 1 == expected {
+                replies.push_str("$-1\r\n")
+            } else {
+                replies.push_str("+OK\r\n")
+            }
+        }
+        sent = try {
+            std.sys.Net.send(accepted, replies.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    std.sys.Net.close_quiet(move accepted)
+    enough && sent
+}
+
+test "RESP put_if_absent_many pipelines in one round-trip and rotates on transport error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener1, port1) = kv_test_listener()?
+            let second = try { kv_test_listener()? } catch {
+                err => {
+                    std.sys.Net.close_quiet(move listener1)
+                    fail err
+                },
+            }
+            let (listener2, port2) = second
+            let raw1 = std.os.into_raw(move listener1)
+            let raw2 = std.os.into_raw(move listener2)
+            let server1 = fork { kv_test_serve_close(std.os.from_raw(raw1)) }
+            let server2 = fork { kv_test_serve_pipeline(std.os.from_raw(raw2), 3) }
+            let urls: Vec<str> = [
+                "redis://127.0.0.1:${port1}?protocol=2",
+                "redis://127.0.0.1:${port2}?protocol=2",
+            ]
+            let writes: [arteria.cdc.KvWrite] = [
+                arteria.cdc.KvWrite { key: "a", value: std.bytes.of_str("1"), ttl_ms: 1_000 },
+                arteria.cdc.KvWrite { key: "b", value: std.bytes.of_str("2"), ttl_ms: 1_000 },
+                arteria.cdc.KvWrite { key: "c", value: std.bytes.of_str("3"), ttl_ms: 1_000 },
+            ]
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(urls)
+            let outcome: (bool, Result<Vec<bool>, arteria.cdc.KvError>) = match opened {
+                .Err(e) => (false, .Err(e)),
+                .Ok(store) => {
+                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    let first_failed = first is .Err(_)
+                    let second: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    store.close()
+                    (first_failed, second)
+                },
+            }
+            let joined1 = std.tasks.Task.join<(), std.tasks.NoError>(move server1)
+            let joined2 = std.tasks.Task.join<bool, std.tasks.NoError>(move server2)
+            assert outcome.0
+            match outcome.1 {
+                .Ok(values) => assert values == [true, true, false],
+                .Err(_) => assert false,
+            }
+            assert joined1 is .Ok(())
+            match joined2 {
+                .Ok(true) => (),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+priv fn s3_test_config() -> S3Config {
+    S3Config {
+        endpoint: "http://localhost:9000",
+        bucket: "cdc",
+        r#region: "us-east-1",
+        access_key: "AKID",
+        secret_key: "SECRET",
+    }
+}
+
+test "S3 expired objects are treated as absent for put_if_absent cas and renew_lease" {
+    let headers = http.ClientHeaders.new()
+    headers.set("etag", "stale")?
+    headers.set("x-amz-meta-cdc-expires", "1000")?
+    let get_route = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/cdc/k" },
+        200,
+        move headers,
+        std.bytes.of_str("old"),
+    )
+    let put_route = http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/cdc/k" }, 200, "")
+    let stub_cfg = http.ClientStubConfig.empty().with_route(get_route).with_route(put_route)
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_cfg) } {
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert !store.renew_lease("k", "owner-a", 1_000)?
+        assert http.ClientStubCtrl.request_count() == 1
+        let stale = std.bytes.of_str("old")
+        assert !store.cas("k", .Some(stale), b"new", 1_000)?
+        assert http.ClientStubCtrl.request_count() == 2
+        assert store.cas("k", .None, b"new", 1_000)?
+        let after_cas = http.ClientStubCtrl.requests()
+        assert after_cas.len() == 4
+        let cas_put = after_cas[3]
+        assert cas_put.method == http.Method.Put
+        assert cas_put.headers.get("if-match") == .Some("stale")
+        assert store.put_if_absent("k", b"newer", 1_000)?
+        let after_put = http.ClientStubCtrl.requests()
+        let replace_put = after_put[after_put.len() - 1]
+        assert replace_put.method == http.Method.Put
+        assert replace_put.headers.get("if-match") == .Some("stale")
+    }
+}
+
+test "S3 release_lease checks owner and uses If-Match conditional delete" {
+    let headers = http.ClientHeaders.new()
+    headers.set("etag", "lease-etag")?
+    let get_route = http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: "/cdc/lease" },
+        200,
+        move headers,
+        std.bytes.of_str("owner-a"),
+    )
+    let delete_route = http.StubRoute.text(http.Method.Delete, http.StubMatch.Exact { path: "/cdc/lease" }, 204, "")
+    let stub_cfg = http.ClientStubConfig.empty().with_route(get_route).with_route(delete_route)
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_cfg) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert !store.release_lease("lease", "owner-b")?
+        assert http.ClientStubCtrl.request_count() == 1
+        assert store.release_lease("lease", "owner-a")?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        let del = reqs[2]
+        assert del.method == http.Method.Delete
+        assert del.headers.get("if-match") == .Some("lease-etag")
+    }
+}
+
 test "blobd HTTP app serves put get delete over embedded KV" {
     provide { std.sys.MemFs, std.sys.Clock.Test, BlobApp("/blobd") } {
         std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
@@ -110,5 +339,93 @@ test "blobd HTTP app serves put get delete over embedded KV" {
         let del = http.call(.Delete, "/blob/abc", "", "")
         assert del.status == 204
         assert http.call(.Delete, "/blob/abc", "", "").status == 404
+    }
+}
+
+priv fn kv_test_http_status(port: u16, request: str) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = std.bytes.of_str(request)
+    std.sys.Net.send(fd, req.view_of())?
+    let raw = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 1024)?
+        if got == 0 { break }
+    }
+    let text: str = match try std.bytes.to_str(raw.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => return 0,
+    }
+    let lines = text.split("\r\n")
+    let first = lines.get_cloned(0) ?? ""
+    let parts = first.split(" ")
+    if parts.len() < 2 { return 0 }
+    let code: u64 = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+    code.to_u16()
+}
+
+priv fn kv_test_http_status_quiet(port: u16, request: str) -> u16 needs { std.sys.Net } {
+    try { kv_test_http_status(port, request)? } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+test "blobd concurrent requests share one open store without 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/opencode/blobd-concurrent-${std.perf.now_ns()}"
+        let done = std.sync.Atomic.new<bool>(false)
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork {
+                let lfd = std.os.from_raw(raw)
+                let ok: bool = try {
+                    provide { BlobApp(dir.clone()) } {
+                        let _ = http.serve_on(
+                            lfd,
+                            http.ServeOptions { tick_ms: .Some(2), drain_ms: 100 },
+                            { _ms: u64 => if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue } },
+                        )?
+                        true
+                    }
+                } catch {
+                    arteria.cdc.KvError.Io { .. } | arteria.cdc.KvError.Invalid { .. } |
+                    arteria.cdc.KvError.Timeout | arteria.cdc.KvError.Unavailable => false,
+                    std.sys.IoError { .. } => false,
+                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } |
+                    http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } |
+                    http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+                }
+                std.sys.Net.close_quiet(move lfd)
+                ok
+            }
+            let get1 = fork {
+                kv_test_http_status_quiet(port, "GET /blob/none HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            }
+            let get2 = fork {
+                kv_test_http_status_quiet(port, "GET /blob/none HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            }
+            let put1 = fork {
+                kv_test_http_status_quiet(port, "PUT /blob/shared HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nv1")
+            }
+            let put2 = fork {
+                kv_test_http_status_quiet(port, "PUT /blob/shared HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nv2")
+            }
+            let r1 = std.tasks.Task.join_ok<u16>(move get1)
+            let r2 = std.tasks.Task.join_ok<u16>(move get2)
+            let r3 = std.tasks.Task.join_ok<u16>(move put1)
+            let r4 = std.tasks.Task.join_ok<u16>(move put2)
+            assert r1 == 404 && r2 == 404
+            let created = (r3 == 201 && r4 == 204) || (r3 == 204 && r4 == 201)
+            assert created
+            let got = kv_test_http_status_quiet(port, "GET /blob/shared HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            assert got == 200
+            std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+            let served = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            assert served is .Ok(true)
+        }
     }
 }

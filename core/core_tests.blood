@@ -292,6 +292,10 @@ test "codec round-trips inline and chunked blobs and detects corruption" {
     assert chunked.bytes.len() == BLOB_HEADER_LEN
     assert chunked.chunks.len() == chunked.header.chunk_count.to_u64()
     assert chunked.manifest.chunk_count == chunked.header.chunk_count
+    assert chunked.manifest.chunks.len() == 0
+    let with_manifest = encode_blob_chunked_with_manifest(json, 8, true)?
+    assert with_manifest.manifest.chunks.len() == with_manifest.header.chunk_count.to_u64()
+    assert with_manifest.manifest.chunks[0].sha256.len() == 64
     assert decode_chunked(chunked.bytes, chunked.chunks)? == json
 
     let bad_magic = encoded.bytes.clone()
@@ -431,9 +435,11 @@ test "envelope inline and ref round-trip with expected payload fields" {
     assert inline_back.payload is .Inline { .. }
 
     let id = event_id(record)
+    assert Envelope.inline_with_id(record, id, encoded) == inline
     let root = blob_key("siscred", id.hex())
     assert root == "cdc:v1:blob:siscred:${id.hex()}"
     let ref_env = Envelope.offload(record, root, encoded)
+    assert Envelope.offload_with_id(record, id, root, encoded) == ref_env
     let ref_back = decode_envelope(Envelope.encode(ref_env))?
     match ref_back.payload {
         .Ref { key, sha256, chunked, chunk_count, .. } => {

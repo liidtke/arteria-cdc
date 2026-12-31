@@ -29,3 +29,11 @@ publish = ["cdc.*"]
 consume = ["cdc.*"]
 declare = true
 admin = false
+
+[[token]]
+name = "cdc-admin"
+sha256 = "16175223c8ddce5ace0493c948569c211b03c4c6bb3d3e484434999448cffe01"
+publish = []
+consume = []
+declare = false
+admin = true

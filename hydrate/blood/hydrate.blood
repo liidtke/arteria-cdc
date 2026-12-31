@@ -66,29 +66,153 @@ pub service BlobBackend {
     fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError }
 }
 
-/// Read-only RESP layer that rotates across comma-separated or pre-split Kvrocks endpoints.
-pub layer RespBlob(move urls: Vec<str>): BlobBackend
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+/// Linear read-only RESP reader keeping one live connection across operations and rotating
+/// endpoints after transport errors.
+priv linear struct RespReader {
+    priv urls: Vec<str>,
+    priv next: u64,
+    priv client: Option<redis.Client>,
+}
+
+priv fn RespReader.new(move urls: Vec<str>) -> RespReader {
+    RespReader { urls, next: 0, client: .None }
+}
+
+priv fn RespReader.close(move r: RespReader) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let RespReader { urls: _, next: _, client } = move r
+    match client {
+        .Some(c) => c.close(),
+        .None => (),
+    }
+}
+
+priv fn RespReader.ensure(mut r: RespReader) -> ()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { HydrateError }
 {
+    if r.client is .Some(_) { return }
+    if r.urls.len() == 0 {
+        fail HydrateError.Kv("no KV endpoints configured")
+    }
+    let last: HydrateError = HydrateError.Kv("no reachable KV endpoint")
+    for offset in 0..r.urls.len() {
+        let i = (r.next + offset) % r.urls.len()
+        let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(r.urls[i])
+        match connected {
+            .Ok(client) => {
+                let old = std.mem.replace<Option<redis.Client>>(mut r.client, .Some(client))
+                match old {
+                    .Some(prev) => prev.close(),
+                    .None => (),
+                }
+                r.next = i
+                return
+            },
+            .Err(e) => {
+                last = HydrateError.Kv(std.text.show(e))
+            },
+        }
+    }
+    fail last
+}
+
+priv fn RespReader.take(mut r: RespReader) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { HydrateError }
+{
+    r.ensure()?
+    let .Some(client) = std.mem.replace<Option<redis.Client>>(mut r.client, .None) else {
+        fail HydrateError.Kv("no reachable KV endpoint")
+    }
+    client
+}
+
+priv fn RespReader.restore(mut r: RespReader, move client: redis.Client)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let old = std.mem.replace<Option<redis.Client>>(mut r.client, .Some(client))
+    match old {
+        .Some(prev) => prev.close(),
+        .None => (),
+    }
+}
+
+priv fn RespReader.rotate(mut r: RespReader, move client: redis.Client)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    client.close()
+    if r.urls.len() > 0 {
+        r.next = (r.next + 1) % r.urls.len()
+    }
+}
+
+priv fn RespReader.get(mut r: RespReader, key: str) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { HydrateError }
+{
+    let client = r.take()?
+    let reply: Result<Option<Vec<u8>>, redis.Error> = try client.get(key)
+    match reply {
+        .Ok(value) => {
+            r.restore(move client)
+            value
+        },
+        .Err(e) => {
+            r.rotate(move client)
+            fail HydrateError.Kv(std.text.show(e))
+        },
+    }
+}
+
+priv fn RespReader.get_many(mut r: RespReader, keys: [str]) -> Vec<Option<Vec<u8>>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { HydrateError }
+{
+    let client = r.take()?
+    let reply: Result<Vec<Option<Vec<u8>>>, redis.Error> = try client.mget(keys)
+    match reply {
+        .Ok(values) => {
+            r.restore(move client)
+            values
+        },
+        .Err(e) => {
+            r.rotate(move client)
+            fail HydrateError.Kv(std.text.show(e))
+        },
+    }
+}
+
+priv fn resp_blob_reader(move urls: Vec<str>) -> std.sync.Mutex<RespReader> {
+    let reader = RespReader.new(urls)
+    std.sync.Mutex.new<RespReader>(reader)
+}
+
+priv fn close_resp_blob_reader(move reader: std.sync.Mutex<RespReader>)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let inner = reader.into_inner()
+    inner.close()
+}
+
+/// Read-only RESP layer that keeps one persistent connection and rotates across comma-separated
+/// or pre-split Kvrocks endpoints.
+pub layer RespBlob(move urls: Vec<str>): BlobBackend
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+{
+    let reader: std.sync.Mutex<RespReader> = resp_blob_reader(urls)
+    defer close_resp_blob_reader(move reader)
+
     fn get(key: str) -> Option<Vec<u8>> fails { HydrateError } {
-        resp_get(urls, key)?
+        reader.with { mut r => r.get(key)? }
     }
     fn get_many(keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
-        resp_get_many(urls, keys)?
+        reader.with { mut r => r.get_many(keys)? }
     }
 }
 
 /// Splits a comma-separated KV endpoint list (`redis://a:6666,redis://b:6666`).
 pub fn parse_urls(text: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let parts = text.split(",")
-    for i in 0..parts.len() {
-        let t = parts[i].trim()
-        if t.len() > 0 {
-            out.push(t.clone())
-        }
-    }
-    out
+    arteria.cdc.parse_url_list(text)
 }
 
 /// Builds the root and chunk keys fetched for a chunked blob.
@@ -99,69 +223,6 @@ pub fn chunk_keys(root_key: str, chunk_count: u16) -> Vec<str> {
         keys.push("${root_key}:${i}")
     }
     keys
-}
-
-priv fn redis_connect(url: str) -> redis.Client
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { HydrateError }
-{
-    let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(url)
-    match connected {
-        .Ok(client) => client,
-        .Err(e) => fail HydrateError.Kv(std.text.show(e)),
-    }
-}
-
-priv fn resp_get(urls: [str], key: str) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { HydrateError }
-{
-    if urls.len() == 0 {
-        fail HydrateError.Kv("no KV endpoints configured")
-    }
-    let last: HydrateError = HydrateError.Kv("no reachable KV endpoint")
-    for i in 0..urls.len() {
-        let fetched: Result<Option<Vec<u8>>, HydrateError> = try {
-            let client = redis_connect(urls[i])?
-            defer client.close()
-            let reply: Result<Option<Vec<u8>>, redis.Error> = try client.get(key)
-            match reply {
-                .Ok(value) => value,
-                .Err(e) => fail HydrateError.Kv(std.text.show(e)),
-            }
-        }
-        match fetched {
-            .Ok(value) => return value,
-            .Err(e) => last = e,
-        }
-    }
-    fail last
-}
-
-priv fn resp_get_many(urls: [str], keys: [str]) -> Vec<Option<Vec<u8>>>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
-    fails { HydrateError }
-{
-    if urls.len() == 0 {
-        fail HydrateError.Kv("no KV endpoints configured")
-    }
-    let last: HydrateError = HydrateError.Kv("no reachable KV endpoint")
-    for i in 0..urls.len() {
-        let fetched: Result<Vec<Option<Vec<u8>>>, HydrateError> = try {
-            let client = redis_connect(urls[i])?
-            defer client.close()
-            let reply: Result<Vec<Option<Vec<u8>>>, redis.Error> = try client.mget(keys)
-            match reply {
-                .Ok(values) => values,
-                .Err(e) => fail HydrateError.Kv(std.text.show(e)),
-            }
-        }
-        match fetched {
-            .Ok(values) => return values,
-            .Err(e) => last = e,
-        }
-    }
-    fail last
 }
 
 /// Parses an Arteria message body into an Envelope v1.
@@ -231,7 +292,8 @@ priv fn hydrate_inline_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -
     if header.uncompressed_len.to_u64() > max_uncompressed {
         fail HydrateError.TooLarge
     }
-    let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_blob(bytes)
+    let body = bytes.view_of()[arteria.cdc.BLOB_HEADER_LEN..]
+    let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_body_text(header, body)
     let json = match decoded {
         .Ok(text) => text,
         .Err(e) => fail map_codec(e),
@@ -287,7 +349,11 @@ priv fn decode_ref_blob(
         if total != compressed_len {
             fail HydrateError.ChunkMismatch
         }
-        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_chunked(root, chunks)
+        let joined = std.bytes.Bytes.with_capacity(total)
+        for i in 0..chunks.len() {
+            joined.push_bytes(chunks[i])
+        }
+        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_body_text(header, joined.view_of())
         match decoded {
             .Ok(text) => text,
             .Err(e) => fail map_codec(e),
@@ -302,7 +368,8 @@ priv fn decode_ref_blob(
         if root.len() - arteria.cdc.BLOB_HEADER_LEN != compressed_len {
             fail HydrateError.ChunkMismatch
         }
-        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_blob(root)
+        let body = root.view_of()[arteria.cdc.BLOB_HEADER_LEN..]
+        let decoded: Result<str, arteria.cdc.CodecError> = try arteria.cdc.decode_body_text(header, body)
         match decoded {
             .Ok(text) => text,
             .Err(e) => fail map_codec(e),
@@ -311,7 +378,7 @@ priv fn decode_ref_blob(
     decode_record_json(json)?
 }
 
-priv fn ref_fields(env: arteria.cdc.Envelope) -> (str, str, u64, u64, bool, u16) fails { HydrateError } {
+priv fn ref_fields_ref(env: arteria.cdc.Envelope) -> (str, str, u64, u64, bool, u16) fails { HydrateError } {
     match env.payload {
         .Inline { .. } => fail HydrateError.InvalidHeader,
         .Ref { key, sha256, uncompressed_len, compressed_len, chunked, chunk_count } => {
@@ -320,11 +387,20 @@ priv fn ref_fields(env: arteria.cdc.Envelope) -> (str, str, u64, u64, bool, u16)
     }
 }
 
+priv fn ref_fields_owned(move env: arteria.cdc.Envelope) -> (str, str, u64, u64, bool, u16) fails { HydrateError } {
+    match move env.payload {
+        .Inline { .. } => fail HydrateError.InvalidHeader,
+        .Ref { key, sha256, uncompressed_len, compressed_len, chunked, chunk_count } => {
+            (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count)
+        },
+    }
+}
+
 priv fn hydrate_ref_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -> arteria.cdc.ChangeRecord
     needs { BlobBackend }
     fails { HydrateError }
 {
-    let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields(env)?
+    let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields_ref(env)?
     if uncompressed_len > max_uncompressed {
         fail HydrateError.TooLarge
     }
@@ -339,11 +415,8 @@ priv fn hydrate_ref_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -> a
         }
         let root_opt: Option<Vec<u8>> = .None
         let chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(chunk_count.to_u64())
-        for i in 0..values.len() {
-            let found: Option<Vec<u8>> = match values.get_cloned(i) {
-                .Some(v) => v,
-                .None => Option<Vec<u8>>.None,
-            }
+        let i: u64 = 0
+        for found in move values {
             match found {
                 .Some(bytes) => {
                     if i == 0 {
@@ -357,6 +430,7 @@ priv fn hydrate_ref_inner(env: arteria.cdc.Envelope, max_uncompressed: u64) -> a
                     fail HydrateError.BlobMissing(missing)
                 },
             }
+            i += 1
         }
         let .Some(root) = root_opt else { fail HydrateError.ChunkMismatch }
         decode_ref_blob(key, sha256, uncompressed_len, compressed_len, true, chunk_count, max_uncompressed, root, chunks)?
@@ -388,25 +462,24 @@ priv struct BatchPlan {
     root_at: Option<u64>,
 }
 
-priv fn value_at(values: [Option<Vec<u8>>], index: u64) -> Option<Vec<u8>> {
+priv fn take_value_at(mut values: Vec<Option<Vec<u8>>>, index: u64) -> Option<Vec<u8>> {
     if index >= values.len() {
         return .None
     }
-    values[index].clone()
+    std.mem.take(mut values[index])
 }
 
 /// Hydrates a batch of envelopes with one MGET for all referenced roots and chunks.
-pub fn hydrate_batch(envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64)
+pub fn hydrate_batch(move envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64)
     -> Vec<Result<arteria.cdc.ChangeRecord, HydrateError>>
     needs { BlobBackend }
     fails { HydrateError }
 {
     let plans = Vec.with_capacity<BatchPlan>(envelopes.len())
     let keys: Vec<str> = []
-    for i in 0..envelopes.len() {
-        let env = envelopes[i].clone()
+    for env in move envelopes {
         match env.payload {
-            .Inline { .. } => plans.push(BatchPlan { env: env, root_at: .None }),
+            .Inline { .. } => plans.push(BatchPlan { env, root_at: .None }),
             .Ref { key, chunked, chunk_count, .. } => {
                 let at = keys.len()
                 keys.push(key.clone())
@@ -415,7 +488,7 @@ pub fn hydrate_batch(envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64
                         keys.push("${key}:${j}")
                     }
                 }
-                plans.push(BatchPlan { env: env, root_at: .Some(at) })
+                plans.push(BatchPlan { env, root_at: .Some(at) })
             },
         }
     }
@@ -425,18 +498,17 @@ pub fn hydrate_batch(envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64
         Vec.new<Option<Vec<u8>>>()
     }
     let out = Vec.with_capacity<Result<arteria.cdc.ChangeRecord, HydrateError>>(plans.len())
-    for i in 0..plans.len() {
-        let plan = plans[i].clone()
+    for plan in move plans {
         match plan.root_at {
             .None => out.push(try hydrate_inline_inner(plan.env, max_uncompressed)),
             .Some(at) => {
-                let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields(plan.env)?
+                let (key, sha256, uncompressed_len, compressed_len, chunked, chunk_count) = ref_fields_owned(move plan.env)?
                 if uncompressed_len > max_uncompressed {
                     let err: Result<arteria.cdc.ChangeRecord, HydrateError> = .Err(HydrateError.TooLarge)
                     out.push(err)
                     continue
                 }
-                let root_opt = value_at(values.view_of(), at)
+                let root_opt = take_value_at(mut values, at)
                 let root = match root_opt {
                     .Some(r) => r,
                     .None => {
@@ -454,7 +526,7 @@ pub fn hydrate_batch(envelopes: Vec<arteria.cdc.Envelope>, max_uncompressed: u64
                     let chunks = Vec.with_capacity<Vec<u8>>(chunk_count.to_u64())
                     let missing: Option<str> = .None
                     for c in 0..chunk_count.to_u64() {
-                        match value_at(values.view_of(), at + 1 + c) {
+                        match take_value_at(mut values, at + 1 + c) {
                             .Some(bytes) => chunks.push(bytes),
                             .None => {
                                 if missing.is_none() {
@@ -544,4 +616,68 @@ pub fn CdcConsumer.consume(
         .Retry(reason) => ConsumerOutcome.Retry(reason),
         .DeadLetter(reason) => ConsumerOutcome.DeadLetter(reason),
     }
+}
+
+/// Runs the consumer flow for multiple delivery bodies in order, coalescing all referenced
+/// ref/chunk reads into one `MGET`. Inline-only or fully filtered batches make zero KV calls.
+pub fn CdcConsumer.consume_batch(
+    c: CdcConsumer,
+    bodies: [str],
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> Vec<ConsumerOutcome>
+    needs { BlobBackend }
+{
+    let outcomes = Vec.with_capacity<ConsumerOutcome>(bodies.len())
+    for _ in 0..bodies.len() {
+        outcomes.push(ConsumerOutcome.DeadLetter("unprocessed"))
+    }
+    let envs = Vec.with_capacity<arteria.cdc.Envelope>(bodies.len())
+    let env_slots = Vec.with_capacity<u64>(bodies.len())
+    for i in 0..bodies.len() {
+        match parse_envelope(bodies[i]) {
+            .Ok(env) => {
+                if !should_hydrate(env) {
+                    outcomes[i] = ConsumerOutcome.SkippedAck
+                } else {
+                    env_slots.push(i)
+                    envs.push(env)
+                }
+            },
+            .Err(_) => {
+                outcomes[i] = ConsumerOutcome.DeadLetter("malformed CDC envelope")
+            },
+        }
+    }
+    if envs.len() > 0 {
+        let hydrated: Result<Vec<Result<arteria.cdc.ChangeRecord, HydrateError>>, HydrateError> = try hydrate_batch(move envs, c.max_uncompressed)
+        match hydrated {
+            .Ok(results) => {
+                let j: u64 = 0
+                for result in move results {
+                    let idx = env_slots[j]
+                    let outcome = match result {
+                        .Ok(record) => match handle(record) {
+                            .Ok => ConsumerOutcome.Ack,
+                            .Retry(reason) => ConsumerOutcome.Retry(reason),
+                            .DeadLetter(reason) => ConsumerOutcome.DeadLetter(reason),
+                        },
+                        .Err(e) => classify_hydrate_error(e, c.dead_letter_on_missing),
+                    }
+                    outcomes[idx] = outcome
+                    j += 1
+                }
+            },
+            .Err(e) => {
+                let message = match e {
+                    .Kv(msg) => "KV error: ${msg}",
+                    _ => "malformed blob",
+                }
+                for j in 0..env_slots.len() {
+                    outcomes[env_slots[j]] = ConsumerOutcome.Retry(message.clone())
+                }
+            },
+        }
+    }
+    outcomes
 }

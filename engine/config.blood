@@ -5,7 +5,7 @@ namespace arteria.cdc.main
 pub const DEFAULT_CONFIG_PATH: str = "arteria-cdc.toml"
 
 /// Environment variable names loaded as the highest-precedence config layer.
-pub const ENV_KEYS: [str; 16] = [
+pub const ENV_KEYS: [str; 20] = [
     "ARTERIA_CDC_SOURCE_ID",
     "ARTERIA_CDC_SOURCE_KIND",
     "ARTERIA_CDC_SOURCE_URL",
@@ -22,6 +22,10 @@ pub const ENV_KEYS: [str; 16] = [
     "ARTERIA_CDC_KV_S3_ACCESS_KEY",
     "ARTERIA_CDC_KV_S3_SECRET_KEY",
     "ARTERIA_CDC_STATE_DIR",
+    "ARTERIA_CDC_METRICS_LISTEN",
+    "ARTERIA_CDC_LEASE_TTL_MS",
+    "ARTERIA_CDC_INLINE_MAX_BYTES",
+    "ARTERIA_CDC_CHUNK_SIZE",
 ]
 
 /// Why the engine config could not be loaded.
@@ -75,11 +79,11 @@ pub struct EngineConfig {
     pub kv_s3_secret_key: str = ""
     @config.Config(key: "kv.s3.prefix")
     pub kv_s3_prefix: str = ""
-    @config.Config(key: "pipeline.inline_max_bytes")
+    @config.Config(key: "pipeline.inline_max_bytes", env: "ARTERIA_CDC_INLINE_MAX_BYTES")
     pub inline_max_bytes: u64 = 65_536
     @config.Config(key: "pipeline.blob_ttl_ms")
     pub blob_ttl_ms: u64 = 2_592_000_000
-    @config.Config(key: "pipeline.chunk_size")
+    @config.Config(key: "pipeline.chunk_size", env: "ARTERIA_CDC_CHUNK_SIZE")
     pub chunk_size: u64 = 262_144
     @config.Config(key: "state.dir", env: "ARTERIA_CDC_STATE_DIR")
     pub state_dir: str = "state"
@@ -89,10 +93,15 @@ pub struct EngineConfig {
     pub max_bytes: u64 = 4_194_304
     @config.Config(key: "pipeline.poll_wait_ms")
     pub poll_wait_ms: u64 = 1_000
+    @config.Config(key: "pipeline.lease_ttl_ms", env: "ARTERIA_CDC_LEASE_TTL_MS")
+    pub lease_ttl_ms: u64 = 30_000
     @config.Config(key: "backup.interval_ms")
     pub backup_interval_ms: u64 = 300_000
     @config.Config(key: "backup.s3_uri")
     pub backup_s3_uri: str = ""
+    /// Optional Prometheus `/metrics` listener (`host:port`); empty disables the server.
+    @config.Config(key: "metrics.listen", env: "ARTERIA_CDC_METRICS_LISTEN")
+    pub metrics_listen: str = ""
 }
 
 /// Parses inline TOML text (without environment overlays); used by tests and `check`.

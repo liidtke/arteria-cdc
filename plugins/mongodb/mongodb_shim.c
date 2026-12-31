@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <pthread.h>
 
 typedef struct _bson_t bson_t;
 typedef struct _mongoc_client_t mongoc_client_t;
@@ -24,7 +25,8 @@ typedef struct {
 
 static void *mongo_lib = NULL;
 static void *bson_lib = NULL;
-static int libs_tried = 0;
+static int libs_ready = 0;
+static pthread_once_t libs_once = PTHREAD_ONCE_INIT;
 
 static bool (*p_mongoc_init)(void);
 static mongoc_client_t *(*p_mongoc_client_new)(const char *);
@@ -33,14 +35,14 @@ static bool (*p_mongoc_client_command_simple)(mongoc_client_t *, const char *, c
 static mongoc_collection_t *(*p_mongoc_client_get_collection)(mongoc_client_t *, const char *, const char *);
 static void (*p_mongoc_collection_destroy)(mongoc_collection_t *);
 static mongoc_change_stream_t *(*p_mongoc_collection_watch)(mongoc_collection_t *, const bson_t *, const bson_t *);
-static const bson_t *(*p_mongoc_change_stream_next)(mongoc_change_stream_t *);
+static bool (*p_mongoc_change_stream_next)(mongoc_change_stream_t *, const bson_t **);
 static bool (*p_mongoc_change_stream_error_document)(mongoc_change_stream_t *, BsonError *, const bson_t **);
 static void (*p_mongoc_change_stream_destroy)(mongoc_change_stream_t *);
 
 static bson_t *(*p_bson_new_from_json)(const uint8_t *, ssize_t, BsonError *);
 static bson_t *(*p_bson_new)(void);
 static void (*p_bson_destroy)(bson_t *);
-static char *(*p_bson_as_relaxed_extended_json)(const bson_t *, size_t *);
+static char *(*p_bson_as_canonical_extended_json)(const bson_t *, size_t *);
 static void (*p_bson_free)(void *);
 
 static void write_err(char *buf, size_t cap, size_t *len, const char *msg) {
@@ -57,33 +59,53 @@ static void write_err_code(char *buf, size_t cap, size_t *len, uint32_t code, co
     write_err(buf, cap, len, tmp);
 }
 
-static int load_libs(void) {
-    if (libs_tried) return mongo_lib && bson_lib;
-    libs_tried = 1;
-    const char *bson_names[] = {"libbson-1.0.so.0", "libbson-1.0.so", NULL};
-    const char *mongo_names[] = {"libmongoc-1.0.so.0", "libmongoc-1.0.so", NULL};
-    for (int i = 0; bson_names[i] && !bson_lib; i++) bson_lib = dlopen(bson_names[i], RTLD_NOW | RTLD_LOCAL);
-    for (int i = 0; mongo_names[i] && !mongo_lib; i++) mongo_lib = dlopen(mongo_names[i], RTLD_NOW | RTLD_LOCAL);
-    if (!bson_lib || !mongo_lib) return 0;
-#define LOAD_LIB(lib, var, sym) do { *(void **)(&var) = dlsym((lib), (sym)); if (!var) return 0; } while (0)
-    LOAD_LIB(mongo_lib, p_mongoc_init, "mongoc_init");
-    LOAD_LIB(mongo_lib, p_mongoc_client_new, "mongoc_client_new");
-    LOAD_LIB(mongo_lib, p_mongoc_client_destroy, "mongoc_client_destroy");
-    LOAD_LIB(mongo_lib, p_mongoc_client_command_simple, "mongoc_client_command_simple");
-    LOAD_LIB(mongo_lib, p_mongoc_client_get_collection, "mongoc_client_get_collection");
-    LOAD_LIB(mongo_lib, p_mongoc_collection_destroy, "mongoc_collection_destroy");
-    LOAD_LIB(mongo_lib, p_mongoc_collection_watch, "mongoc_collection_watch");
-    LOAD_LIB(mongo_lib, p_mongoc_change_stream_next, "mongoc_change_stream_next");
-    LOAD_LIB(mongo_lib, p_mongoc_change_stream_error_document, "mongoc_change_stream_error_document");
-    LOAD_LIB(mongo_lib, p_mongoc_change_stream_destroy, "mongoc_change_stream_destroy");
-    LOAD_LIB(bson_lib, p_bson_new_from_json, "bson_new_from_json");
-    LOAD_LIB(bson_lib, p_bson_new, "bson_new");
-    LOAD_LIB(bson_lib, p_bson_destroy, "bson_destroy");
-    LOAD_LIB(bson_lib, p_bson_as_relaxed_extended_json, "bson_as_relaxed_extended_json");
-    LOAD_LIB(bson_lib, p_bson_free, "bson_free");
+static void load_libs_once(void) {
+    const char *bson_names[] = {"libbson-1.0.so.0", "libbson-1.0.so", "libbson2.so.2", NULL};
+    const char *mongo_names[] = {"libmongoc-1.0.so.0", "libmongoc-1.0.so", "libmongoc2.so.2", NULL};
+    void *bson = NULL;
+    void *mongo = NULL;
+    for (int i = 0; bson_names[i] && !bson; i++) bson = dlopen(bson_names[i], RTLD_NOW | RTLD_LOCAL);
+    for (int i = 0; mongo_names[i] && !mongo; i++) mongo = dlopen(mongo_names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!bson || !mongo) {
+        if (bson) dlclose(bson);
+        if (mongo) dlclose(mongo);
+        return;
+    }
+#define LOAD_LIB(lib, var, sym) do { *(void **)(&var) = dlsym((lib), (sym)); if (!var) goto fail; } while (0)
+    LOAD_LIB(mongo, p_mongoc_init, "mongoc_init");
+    LOAD_LIB(mongo, p_mongoc_client_new, "mongoc_client_new");
+    LOAD_LIB(mongo, p_mongoc_client_destroy, "mongoc_client_destroy");
+    LOAD_LIB(mongo, p_mongoc_client_command_simple, "mongoc_client_command_simple");
+    LOAD_LIB(mongo, p_mongoc_client_get_collection, "mongoc_client_get_collection");
+    LOAD_LIB(mongo, p_mongoc_collection_destroy, "mongoc_collection_destroy");
+    LOAD_LIB(mongo, p_mongoc_collection_watch, "mongoc_collection_watch");
+    LOAD_LIB(mongo, p_mongoc_change_stream_next, "mongoc_change_stream_next");
+    LOAD_LIB(mongo, p_mongoc_change_stream_error_document, "mongoc_change_stream_error_document");
+    LOAD_LIB(mongo, p_mongoc_change_stream_destroy, "mongoc_change_stream_destroy");
+    LOAD_LIB(bson, p_bson_new_from_json, "bson_new_from_json");
+    LOAD_LIB(bson, p_bson_new, "bson_new");
+    LOAD_LIB(bson, p_bson_destroy, "bson_destroy");
+    // Canonical Extended JSON keeps Int64/Int32/Date/Binary values lossless; relaxed JSON turns
+    // Int64 into a double (losing precision above 2^53) and blurs integer widths.
+    LOAD_LIB(bson, p_bson_as_canonical_extended_json, "bson_as_canonical_extended_json");
+    LOAD_LIB(bson, p_bson_free, "bson_free");
 #undef LOAD_LIB
     p_mongoc_init();
-    return 1;
+    mongo_lib = mongo;
+    bson_lib = bson;
+    libs_ready = 1;
+    return;
+fail:
+    dlclose(bson);
+    dlclose(mongo);
+    mongo_lib = NULL;
+    bson_lib = NULL;
+    libs_ready = 0;
+}
+
+static int load_libs(void) {
+    pthread_once(&libs_once, load_libs_once);
+    return libs_ready;
 }
 
 typedef struct {
@@ -93,6 +115,10 @@ typedef struct {
 typedef struct {
     mongoc_collection_t *coll;
     mongoc_change_stream_t *stream;
+    // Serialized current event kept when the caller's output buffer was too small. Retrying the
+    // next call must return the same event instead of advancing the change stream.
+    char *pending_json;
+    size_t pending_len;
 } BcdcMongoWatch;
 
 static char *make_cstr(const uint8_t *bytes, size_t len) {
@@ -171,7 +197,7 @@ int blood_cdc_mongo_command(void *handle, const uint8_t *db, size_t db_len,
         return 1;
     }
     size_t json_len = 0;
-    char *json = p_bson_as_relaxed_extended_json(reply, &json_len);
+    char *json = p_bson_as_canonical_extended_json(reply, &json_len);
     p_bson_destroy(reply);
     p_bson_destroy(cmd_bson);
     if (!json) { write_err(err_buf, err_cap, err_len, "command reply serialization failed"); return 1; }
@@ -240,14 +266,28 @@ int blood_cdc_mongo_watch_next(void *watch_handle, unsigned char *out, size_t ou
     if (err_len) *err_len = 0;
     BcdcMongoWatch *w = (BcdcMongoWatch *)watch_handle;
     if (!w) { write_err(err_buf, err_cap, err_len, "watch not open"); return 1; }
-    const bson_t *doc = p_mongoc_change_stream_next(w->stream);
-    if (doc) {
+    if (w->pending_json) {
+        int rc = copy_json_out(w->pending_json, w->pending_len, out, out_cap, out_len, err_buf, err_cap, err_len);
+        if (rc == 2) return 3;
+        p_bson_free(w->pending_json);
+        w->pending_json = NULL;
+        w->pending_len = 0;
+        return rc == 0 ? 0 : 1;
+    }
+    const bson_t *doc = NULL;
+    bool got = p_mongoc_change_stream_next(w->stream, &doc);
+    if (got && doc) {
         size_t json_len = 0;
-        char *json = p_bson_as_relaxed_extended_json(doc, &json_len);
+        char *json = p_bson_as_canonical_extended_json(doc, &json_len);
         if (!json) { write_err(err_buf, err_cap, err_len, "event serialization failed"); return 1; }
         int rc = copy_json_out(json, json_len, out, out_cap, out_len, err_buf, err_cap, err_len);
+        if (rc == 2) {
+            w->pending_json = json;
+            w->pending_len = json_len;
+            return 3;
+        }
         p_bson_free(json);
-        return rc == 2 ? 3 : 0;
+        return rc == 0 ? 0 : 1;
     }
     BsonError berr;
     memset(&berr, 0, sizeof(berr));
@@ -263,6 +303,7 @@ int blood_cdc_mongo_watch_next(void *watch_handle, unsigned char *out, size_t ou
 void blood_cdc_mongo_watch_destroy(void *watch_handle) {
     BcdcMongoWatch *w = (BcdcMongoWatch *)watch_handle;
     if (!w) return;
+    if (w->pending_json) p_bson_free(w->pending_json);
     if (w->stream) p_mongoc_change_stream_destroy(w->stream);
     if (w->coll) p_mongoc_collection_destroy(w->coll);
     free(w);

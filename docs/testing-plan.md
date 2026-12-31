@@ -1,7 +1,7 @@
 # Integration Test & Benchmark Plan — `arteria-cdc`
 
 Status: Ready for implementation  
-Toolchain: Blood `0.0.26` (`blood check`, `blood test`, `blood lint`, `blood build`), .NET `10.0`, Podman `6.x` + `podman compose`  
+Toolchain: Blood `0.0.28` (`blood check`, `blood test`, `blood lint`, `blood build`), .NET `10.0`, Podman `6.x` + `podman compose`
 Scope: End-to-end integration testing and performance benchmarking of `arteria-cdc` across **SQL Server 2022 (CDC)**, **MongoDB 7 (Change Streams)**, **Apache Kvrocks (RESP KV)**, **Arteria broker**, and **consumer hydration (`Arteria.Cdc.Client` / `Arteria.Cdc.Wolverine` + Blood `arteria.cdc.hydrate`)**.
 
 ---
@@ -77,7 +77,7 @@ All services join a single bridge network `cdc-net`. Use named Podman volumes ba
 ### 1.3 Podman Compose Lifecycle Commands
 
 ```sh
-# 1. Build Blood binaries on host (fast, uses local Blood 0.0.26 store)
+# 1. Build Blood binaries on host (fast, uses local Blood 0.0.28 store)
 (cd ../arteria && blood build arteria.main -o deploy/arteria)
 podman build -t arteria:local -f ../arteria/deploy/Containerfile ../arteria/deploy
 

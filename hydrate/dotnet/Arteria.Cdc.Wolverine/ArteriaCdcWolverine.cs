@@ -2,6 +2,7 @@ using System.Text.Json;
 using Arteria.Cdc;
 using Arteria.Wire;
 using Wolverine;
+using Wolverine.Util;
 
 namespace Arteria.Wolverine;
 
@@ -19,6 +20,7 @@ public sealed class ArteriaCdcOptions : ArteriaOptions, IAsyncDisposable
 
     private readonly object _hydratorLock = new();
     private ICdcBlobStore? _ownedStore;
+    private CdcDeliveryProcessor? _processor;
 
     internal Dictionary<(string Source, string Table), Type> TableTypes { get; } = new();
     internal Dictionary<string, Type> TopicTypes { get; } = new(StringComparer.Ordinal);
@@ -71,6 +73,24 @@ public sealed class ArteriaCdcOptions : ArteriaOptions, IAsyncDisposable
         }
     }
 
+    internal CdcDeliveryProcessor GetProcessor()
+    {
+        lock (_hydratorLock)
+        {
+            if (_processor is not null)
+            {
+                return _processor;
+            }
+            _processor = new CdcDeliveryProcessor(GetHydrator(), new CdcConsumerOptions
+            {
+                DeadLetterOnMissingBlob = DeadLetterOnMissingBlob,
+                DeadLetterOnMalformedEnvelope = true,
+                MaxConcurrentDeliveries = 1,
+            });
+            return _processor;
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_ownedStore is IAsyncDisposable disposable)
@@ -104,16 +124,18 @@ public static class ArteriaCdcExtensions
 
     private static async Task<Delivery> TransformAsync(ArteriaCdcOptions cdc, Delivery delivery)
     {
-        if (!cdc.TopicTypes.TryGetValue(delivery.Topic, out var topicType))
+        // Broker redrive copies dead letters to `$redrive.<subscription>`, which is not a mapped
+        // CDC topic name; hydrate it by source/table from the envelope instead.
+        var isRedrive = string.Equals(
+            delivery.Topic,
+            $"$redrive.{delivery.Subscription}",
+            StringComparison.Ordinal);
+        if (!cdc.TopicTypes.TryGetValue(delivery.Topic, out var topicType) && !isRedrive)
         {
             return delivery;
         }
 
-        var processor = new CdcDeliveryProcessor(cdc.GetHydrator(), new CdcConsumerOptions
-        {
-            DeadLetterOnMissingBlob = cdc.DeadLetterOnMissingBlob,
-            DeadLetterOnMalformedEnvelope = true,
-        });
+        var processor = cdc.GetProcessor();
         var outcome = await processor.ProcessAsync(delivery.Body).ConfigureAwait(false);
         if (outcome.Skipped)
         {
@@ -134,6 +156,21 @@ public static class ArteriaCdcExtensions
 
         var target = cdc.ResolveTableType(outcome.Change.Record.Source, outcome.Change.Record.Table)
             ?? topicType;
+        if (target is null)
+        {
+            throw new DeliveryDeadLetterException(
+                $"no CdcChange<T> mapping for {outcome.Change.Record.Source}.{outcome.Change.Record.Table}");
+        }
+        var headers = delivery.Headers;
+        if (topicType is null)
+        {
+            // The listener cannot infer the message type from the redrive topic name, so carry
+            // the mapped CdcChange<T> type in the same header the plain transport reads.
+            headers = delivery.Headers
+                .Where(h => !string.Equals(h.Key, "type", StringComparison.Ordinal))
+                .Append(new Header("type", target.ToMessageTypeName()))
+                .ToList();
+        }
         var bytes = CdcChangeJson.Serialize(outcome.Change, target);
         return new Delivery(
             delivery.Tag,
@@ -145,7 +182,7 @@ public static class ArteriaCdcExtensions
             delivery.TimestampMs,
             delivery.Id,
             delivery.Key,
-            delivery.Headers,
+            headers,
             bytes);
     }
 }
@@ -159,9 +196,7 @@ internal static class CdcChangeJson
 
     public static byte[] Serialize(HydratedChange change, Type messageType)
     {
-        var rowType = messageType.IsGenericType && messageType.GetGenericTypeDefinition() == typeof(CdcChange<>)
-            ? messageType.GetGenericArguments()[0]
-            : messageType;
+        _ = messageType;
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {
@@ -172,14 +207,14 @@ internal static class CdcChangeJson
             writer.WriteString("key", change.Record.Key);
             writer.WriteString("eventId", change.Envelope.EventId);
             writer.WriteNumber("tsMs", change.Record.TsMs);
-            WriteRow(writer, "before", change.Record, false, rowType);
-            WriteRow(writer, "after", change.Record, true, rowType);
+            WriteRow(writer, "before", change.Record, false);
+            WriteRow(writer, "after", change.Record, true);
             writer.WriteEndObject();
         }
         return stream.ToArray();
     }
 
-    private static void WriteRow(Utf8JsonWriter writer, string name, ChangeRecord record, bool after, Type rowType)
+    private static void WriteRow(Utf8JsonWriter writer, string name, ChangeRecord record, bool after)
     {
         writer.WritePropertyName(name);
         var values = after ? record.After : record.Before;
@@ -188,8 +223,6 @@ internal static class CdcChangeJson
             writer.WriteNullValue();
             return;
         }
-        var rowJson = JsonSerializer.Serialize(record.Row(after), Options);
-        var typed = JsonSerializer.Deserialize(rowJson, rowType, Options);
-        JsonSerializer.Serialize(writer, typed, rowType, Options);
+        JsonSerializer.Serialize(writer, record.Row(after), Options);
     }
 }

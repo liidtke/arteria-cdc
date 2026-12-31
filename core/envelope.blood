@@ -196,6 +196,11 @@ pub struct Envelope {
 /// Builds the inline envelope for a record and its encoded blob.
 pub fn Envelope.inline(record: ChangeRecord, encoded: EncodedBlob) -> Envelope {
     let id = event_id(record)
+    Envelope.inline_with_id(record, id, encoded)
+}
+
+/// Builds the inline envelope using an already-computed deterministic event id.
+pub fn Envelope.inline_with_id(record: ChangeRecord, id: EventId, encoded: EncodedBlob) -> Envelope {
     Envelope {
         v: ENVELOPE_VERSION,
         source: record.source.clone(),
@@ -210,6 +215,11 @@ pub fn Envelope.inline(record: ChangeRecord, encoded: EncodedBlob) -> Envelope {
 /// Builds the ref envelope after the blob has been stored at `key`.
 pub fn Envelope.offload(record: ChangeRecord, key: str, encoded: EncodedBlob) -> Envelope {
     let id = event_id(record)
+    Envelope.offload_with_id(record, id, key, encoded)
+}
+
+/// Builds the ref envelope using an already-computed deterministic event id.
+pub fn Envelope.offload_with_id(record: ChangeRecord, id: EventId, key: str, encoded: EncodedBlob) -> Envelope {
     let chunked = (encoded.header.flags & FLAG_CHUNKED) != 0
     Envelope {
         v: ENVELOPE_VERSION,

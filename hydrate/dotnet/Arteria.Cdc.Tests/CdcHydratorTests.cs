@@ -82,6 +82,58 @@ public class CdcHydratorTests
     }
 
     [Test]
+    public async Task Batch_hydration_evaluates_should_hydrate_once_per_envelope()
+    {
+        var store = new FakeBlobStore();
+        var (inline, _, _) = BloodFixtures.InlineEnvelope();
+        var (refEnv, key, root, _) = BloodFixtures.RefEnvelope();
+        store.Set(key, root);
+        var calls = 0;
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions
+        {
+            ShouldHydrate = _ => { calls++; return true; },
+        });
+
+        var batch = await hydrator.HydrateBatchAsync(new[] { inline, refEnv });
+        Assert.That(batch, Has.Count.EqualTo(2));
+        Assert.That(calls, Is.EqualTo(2));
+
+        calls = 0;
+        var batch2 = await hydrator.HydrateAsync(new[] { inline, refEnv });
+        Assert.That(batch2, Has.Count.EqualTo(2));
+        Assert.That(calls, Is.EqualTo(2));
+    }
+
+    [Test]
+    public async Task Batch_hydration_wraps_mget_errors_in_transient_exception()
+    {
+        var store = new FakeBlobStore { ThrowOnMGet = new InvalidOperationException("kv down") };
+        var (refEnv, _, _, _) = BloodFixtures.RefEnvelope();
+        var hydrator = new CdcHydrator(store);
+
+        var ex = await Assert.ThrowsAsync<CdcTransientException>(async () =>
+            await hydrator.HydrateBatchAsync(new[] { refEnv }));
+        Assert.That(ex!.Message, Does.Contain("KV MGET failed"));
+    }
+
+    [Test]
+    public async Task DecodeRow_deserializes_before_and_after_and_is_repeatable()
+    {
+        var store = new FakeBlobStore();
+        var (inline, _, _) = BloodFixtures.InlineEnvelope();
+        var hydrator = new CdcHydrator(store);
+        var change = await hydrator.HydrateAsync(inline);
+
+        var after = change.Record.DecodeRow<OrderRow>(true);
+        var before = change.Record.DecodeRow<OrderRow>(false);
+        Assert.That(after, Is.Not.Null);
+        Assert.That(after!.Id, Is.EqualTo(42));
+        Assert.That(after.Status, Is.EqualTo("paid"));
+        Assert.That(before!.Status, Is.EqualTo("open"));
+        Assert.That(change.Json, Does.Contain("\"source\":\"siscred\""));
+    }
+
+    [Test]
     public async Task Pre_hydration_filter_skips_kv_and_batch_returns_only_selected()
     {
         var store = new FakeBlobStore();

@@ -19,6 +19,15 @@ test "config uses defaults when tables are omitted" {
     assert cfg.source_id == "siscred"
     assert cfg.inline_max_bytes == 65_536
     assert cfg.arteria_token is .None
+    assert cfg.metrics_listen == ""
+    assert cfg.lease_ttl_ms == 30_000
+    assert cfg.inline_max_bytes == 65_536
+    assert cfg.chunk_size == 262_144
+}
+
+test "config parses optional metrics listener" {
+    let cfg = from_toml_text("[metrics]\nlisten = \"127.0.0.1:9100\"\n")?
+    assert cfg.metrics_listen == "127.0.0.1:9100"
 }
 
 test "config reports invalid numeric values" {

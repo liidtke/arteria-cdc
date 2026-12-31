@@ -7,12 +7,17 @@ namespace arteria.cdc.mongodb
 pub struct SnapshotCursor {
     pub after_id_json: Option<str> = .None
     pub at_cluster_time_sec: Option<u64> = .None
+    pub at_cluster_time_inc: u32 = 0
 }
 
-priv fn position_from(from: arteria.cdc.Position) -> (Option<str>, u64) fails { arteria.cdc.SourceError } {
+priv fn position_from(from: arteria.cdc.Position) -> (Option<str>, u64, u32) fails { arteria.cdc.SourceError } {
     match from {
-        .MongoDb { resume_token, operation_time_ms } => {
-            if resume_token.len() == 0 { (.None, operation_time_ms) } else { (.Some(resume_token.clone()), operation_time_ms) }
+        .MongoDb { resume_token, operation_time_ms, operation_time_inc } => {
+            if resume_token.len() == 0 {
+                (.None, operation_time_ms, operation_time_inc)
+            } else {
+                (.Some(resume_token.clone()), operation_time_ms, operation_time_inc)
+            }
         },
         _ => fail .Protocol("position is not a MongoDB position"),
     }
@@ -23,6 +28,7 @@ pub linear struct MongoSource {
     priv conn: std.ffi.MutPtr<u8>,
     pub config: MongoConfig,
     priv watch: Option<std.ffi.MutPtr<u8>>,
+    priv scratch: std.bytes.Bytes,
 }
 
 /// Opens a MongoDB client handle.
@@ -30,7 +36,12 @@ pub fn MongoSource.open(config: MongoConfig) -> MongoSource needs { MongoSys } f
     validate_config(config)?
     let conn = connect(config.uri)?
     errdefer disconnect(conn)
-    MongoSource { conn, config: config.clone(), watch: .None }
+    MongoSource {
+        conn,
+        config: config.clone(),
+        watch: .None,
+        scratch: std.bytes.Bytes.zeroed(65_536),
+    }
 }
 
 /// Pings the deployment and verifies it is a replica set or sharded cluster (not standalone).
@@ -49,12 +60,11 @@ pub fn MongoSource.poll_batch(
     max_events: u64,
     max_bytes: u64,
     max_wait_ms: u64,
-) -> arteria.cdc.Batch needs { MongoSys } fails { arteria.cdc.SourceError } {
-    let _ = max_wait_ms
+) -> arteria.cdc.Batch needs { MongoSys, std.sys.Clock } fails { arteria.cdc.SourceError } {
     if max_events == 0 {
         return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
     }
-    let (base_token, base_time) = position_from(from)?
+    let (base_token, base_time, base_inc) = position_from(from)?
     if s.watch is .None {
         let had_token: bool = base_token is .Some(_)
         let (resume_after, start_after): (Option<str>, Option<str>) = match move base_token {
@@ -62,7 +72,14 @@ pub fn MongoSource.poll_batch(
             .None => (.None, .None),
         }
         let start_at: Option<u64> = if !had_token && base_time > 0 { .Some(base_time) } else { .None }
-        let opts = watch_options_json(s.config, resume_after, start_after, start_at)?
+        let opts = watch_options_json(
+            s.config,
+            resume_after,
+            start_after,
+            start_at,
+            watch_await_ms(max_wait_ms),
+            base_inc,
+        )?
         let watch = watch_start(s.conn, s.config.database, s.config.collection, opts)?
         s.watch = .Some(watch)
     }
@@ -70,12 +87,22 @@ pub fn MongoSource.poll_batch(
     let bytes_seen: u64 = 0
     let last_position: Option<arteria.cdc.Position> = .None
     let ended: bool = false
+    let started_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = started_ns.saturating_add(max_wait_ms * 1_000_000)
     while records.len() < max_events {
         let .Some(watch) = s.watch else { break }
-        let next = watch_next_json(watch)?
+        let next = watch_next_json_into(watch, mut s.scratch)?
         let .Some(text) = next else {
-            ended = true
-            break
+            // Partial batches publish immediately instead of waiting another full poll window.
+            if records.len() > 0 {
+                ended = true
+                break
+            }
+            if max_wait_ms == 0 || std.sys.Clock.now() >= deadline_ns {
+                ended = true
+                break
+            }
+            continue
         }
         validate_change_size(text.len())?
         let change = parse_relaxed_event(text)?
@@ -142,7 +169,12 @@ pub fn MongoSource.snapshot(
         .None => {
             let hello = command_json(s.conn, "admin", "{\"hello\":1}")?
             let sec = extract_operation_time_sec(hello)
-            SnapshotCursor { after_id_json: .None, at_cluster_time_sec: if sec > 0 { .Some(sec) } else { .None } }
+            let inc = extract_operation_time_inc(hello)
+            SnapshotCursor {
+                after_id_json: .None,
+                at_cluster_time_sec: if sec > 0 { .Some(sec) } else { .None },
+                at_cluster_time_inc: inc,
+            }
         },
         .Some(bytes) => {
             let text = try { std.bytes.to_str(bytes)? } catch {
@@ -154,7 +186,7 @@ pub fn MongoSource.snapshot(
             decoded
         },
     }
-    let cmd = snapshot_find_command(s.config.database, s.config.collection, state.after_id_json, max_rows, state.at_cluster_time_sec)?
+    let cmd = snapshot_find_command(s.config.database, s.config.collection, state.after_id_json, max_rows, state.at_cluster_time_sec, state.at_cluster_time_inc)?
     let reply = command_json(s.conn, s.config.database, cmd)?
     let docs = parse_find_batch(reply)?
     let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(docs.len())
@@ -163,6 +195,7 @@ pub fn MongoSource.snapshot(
         .Some(sec) => sec * 1000,
         .None => 0,
     }
+    let op_inc = state.at_cluster_time_inc
     for doc_json in move docs {
         let parsed = match try std.json.Value.parse(doc_json) {
             .Ok(v) => v,
@@ -179,7 +212,7 @@ pub fn MongoSource.snapshot(
             table: s.config.collection.clone(),
             op: .Snapshot,
             key,
-            position: .MongoDb { resume_token: "", operation_time_ms: op_ms },
+            position: .MongoDb { resume_token: "", operation_time_ms: op_ms, operation_time_inc: op_inc },
             schema: mongo_schema(),
             before: .None,
             after: .Some([id, arteria.cdc.Value.Document(doc_json)]),
@@ -190,18 +223,23 @@ pub fn MongoSource.snapshot(
     let next_cursor: Option<Vec<u8>> = if done {
         .None
     } else {
-        .Some(std.bytes.of_str(std.json.encode(SnapshotCursor { after_id_json: last_id_json, at_cluster_time_sec: state.at_cluster_time_sec })))
+        .Some(std.bytes.of_str(std.json.encode(SnapshotCursor {
+            after_id_json: last_id_json,
+            at_cluster_time_sec: state.at_cluster_time_sec,
+            at_cluster_time_inc: state.at_cluster_time_inc,
+        })))
     }
     arteria.cdc.SnapshotBatch {
         records,
         next_cursor,
-        watermark: .Some(.MongoDb { resume_token: "", operation_time_ms: op_ms }),
+        watermark: .Some(.MongoDb { resume_token: "", operation_time_ms: op_ms, operation_time_inc: op_inc }),
     }
 }
 
 /// Destroys any active watch and closes the MongoDB client.
 pub fn MongoSource.close(move s: MongoSource) needs { MongoSys } {
-    let MongoSource { conn, watch, .. } = move s
+    let MongoSource { conn, watch, scratch, config: _ } = move s
+    let _ = std.bytes.Bytes.into_vec(move scratch)
     match watch {
         .Some(w) => watch_destroy(w),
         .None => (),

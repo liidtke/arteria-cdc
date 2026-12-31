@@ -12,11 +12,12 @@ Package {
             "blood_cdc_sqlserver_open",
             "blood_cdc_sqlserver_close",
             "blood_cdc_sqlserver_query",
+            "blood_cdc_sqlserver_result",
         ]
         linux: Link {
             c_sources: ["sqlserver_shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
     }
     caps: []

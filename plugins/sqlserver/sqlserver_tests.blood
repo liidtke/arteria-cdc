@@ -117,6 +117,7 @@ test "query builders validate identifiers and render CDC queries" {
     assert bad_min is .Err(.Unsupported(_))
     assert change_tables_sql().contains("cdc.change_tables")
     assert capture_columns_sql("dbo_orders")?.contains("OBJECT_ID(N'cdc.dbo_orders_CT')")
+    assert capture_columns_sql("dbo_orders")?.contains("N'__$'")
     assert primary_key_sql("dbo_orders")?.contains("is_primary_key = 1")
 
     let from = CtCursor { lsn: "0x10", seqval: "0x20", operation: 3 }
@@ -127,6 +128,10 @@ test "query builders validate identifiers and render CDC queries" {
     assert sql.contains("__$$start_lsn <= 0x00000000000000000040")
     assert sql.contains("__$$operation > 3")
     assert sql.contains("ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    let pair_start = CtCursor { lsn: "0x10", seqval: "0x20", operation: 0 }
+    let sql_start = poll_changes_sql("dbo_orders", ["id"], pair_start, "0x40", 4)?
+    assert !sql_start.contains("__$$operation >")
+    assert sql_start.contains("__$$seqval > 0x00000000000000000020")
     let bad_poll: Result<str, arteria.cdc.SourceError> = try poll_changes_sql("dbo;bad", ["id"], from, "0x40", 4)
     assert bad_poll is .Err(.Unsupported(_))
     let zero_poll: Result<str, arteria.cdc.SourceError> = try poll_changes_sql("dbo_orders", ["id"], from, "0x40", 0)
@@ -171,6 +176,9 @@ test "ODBC CDC1 result decoding and value type conversion" {
     let truncated: Result<ResultSet, arteria.cdc.SourceError> = try decode_result([67, 68, 67, 49])
     assert truncated is .Err(.Protocol(_))
 
+    assert sql_column_type("BIGINT") == .Int
+    assert sql_column_type("nvarchar(10)") == .Text
+    assert parse_value_as(.Int, .Some("7"))? == arteria.cdc.Value.Int(7)
     assert parse_value("int", .Some("42"))? == arteria.cdc.Value.Int(42)
     assert parse_value("bit", .Some("1"))? == arteria.cdc.Value.Bool(true)
     assert parse_value("decimal(18,4)", .Some("12.3400"))? == arteria.cdc.Value.Decimal("12.3400")
@@ -182,6 +190,21 @@ test "ODBC CDC1 result decoding and value type conversion" {
     assert parse_value("nvarchar(10)", .Some("hello"))? == arteria.cdc.Value.Text("hello")
     let bad_int: Result<arteria.cdc.Value, arteria.cdc.SourceError> = try parse_value("int", .Some("nope"))
     assert bad_int is .Err(.Protocol(_))
+}
+
+test "ODBC CDC1 result larger than 64 KiB decodes without truncation" {
+    let big = ""
+    for _ in 0..70_000 {
+        big.push_byte('a')
+    }
+    let bytes = encode_result_for_test(["payload"], [[.Some(big.clone())]])
+    assert bytes.len() > 65_536
+    let rs = decode_result(bytes)?
+    assert rs.rows.len() == 1
+    match rs.rows[0][0] {
+        .Some(cell) => assert cell.len() == 70_000,
+        .None => assert false,
+    }
 }
 
 test "metadata and CT result conversion" {
@@ -197,6 +220,8 @@ test "metadata and CT result conversion" {
     let pk_rs = decode_result(encode_result_for_test(["name"], [[.Some("id")], [.Some("tenant")]]))?
     let built = layout_from_metadata("siscred", "dbo.orders", "dbo_orders", cols_rs, pk_rs)?
     assert built.columns.len() == 2 && built.columns[0].primary_key && built.columns[1].primary_key
+    assert built.column_types.len() == 2 && built.column_types[0] == .Int && built.column_types[1] == .Text
+    assert built.type_at(0) == .Int && built.type_at(1) == .Text
 
     let ct_rs = decode_result(encode_result_for_test(
         ["__$$start_lsn", "__$$seqval", "__$$operation", "id", "tenant", "payload"],
@@ -297,4 +322,37 @@ test "snapshot cursor round-trips through JSON" {
     assert back == c
     assert snapshot_isolation_enabled(1)
     assert !snapshot_isolation_enabled(0)
+}
+
+test "max_bytes trimming never splits an update before/after pair" {
+    let create = test_row("00000000000000000001", "00000000000000000001", 2, 1, "a", "01")
+    let before = test_row("00000000000000000002", "00000000000000000001", 3, 1, "a", "02")
+    let after = test_row("00000000000000000002", "00000000000000000001", 4, 1, "a", "03")
+    let delete = test_row("00000000000000000003", "00000000000000000001", 1, 1, "a", "04")
+    let rows: Vec<CtRow> = [create.clone(), before.clone(), after.clone(), delete.clone()]
+    let one = approx_ct_row_bytes(create)
+    let pair = approx_ct_row_bytes(before) + approx_ct_row_bytes(after)
+    let fitted = fit_ct_rows_bytes(rows.clone(), one + pair)
+    assert fitted.len() == 3
+    let partial = fit_ct_rows_bytes(rows.clone(), one + approx_ct_row_bytes(before))
+    assert partial.len() == 1
+    let paired_only: Vec<CtRow> = [before.clone(), after.clone()]
+    let forced = fit_ct_rows_bytes(paired_only, 1)
+    assert forced.len() == 2
+}
+
+test "poll fetch requests the matching after-image when a batch ends on a before-image" {
+    let layout = test_layout()
+    let before = test_row("00000000000000000001", "00000000000000000002", 3, 1, "a", "01")
+    let after = test_row("00000000000000000001", "00000000000000000002", 4, 1, "a", "02")
+    let create = test_row("00000000000000000001", "00000000000000000001", 2, 1, "a", "01")
+    assert !needs_followup_before([])
+    assert !needs_followup_before([create.clone()])
+    assert needs_followup_before([before.clone()])
+    assert !needs_followup_before([before, after])
+    let paired = pair_ct_rows(layout, [test_row("00000000000000000001", "00000000000000000002", 3, 1, "a", "01"), test_row("00000000000000000001", "00000000000000000002", 4, 1, "a", "02")], .None)?
+    assert paired.records.len() == 1
+    assert paired.records[0].op == .Update
+    assert paired.pending is .None
+    assert paired.last_completed is .Some(_)
 }

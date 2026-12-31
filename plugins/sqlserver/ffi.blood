@@ -20,6 +20,14 @@ pub shareable extern service OdbcSys {
         mut err_len: std.ffi.CSize,
     ) -> i32 = "blood_cdc_sqlserver_query"
 
+    priv fn result(
+        conn: std.ffi.MutPtr<u8>,
+        mut out: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "blood_cdc_sqlserver_result"
+
     priv fn close(conn: std.ffi.MutPtr<u8>) = "blood_cdc_sqlserver_close"
 }
 
@@ -53,42 +61,84 @@ pub fn disconnect(conn: std.ffi.MutPtr<u8>) needs { OdbcSys } {
     }
 }
 
-/// Executes `sql` and returns the raw `CDC1` result bytes, growing the output buffer as needed.
+/// Executes `sql` and fills the caller-owned reusable buffer, growing it once from the shim's
+/// retained result if needed (never re-executing the statement). Returns the used byte length.
+pub fn query_raw_into(
+    conn: std.ffi.MutPtr<u8>,
+    sql: str,
+    max_rows: u64,
+    mut scratch: std.bytes.Bytes,
+) -> u64 needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let sql_bytes = std.bytes.of_str(sql)
+    if scratch.len() == 0 {
+        scratch = std.bytes.Bytes.zeroed(65_536)
+    }
+    let limit: u64 = 67_108_864
+    let cap = scratch.len()
+    if cap > limit {
+        fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
+    }
+    let err = std.bytes.Bytes.zeroed(512)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = OdbcSys.query(
+        conn,
+        sql_bytes.view_of(),
+        max_rows,
+        mut scratch.slice_mut(0, cap),
+        mut out_len,
+        mut err.slice_mut(0, 512),
+        mut err_len,
+    )
+    let got = out_len.to_u64()
+    if rc == 0 {
+        return std.num.min(got, cap)
+    }
+    if rc == 1 {
+        let wanted = std.num.max(cap * 2, got + 1)
+        if wanted > limit {
+            fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
+        }
+        scratch = std.bytes.Bytes.zeroed(wanted)
+        let err2 = std.bytes.Bytes.zeroed(512)
+        let out_len2 = std.ffi.CSize.from_u64(0)
+        let err_len2 = std.ffi.CSize.from_u64(0)
+        let rc2 = OdbcSys.result(
+            conn,
+            mut scratch.slice_mut(0, wanted),
+            mut out_len2,
+            mut err2.slice_mut(0, 512),
+            mut err_len2,
+        )
+        let got2 = out_len2.to_u64()
+        if rc2 == 0 {
+            return std.num.min(got2, wanted)
+        }
+        fail arteria.cdc.SourceError.Io(err_text(err2.view_of(), err_len2.to_u64(), "ODBC result copy failed"))
+    }
+    fail arteria.cdc.SourceError.Io(err_text(err.view_of(), err_len.to_u64(), "ODBC query failed"))
+}
+
+/// Executes `sql` and returns the raw `CDC1` result bytes in a fresh buffer.
 pub fn query_raw(
     conn: std.ffi.MutPtr<u8>,
     sql: str,
     max_rows: u64,
 ) -> Vec<u8> needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let sql_bytes = std.bytes.of_str(sql)
-    let cap: u64 = 65_536
-    let limit: u64 = 67_108_864
-    while cap <= limit {
-        let out = std.bytes.Bytes.zeroed(cap)
-        let err = std.bytes.Bytes.zeroed(512)
-        let out_len = std.ffi.CSize.from_u64(0)
-        let err_len = std.ffi.CSize.from_u64(0)
-        let rc = OdbcSys.query(
-            conn,
-            sql_bytes.view_of(),
-            max_rows,
-            mut out.slice_mut(0, cap),
-            mut out_len,
-            mut err.slice_mut(0, 512),
-            mut err_len,
-        )
-        let got = out_len.to_u64()
-        if rc == 0 {
-            let n = std.num.min(got, cap)
-            return std.slice.to_vec(out.view_of()[0..n])
-        }
-        if rc == 1 {
-            let wanted = std.num.max(cap * 2, got + 1)
-            cap = wanted
-            continue
-        }
-        fail arteria.cdc.SourceError.Io(err_text(err.view_of(), err_len.to_u64(), "ODBC query failed"))
-    }
-    fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
+    let scratch = std.bytes.Bytes.zeroed(65_536)
+    let n = query_raw_into(conn, sql, max_rows, mut scratch)?
+    std.slice.to_vec(scratch.view_of()[0..n])
+}
+
+/// Runs `sql` into a reusable buffer and decodes the shim's `CDC1` result set.
+pub fn query_result_into(
+    conn: std.ffi.MutPtr<u8>,
+    sql: str,
+    max_rows: u64,
+    mut scratch: std.bytes.Bytes,
+) -> ResultSet needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let n = query_raw_into(conn, sql, max_rows, mut scratch)?
+    decode_result(scratch.view_of()[0..n])?
 }
 
 /// Runs `sql` and decodes the shim's `CDC1` result set.
@@ -97,8 +147,8 @@ pub fn query_result(
     sql: str,
     max_rows: u64,
 ) -> ResultSet needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let raw = query_raw(conn, sql, max_rows)?
-    decode_result(raw)?
+    let scratch = std.bytes.Bytes.zeroed(65_536)
+    query_result_into(conn, sql, max_rows, mut scratch)?
 }
 
 /// Executes a statement whose result is ignored (e.g. `SET ...`).

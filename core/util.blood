@@ -1,0 +1,15 @@
+/// Shared small helpers used by the CDC packages.
+namespace arteria.cdc
+
+/// Splits a comma-separated URL list (`redis://a:6666,redis://b:6666`) into trimmed entries.
+pub fn parse_url_list(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = text.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if t.len() > 0 {
+            out.push(t.clone())
+        }
+    }
+    out
+}

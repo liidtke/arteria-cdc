@@ -27,6 +27,8 @@ public sealed class CdcConsumerOptions
     public bool DeadLetterOnMissingBlob { get; set; }
     public bool DeadLetterOnMalformedEnvelope { get; set; } = true;
     public Action<string>? Log { get; set; }
+    /// <summary>Maximum concurrent in-flight delivery handlings; bounds Task.Run fan-out.</summary>
+    public int MaxConcurrentDeliveries { get; set; } = 64;
 }
 
 /// <summary>
@@ -165,6 +167,7 @@ public sealed class CdcConsumer
     private readonly IArteriaBrokerOps _broker;
     private readonly CdcConsumerOptions _options;
     private readonly CdcDeliveryProcessor _processor;
+    private readonly SemaphoreSlim _deliverySlots;
 
     public CdcConsumer(ArteriaClient client, ICdcBlobStore store, CdcConsumerOptions options)
         : this(new ArteriaClientOps(client), store, options)
@@ -191,6 +194,7 @@ public sealed class CdcConsumer
         _broker = broker ?? throw new ArgumentNullException(nameof(broker));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _processor = new CdcDeliveryProcessor(hydrator, options);
+        _deliverySlots = new SemaphoreSlim(Math.Max(1, options.MaxConcurrentDeliveries));
     }
 
     public CdcConsumerOptions Options => _options;
@@ -223,8 +227,32 @@ public sealed class CdcConsumer
         await _broker.ConsumeAsync(
             _options.SubscriptionName,
             _options.Credit,
-            delivery => _ = Task.Run(() => DispatchAndSettleAsync(delivery, handler, ct), CancellationToken.None))
+            delivery => _ = DispatchBoundedAsync(delivery, handler, ct))
             .ConfigureAwait(false);
+    }
+
+    private async Task DispatchBoundedAsync(
+        Delivery delivery,
+        Func<HydratedChange, CancellationToken, Task> handler,
+        CancellationToken ct)
+    {
+        try
+        {
+            await _deliverySlots.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return;
+        }
+        try
+        {
+            await Task.Run(() => DispatchAndSettleAsync(delivery, handler, ct), CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _deliverySlots.Release();
+        }
     }
 
     public Task SubscribeAsync<T>(

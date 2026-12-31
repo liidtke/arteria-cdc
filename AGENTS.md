@@ -2,7 +2,7 @@
 
 CDC engine for Arteria with hybrid inline/KV-offload payloads. Plan and stages: `plan.md`.
 
-- **Blood:** read `../blood/skills/blood/SKILL.md` before touching `.blood` files; toolchain `0.0.26`.
+- **Blood:** read `../blood/skills/blood/SKILL.md` before touching `.blood` files; toolchain `0.0.28`.
   `blood check` / `blood test` / `blood lint` for the workspace, `blood build arteria.cdc.main.main`.
 - **Core invariants (tests in `core/core_tests.blood`):**
   - `core/` is capability-clean (`caps: []`) and socket-free; DB/socket code belongs in adapters.
@@ -30,8 +30,9 @@ CDC engine for Arteria with hybrid inline/KV-offload payloads. Plan and stages: 
     use the `KvBackend` service so all three KV kinds share code.
   - `engine/backup.blood` is the source of truth for sidecar/rewind command plans; keep
     `deploy/backup-sidecar/README.md` and `docs/cost.md` in sync with code/tests.
-  - `engine run`/`snapshot` live publish loops wait on the pinned `arteria.client` package edge;
-    do not copy the client/wire packages into this repo.
+  - `engine run`/`snapshot` use the pinned `arteria.client` Git package; do not copy the
+    client/wire packages into this repo. Keep lease, KV-before-publish, confirm, checkpoint CAS
+    and source-ack ordering through `core.prepare_batch` and `engine/runtime.blood`.
 - **Stage 5 hydration adapters:**
   - Generic clients/transports live in `../arteria` (`client/blood`, `client/dotnet` F# + C#);
     no generic Arteria client belongs in `arteria-cdc`.
@@ -53,6 +54,11 @@ CDC engine for Arteria with hybrid inline/KV-offload payloads. Plan and stages: 
     `dotnet test hydrate/dotnet/Arteria.Cdc.slnx`. Generic client tests run in
     `../arteria/client/dotnet`.
 - **Stage status:** Stages 2-5 implemented (core, SQL Server/MongoDB plugins, Resp/Embedded/S3 KV
-  adapters, blobd, engine status/rewind/cost, backup/rewind planner, generic Blood/F#/C# clients
-  in `arteria`, and optional CDC hydration adapters here). Live engine `run`/`snapshot` and the
-  Blood `arteria.client.Client` hydration loop wait on the pinned `arteria.client` package edge.
+  adapters, blobd, engine run/snapshot/status/rewind/cost, backup/rewind planner, generic
+  Blood/F#/C# clients in `arteria`, optional CDC hydration adapters including the live Blood
+  hydration loop). `arteria.client` + `arteria.wire` are pinned from `arteria` commit `2049250`.
+  Live local Podman runs verified SQL Server 2022 CDC, MongoDB 8.2 change streams, Kvrocks,
+  MinIO/S3 KV, Arteria hydration, field-for-field data fidelity, snapshot→restore→rewind→replay
+  including failure variants, multi-node broker failover, live Mongo 286 injection, Blood broker
+  restart, live Wolverine and DLQ/redrive, and B0–B5 benchmarks as tracked in
+  `docs/testing-readiness-plan.md`.

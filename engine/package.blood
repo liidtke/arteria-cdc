@@ -6,11 +6,17 @@ Package {
     entry: "arteria.cdc.main.main"
     deps: [
         Dep { name: "arteria.cdc.core", source: .Path { path: "../core" }, caps: [] },
+        Dep { name: "arteria.client", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "2049250b0b7e8f8576df006d3ae751552632644b", path: "client/blood" }, caps: [.Clock, .Net, .Random] },
+        Dep { name: "arteria.wire", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "2049250b0b7e8f8576df006d3ae751552632644b", path: "wire" }, caps: [] },
         Dep { name: "arteria.cdc.kv", source: .Path { path: "../kv" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "arteria.cdc.sqlserver", source: .Path { path: "../plugins/sqlserver" }, caps: [], allow_ffi: true },
+        Dep { name: "arteria.cdc.mongodb", source: .Path { path: "../plugins/mongodb" }, caps: [.Clock], allow_ffi: true },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] },
         Dep { name: "metrics", source: .Blood, caps: [] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true },
     ]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
 }

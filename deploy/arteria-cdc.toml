@@ -46,6 +46,8 @@ chunk_size = 262144
 max_events = 256
 max_bytes = 4194304
 poll_wait_ms = 1000
+# Engine lease TTL (default 30s); a crashed owner's lease expires and a restarted engine waits/reacquires.
+lease_ttl_ms = 30000
 
 [state]
 dir = "state"
@@ -54,3 +56,8 @@ dir = "state"
 # Sidecar runs `arteria ctl snapshot` + `aws s3 sync` every interval_ms.
 interval_ms = 300000
 s3_uri = "s3://arteria-cdc-backups"
+
+[metrics]
+# Optional Prometheus text endpoint (`GET /metrics`, `/health`) served while `run` is active.
+# Empty disables it; env override: ARTERIA_CDC_METRICS_LISTEN.
+listen = ""

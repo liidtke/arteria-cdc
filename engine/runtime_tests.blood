@@ -1,0 +1,382 @@
+namespace arteria.cdc.main
+
+test "runtime idle backoff grows to poll wait and lease renewal cadence clamps to 1s" {
+    assert idle_delay_ms(0, 1_000) == 25
+    assert idle_delay_ms(25, 1_000) == 50
+    assert idle_delay_ms(400, 1_000) == 800
+    assert idle_delay_ms(800, 1_000) == 1_000
+    assert idle_delay_ms(1_000, 1_000) == 1_000
+    assert idle_delay_ms(0, 10) == 10
+    assert idle_delay_ms(0, 0) == 0
+    assert lease_renew_interval_ms(30_000) == 10_000
+    assert lease_renew_interval_ms(1_500) == 1_000
+    assert lease_renew_interval_ms(300) == 1_000
+    assert lease_renew_interval_ms(0) == 1_000
+}
+
+priv fn metrics_get_text(port: u16, path: str) -> str needs { std.sys.Net } {
+    let connected: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = connected else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let request = "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(request)
+    let sent: bool = try {
+        std.sys.Net.send(fd, req_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent { return "" }
+    let raw = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut raw, 1024)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 { break }
+    }
+    match try std.bytes.to_str(raw.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+test "metrics server task waits for BoundServer when scheduled before enqueue" {
+    let metrics = EngineMetrics.new()?
+    defer EngineMetrics.close(move metrics)
+    let app_metrics = metrics.share()
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        MetricsApp(app_metrics),
+        http.Exchange.FromApp,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let bound = http.BoundServer.bind(http.ServerConfig { port: 0, drain_ms: 100 })?
+        let (server, handle) = bound
+        defer handle.release()
+        let port = handle.port()
+        scope {
+            let server_ch = std.sync.Channel.new<http.BoundServer>(1)
+            defer std.sync.Channel.close_drain<http.BoundServer>(move server_ch, { move s => http.BoundServer.close(move s) })
+            let server_task = fork { serve_metrics_from_channel(server_ch) }
+            enqueue_metrics_server(server_ch, move server)
+            // The bound listener accepts into the backlog until the task starts; reading blocks
+            // until the forked task has received the server and answered.
+            let body = metrics_get_text(port, "/metrics")
+            assert body.contains("arteria_cdc_events_published_total")
+            assert metrics_get_text(port, "/health").contains("ok")
+            handle.shutdown()
+            let joined = std.tasks.Task.join<(), std.tasks.NoError>(move server_task)
+            assert joined is .Ok(())
+        }
+    }
+}
+
+test "runtime initial positions and checkpoint decoding match source kinds" {
+    let sql = initial_position("sqlserver")?
+    assert sql == .SqlServer { lsn: "00000000000000000000", seqval: "00000000000000000000" }
+    let mongo = initial_position("mongodb")?
+    assert mongo == .MongoDb { resume_token: "", operation_time_ms: 0 }
+    let decoded = decode_checkpoint(.None, "mongodb")?
+    assert decoded == mongo
+    let json = std.bytes.of_str(std.json.encode(sql))
+    let loaded = decode_checkpoint(.Some(json.clone()), "sqlserver")?
+    assert loaded == sql
+    assert is_checkpoint_at(.Some(json), sql)
+    assert !is_checkpoint_at(.None, sql)
+    let bad_init: Result<arteria.cdc.Position, RunError> = try initial_position("mysql")
+    assert bad_init is .Err(.Config(_))
+    let bad_checkpoint: Result<arteria.cdc.Position, RunError> = try decode_checkpoint(.None, "postgres")
+    assert bad_checkpoint is .Err(.Config(_))
+}
+
+test "runtime parses comma-separated broker nodes and applies pipeline config" {
+    let nodes = parse_nodes("127.0.0.1:5680, broker:5681 ")?
+    assert nodes.len() == 2
+    assert nodes[0].port == 5680
+    assert nodes[1].host == "broker" && nodes[1].port == 5681
+    let parsed: Result<Vec<arteria.client.Address>, RunError> = try parse_nodes(" ")
+    assert parsed is .Err(.Config(_))
+}
+
+test "runtime pipeline config maps engine settings to core pipeline" {
+    let cfg = from_toml_text("[pipeline]\ninline_max_bytes = 123\nchunk_size = 456\nblob_ttl_ms = 789\ntopic_prefix = \"cdc\"\n")?
+    let p = pipeline_args(cfg)
+    assert p.source_id == "siscred"
+    assert p.inline_max_bytes == 123
+    assert p.chunk_size == 456
+    assert p.blob_ttl_ms == 789
+    assert p.topic_prefix == "cdc"
+}
+
+test "snapshot state load returns raw bytes and decoded state together" {
+    provide { std.sys.Host, Embedded("/tmp/opencode/engine-snapshot-load-${std.perf.now_ns()}") } {
+        let key = arteria.cdc.snapshot_key("siscred", "orders")
+        let initial = arteria.cdc.SnapshotState.v1("siscred", "orders", arteria.cdc.SnapshotWatermark {
+            position: arteria.cdc.Position.SqlServer { lsn: "00000000000000000005", seqval: "00000000000000000000" },
+            captured_at_ms: 1234,
+        })
+        let stored = persist_snapshot_state(key, .None, initial)?
+        let (raw, loaded) = load_snapshot_state(key)?
+        assert raw == stored
+        match loaded {
+            .Some(s) => {
+                assert s.source == "siscred" && s.table == "orders"
+                assert s.rows_emitted == 0 && !s.done
+            },
+            .None => assert false,
+        }
+        let (missing_raw, missing_state) = load_snapshot_state("cdc:v1:snapshot:missing")?
+        assert missing_raw is .None && missing_state is .None
+    }
+}
+
+test "rewind --from-ms fails explicitly and preserves the checkpoint" {
+    provide { std.sys.Host, Embedded("/tmp/opencode/engine-rewind-ms-${std.perf.now_ns()}") } {
+        let key = arteria.cdc.checkpoint_key("siscred")
+        assert KvBackend.put_if_absent(key, std.bytes.of_str("{}"), 0)?
+        let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n")?
+        let code = rewind_with_kv(cfg, Options { from_ms: .Some(1_700_000_000_000) })
+        assert code == 2
+        assert KvBackend.get(key)? is .Some(_)
+    }
+}
+
+test "runtime mongo source config resumes with startAfter across invalidate" {
+    let cfg = from_toml_text("[source]\nid = \"mongo-it\"\nkind = \"mongodb\"\n")?
+    let m = mongo_source_config(cfg)
+    assert m.source_id == "mongo-it"
+    assert m.start_after
+}
+
+priv fn test_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    .Some((listener, port))
+}
+
+priv fn read_frame(peer: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<arteria.wire.Frame> needs { std.sys.Net } {
+    loop {
+        let raw = inbox.view_of()
+        let measured: Option<Option<u64>> = try {
+            .Some(arteria.wire.frame_len(raw, 1_114_112)?)
+        } catch {
+            arteria.wire.Error { .. } => .None,
+        }
+        let .Some(size_opt) = measured else { return .None }
+        match size_opt {
+            .Some(size) => {
+                let decoded: Option<arteria.wire.Frame> = try {
+                    .Some(arteria.wire.decode(inbox.view_of()[0..size])?)
+                } catch {
+                    arteria.wire.Error { .. } => .None,
+                }
+                let .Some(frame) = decoded else { return .None }
+                inbox.consume(size)
+                return .Some(frame)
+            },
+            .None => (),
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(peer, mut inbox, 4096)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(n) = got else { return .None }
+        if n == 0 { return .None }
+    }
+}
+
+priv fn write_frame(peer: std.os.Fd, frame: arteria.wire.Frame) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let encoded: Option<()> = try {
+        arteria.wire.encode(frame, mut out)?
+        .Some(())
+    } catch {
+        arteria.wire.Error { .. } => .None,
+    }
+    if encoded.is_some() {
+        let sent: Option<()> = try {
+            std.sys.Net.send(peer, out.view_of())?
+            .Some(())
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        assert sent.is_some()
+    }
+}
+
+priv fn fake_publish_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(peer) = accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let hello = read_frame(peer, mut inbox)
+    let .Some(hello_frame) = hello else {
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    write_frame(peer, arteria.wire.Frame {
+        corr: hello_frame.corr,
+        body: .Welcome { version: 1, features: 0, max_frame: 1_114_112, max_inflight: 8, heartbeat_ms: 10_000 },
+    })
+    let publish_opt: Option<arteria.wire.Frame> = .None
+    loop {
+        let next = read_frame(peer, mut inbox)
+        let .Some(frame) = next else { break }
+        match frame.body {
+            .DeclareTopic { .. } | .DeclareSubscription { .. } | .Subscribe { .. } => {
+                write_frame(peer, arteria.wire.Frame { corr: frame.corr, body: .Ok })
+            },
+            .Publish(_) => {
+                publish_opt = .Some(frame)
+                break
+            },
+            _ => (),
+        }
+    }
+    let .Some(publish_frame) = publish_opt else {
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    match publish_frame.body {
+        .Publish(messages) => {
+            assert messages.len() == 1
+            assert messages[0].topic == "cdc.siscred.orders"
+            assert messages[0].key == "id=i:42"
+            let body_text = match try std.bytes.to_str(messages[0].body.clone()) {
+                .Ok(t) => t,
+                .Err(_) => "",
+            }
+            assert body_text.contains("\"mode\":\"ref\"")
+            write_frame(peer, arteria.wire.Frame {
+                corr: publish_frame.corr,
+                body: .Confirm([arteria.wire.Outcome { code: 0, partition: 0, offset: 0 }]),
+            })
+        },
+        _ => assert false,
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn engine_sample_record() -> arteria.cdc.ChangeRecord {
+    arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Update,
+        key: "id=i:42",
+        position: .SqlServer { lsn: "00000000000000000001", seqval: "00000000000000000000" },
+        schema: [
+            arteria.cdc.ColumnSchema { name: "id", type_name: "int", nullable: false, primary_key: true, ordinal: 0 },
+            arteria.cdc.ColumnSchema { name: "status", type_name: "nvarchar(32)", nullable: false, primary_key: false, ordinal: 1 },
+        ],
+        before: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("open")]),
+        after: .Some([arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("paid")]),
+        ts_ms: 1_700_000_000_000,
+    }
+}
+
+test "engine publish_records writes blob to KV before publishing ref envelope" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Embedded("/tmp/opencode/engine-publish-${std.perf.now_ns()}") } {
+        scope {
+            let .Some(pair) = test_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_publish_broker(std.os.from_raw(listener_raw)) }
+            defer {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            }
+            let record = engine_sample_record()
+            let client = arteria.client.Client.new(arteria.client.Config {
+                nodes: [arteria.client.Address { host: "127.0.0.1", port }],
+                name: "engine-test",
+                token: "test",
+            })
+            defer arteria.client.Client.close(move client)
+            let pipe = arteria.cdc.PipelineConfig {
+                source_id: "siscred",
+                inline_max_bytes: 0,
+                chunk_size: 0,
+            }
+            let metrics = EngineMetrics.new()?
+            defer metrics.close()
+            let declared = Set.new<str>()
+            let published = publish_records(pipe, [record.clone()], mut client, metrics, mut declared)?
+            assert published.published == 1
+            assert published.offloaded == 1
+            assert published.last_position == .Some(record.position.clone())
+            let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(record).hex())
+            let stored = KvBackend.get(root)?
+            assert stored is .Some(_)
+            let text = metrics.render()
+            assert text.contains("arteria_cdc_events_published_total 1")
+            assert text.contains("arteria_cdc_events_offloaded_total 1")
+            assert text.contains("arteria_cdc_events_inline_total 0")
+            assert text.contains("arteria_cdc_bytes_uncompressed_total")
+        }
+    }
+}
+
+test "engine commit_checkpoint uses CAS and preserves persisted position" {
+    provide { std.sys.Host, Embedded("/tmp/opencode/engine-checkpoint-${std.perf.now_ns()}") } {
+        let record = engine_sample_record()
+        let pos = record.position
+        commit_checkpoint("siscred", .None, pos)?
+        let raw = read_checkpoint_raw("siscred")?
+        assert is_checkpoint_at(raw, pos)
+        let stale: Result<(), RunError> = try commit_checkpoint("siscred", .None, pos)
+        assert stale is .Err(.Checkpoint(_))
+    }
+}
+
+test "engine publish retry classification rotates on transport and shutdown errors" {
+    assert client_error_retryable(arteria.client.Error.Io("closed"))
+    assert client_error_retryable(arteria.client.Error.Closed(12, "broker stopping"))
+    assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.ShuttingDown, "stopping"))
+    assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.Internal, "internal"))
+    assert !client_error_retryable(arteria.client.Error.Config("bad"))
+    assert !client_error_retryable(arteria.client.Error.Protocol("bad frame"))
+    assert !client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.UnknownTopic, "missing"))
+}
+
+test "engine acquire_lease waits for an expired owner lease and reacquires" {
+    provide { std.sys.Host, Embedded("/tmp/opencode/engine-lease-${std.perf.now_ns()}") } {
+        let key = arteria.cdc.lease_key("siscred")
+        assert KvBackend.put_if_absent(key, std.bytes.of_str("old-owner"), 100)?
+        acquire_lease("siscred", "new-owner", 100)?
+        let stored = KvBackend.get(key)?
+        assert stored is .Some(_)
+        match stored {
+            .Some(raw) => assert std.bytes.eq(raw, std.bytes.of_str("new-owner")),
+            .None => assert false,
+        }
+    }
+}

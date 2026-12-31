@@ -155,6 +155,11 @@ pub fn encode_blob(json: str) -> EncodedBlob fails { CodecError } {
 
 /// Like `encode_blob`, splitting the compressed body into chunks of at most `chunk_size` bytes when non-zero.
 pub fn encode_blob_chunked(json: str, chunk_size: u64) -> EncodedBlob fails { CodecError } {
+    encode_blob_chunked_with_manifest(json, chunk_size, false)?
+}
+
+/// Chunked blob encoder that optionally computes per-chunk SHA-256 manifest entries.
+pub fn encode_blob_chunked_with_manifest(json: str, chunk_size: u64, with_manifest: bool) -> EncodedBlob fails { CodecError } {
     let raw = std.bytes.of_str(json)
     let len_u64 = raw.len()
     if len_u64 > std.u32.MAX.to_u64() {
@@ -194,20 +199,22 @@ pub fn encode_blob_chunked(json: str, chunk_size: u64) -> EncodedBlob fails { Co
         }
         let count = count_u64.to_u16()
         let chunks = Vec.with_capacity<Vec<u8>>(count_u64)
-        let refs = Vec.with_capacity<ChunkRef>(count_u64)
+        let refs = if with_manifest { Vec.with_capacity<ChunkRef>(count_u64) } else { Vec.new<ChunkRef>() }
         let i: u64 = 0
         while i < count_u64 {
             let from = i * chunk_size
             let to = std.num.min(from + chunk_size, compressed_len)
             let piece = std.bytes.Bytes.with_capacity(to - from)
             piece.push_bytes(compressed[from..to])
-            let dsum = std.crypto.sha256(piece.view_of())
+            if with_manifest {
+                let dsum = std.crypto.sha256(piece.view_of())
+                refs.push(ChunkRef {
+                    index: i.to_u16(),
+                    len: (to - from).to_u32(),
+                    sha256: std.enc.hex_str(dsum),
+                })
+            }
             chunks.push(piece.into_vec())
-            refs.push(ChunkRef {
-                index: i.to_u16(),
-                len: (to - from).to_u32(),
-                sha256: std.enc.hex_str(dsum),
-            })
             i += 1
         }
         let header = BlobHeader {
@@ -265,17 +272,22 @@ priv fn decompress_body(header: BlobHeader, body: [u8]) -> Vec<u8> fails { Codec
     raw
 }
 
+/// Verifies and decompresses a body with an already-decoded header.
+pub fn decode_body_text(header: BlobHeader, body: [u8]) -> str fails { CodecError } {
+    let raw = decompress_body(header, body)?
+    match try std.bytes.to_str(raw) {
+        .Ok(text) => text,
+        .Err(_) => fail CodecError.InvalidUtf8,
+    }
+}
+
 /// Decodes and verifies a non-chunked inline blob.
 pub fn decode_blob(blob: [u8]) -> str fails { CodecError } {
     let header = decode_header(blob)?
     if (header.flags & FLAG_CHUNKED) != 0 {
         fail CodecError.InvalidHeader("expected a non-chunked blob")
     }
-    let raw = decompress_body(header, blob[BLOB_HEADER_LEN..])?
-    match try std.bytes.to_str(raw) {
-        .Ok(text) => text,
-        .Err(_) => fail CodecError.InvalidUtf8,
-    }
+    decode_body_text(header, blob[BLOB_HEADER_LEN..])?
 }
 
 /// Decodes and verifies a chunked blob from its header bytes and ordered chunks.
@@ -287,13 +299,13 @@ pub fn decode_chunked(blob_header_bytes: [u8], chunks: Vec<Vec<u8>>) -> str fail
     if chunks.len() != header.chunk_count.to_u64() {
         fail CodecError.ChunkMismatch
     }
-    let joined = std.bytes.Bytes.new()
-    for piece in chunks {
-        joined.push_bytes(piece)
+    let total: u64 = 0
+    for i in 0..chunks.len() {
+        total += chunks[i].len()
     }
-    let raw = decompress_body(header, joined.view_of())?
-    match try std.bytes.to_str(raw) {
-        .Ok(text) => text,
-        .Err(_) => fail CodecError.InvalidUtf8,
+    let joined = std.bytes.Bytes.with_capacity(total)
+    for i in 0..chunks.len() {
+        joined.push_bytes(chunks[i])
     }
+    decode_body_text(header, joined.view_of())?
 }

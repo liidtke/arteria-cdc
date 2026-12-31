@@ -1,0 +1,121 @@
+# Dedicated two-node Arteria cluster + MongoDB source + Kvrocks + CDC engine used by
+# tests/integration/scripts/run-broker-ha.sh. It is intentionally separate from the shared
+# deploy/compose stack so the HA script can choose unique project/ports without changing the
+# default compose services. Generated node configs (`a.toml`, `b.toml`) are mounted from
+# $CDC_HA_CONFIG_DIR by the script.
+services:
+  mongo:
+    image: ${CDC_MONGO_IMAGE:-mongo:8.2.11}
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "127.0.0.1:${CDC_HA_MONGO_PORT:-16685}:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  mongo-init:
+    image: ${CDC_MONGO_IMAGE:-mongo:8.2.11}
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: "no"
+    volumes:
+      - ../../deploy/compose/mongo-init.js:/init.js:ro,z
+    entrypoint: ["mongosh", "--host", "mongo:27017", "--quiet", "/init.js"]
+
+  kvrocks:
+    image: ${CDC_HA_KV_IMAGE:-apache/kvrocks:2.11.0}
+    entrypoint: ["kvrocks", "-c", "/etc/kvrocks/kvrocks.conf"]
+    ports:
+      - "127.0.0.1:${CDC_HA_KV_PORT:-16686}:6666"
+    volumes:
+      - ../../deploy/compose/kvrocks.conf:/etc/kvrocks/kvrocks.conf:ro,z
+      - kvrocks-data:/var/lib/kvrocks
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/6666' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  arteria-a:
+    image: ${CDC_HA_ARTERIA_IMAGE}
+    command: ["serve", "/etc/arteria/arteria.toml"]
+    environment:
+      ARTERIA_CLUSTER_TOKEN: "${CDC_HA_CLUSTER_TOKEN:-cluster-secret}"
+    ports:
+      - "127.0.0.1:${CDC_HA_PORT_A:-16680}:5680"
+      - "127.0.0.1:${CDC_HA_ADMIN_A:-16681}:5681"
+    volumes:
+      - ${CDC_HA_CONFIG_DIR}/a.toml:/etc/arteria/arteria.toml:ro,z
+    networks:
+      default:
+      ha:
+        ipv4_address: ${CDC_HA_A_IP}
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5680' || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  arteria-b:
+    image: ${CDC_HA_ARTERIA_IMAGE}
+    command: ["serve", "/etc/arteria/arteria.toml"]
+    environment:
+      ARTERIA_CLUSTER_TOKEN: "${CDC_HA_CLUSTER_TOKEN:-cluster-secret}"
+    ports:
+      - "127.0.0.1:${CDC_HA_PORT_B:-16682}:5680"
+      - "127.0.0.1:${CDC_HA_ADMIN_B:-16683}:5681"
+    volumes:
+      - ${CDC_HA_CONFIG_DIR}/b.toml:/etc/arteria/arteria.toml:ro,z
+    networks:
+      default:
+      ha:
+        ipv4_address: ${CDC_HA_B_IP}
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5680' || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  engine:
+    image: ${CDC_HA_CDC_IMAGE}
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      kvrocks:
+        condition: service_healthy
+      arteria-a:
+        condition: service_healthy
+      arteria-b:
+        condition: service_healthy
+    networks:
+      default:
+      ha:
+    environment:
+      ARTERIA_CDC_SOURCE_ID: "${CDC_HA_SOURCE_ID:-ha-engine}"
+      ARTERIA_CDC_SOURCE_KIND: "mongodb"
+      ARTERIA_CDC_SOURCE_URL: "mongodb://mongo:27017/?replicaSet=rs0"
+      ARTERIA_CDC_SOURCE_MONGO_DATABASE: "cdc_test"
+      ARTERIA_CDC_SOURCE_MONGO_COLLECTION: "orders"
+      ARTERIA_CDC_ARTERIA_NODES: "${CDC_HA_A_IP}:5680,${CDC_HA_B_IP}:5680"
+      ARTERIA_CDC_ARTERIA_TOKEN: "${CDC_TOKEN:-secret}"
+      ARTERIA_CDC_KV_KIND: "resp"
+      ARTERIA_CDC_KV_ENDPOINT: "redis://kvrocks:6666"
+      ARTERIA_CDC_STATE_DIR: "/tmp/arteria-cdc-state"
+      ARTERIA_CDC_METRICS_LISTEN: ""
+      ARTERIA_CDC_LEASE_TTL_MS: "30000"
+    entrypoint: ["/usr/local/bin/arteria-cdc"]
+    command: ["run", "--config", "/etc/arteria-cdc/arteria-cdc.toml"]
+    volumes:
+      - ../../deploy/arteria-cdc.toml:/etc/arteria-cdc/arteria-cdc.toml:ro,z
+
+volumes:
+  kvrocks-data:
+
+networks:
+  ha:
+    ipam:
+      config:
+        - subnet: ${CDC_HA_NET_BASE}.0/24

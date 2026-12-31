@@ -1,7 +1,7 @@
-/// Prometheus metrics registry bootstrap using Blood `pkg/metrics`.
+/// Prometheus metrics registry and optional `/metrics` HTTP app for the live engine.
 namespace arteria.cdc.main
 
-/// Metric names used by the engine; registered by the Stage 4 runtime wiring.
+/// Metric names used by the engine; `new_registry` adds the `arteria_cdc_` prefix.
 pub const METRIC_EVENTS_PUBLISHED: str = "events_published_total"
 pub const METRIC_EVENTS_OFFLOADED: str = "events_offloaded_total"
 pub const METRIC_EVENTS_INLINE: str = "events_inline_total"
@@ -18,4 +18,136 @@ priv fn new_registry() -> metrics.Registry fails { metrics.Error } {
 /// Renders `registry` in Prometheus text exposition format.
 priv fn render_prometheus(registry: metrics.Registry) -> str {
     registry.export_prometheus()
+}
+
+/// Engine metric handles sharing one registry. Pass read-only views to runtime loops and a
+/// `.share()` view to the optional metrics HTTP app.
+pub struct EngineMetrics {
+    priv registry: metrics.Registry,
+    priv events_published: metrics.Counter,
+    priv events_inline: metrics.Counter,
+    priv events_offloaded: metrics.Counter,
+    priv bytes_uncompressed: metrics.Counter,
+    priv bytes_compressed: metrics.Counter,
+    priv blob_put_failures: metrics.Counter,
+    priv batch_commit: metrics.Histogram,
+}
+
+/// Builds the prefixed registry and registers all engine metrics.
+pub fn EngineMetrics.new() -> EngineMetrics fails { metrics.Error } {
+    let registry = new_registry()?
+    errdefer registry.close()
+    let events_published = registry.counter(METRIC_EVENTS_PUBLISHED, "CDC events confirmed by Arteria")?
+    errdefer events_published.close()
+    let events_inline = registry.counter(METRIC_EVENTS_INLINE, "CDC events published inline")?
+    errdefer events_inline.close()
+    let events_offloaded = registry.counter(METRIC_EVENTS_OFFLOADED, "CDC events published as KV refs")?
+    errdefer events_offloaded.close()
+    let bytes_uncompressed = registry.counter(METRIC_BYTES_UNCOMPRESSED, "Uncompressed canonical record bytes")?
+    errdefer bytes_uncompressed.close()
+    let bytes_compressed = registry.counter(METRIC_BYTES_COMPRESSED, "Compressed blob bytes")?
+    errdefer bytes_compressed.close()
+    let blob_put_failures = registry.counter(METRIC_BLOB_PUT_FAILURES, "KV blob/chunk put_if_absent failures")?
+    errdefer blob_put_failures.close()
+    let batch_commit = registry.histogram(
+        METRIC_COMMIT_LATENCY,
+        "Seconds from batch publish start through checkpoint CAS",
+        [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
+    )?
+    errdefer batch_commit.close()
+    EngineMetrics {
+        registry,
+        events_published,
+        events_inline,
+        events_offloaded,
+        bytes_uncompressed,
+        bytes_compressed,
+        blob_put_failures,
+        batch_commit,
+    }
+}
+
+/// Shares every metric handle for another thread/app.
+pub fn EngineMetrics.share(m: EngineMetrics) -> EngineMetrics {
+    EngineMetrics {
+        registry: metrics.Registry.share(m.registry),
+        events_published: metrics.Counter.share(m.events_published),
+        events_inline: metrics.Counter.share(m.events_inline),
+        events_offloaded: metrics.Counter.share(m.events_offloaded),
+        bytes_uncompressed: metrics.Counter.share(m.bytes_uncompressed),
+        bytes_compressed: metrics.Counter.share(m.bytes_compressed),
+        blob_put_failures: metrics.Counter.share(m.blob_put_failures),
+        batch_commit: metrics.Histogram.share(m.batch_commit),
+    }
+}
+
+/// Releases all metric handles held by this `EngineMetrics`.
+pub fn EngineMetrics.close(move m: EngineMetrics) {
+    let EngineMetrics {
+        registry,
+        events_published,
+        events_inline,
+        events_offloaded,
+        bytes_uncompressed,
+        bytes_compressed,
+        blob_put_failures,
+        batch_commit,
+    } = move m
+    events_published.close()
+    events_inline.close()
+    events_offloaded.close()
+    bytes_uncompressed.close()
+    bytes_compressed.close()
+    blob_put_failures.close()
+    batch_commit.close()
+    registry.close()
+}
+
+/// Renders all engine metrics in Prometheus text format.
+pub fn EngineMetrics.render(m: EngineMetrics) -> str {
+    render_prometheus(m.registry)
+}
+
+/// Records one confirmed published batch.
+pub fn EngineMetrics.record_publish(
+    m: EngineMetrics,
+    published: u64,
+    offloaded: u64,
+    uncompressed_bytes: u64,
+    compressed_bytes: u64,
+) {
+    let inline = if published >= offloaded { published - offloaded } else { 0 }
+    m.events_published.add(published)
+    m.events_offloaded.add(offloaded)
+    m.events_inline.add(inline)
+    m.bytes_uncompressed.add(uncompressed_bytes)
+    m.bytes_compressed.add(compressed_bytes)
+}
+
+/// Increments the KV blob/chunk put failure counter.
+pub fn EngineMetrics.record_blob_put_failure(m: EngineMetrics) {
+    m.blob_put_failures.inc()
+}
+
+/// Observes one batch publish-through-checkpoint latency in seconds.
+pub fn EngineMetrics.record_commit_seconds(m: EngineMetrics, seconds: f64) {
+    m.batch_commit.observe(seconds)
+}
+
+/// HTTP app layer serving `GET /metrics` and `GET /health` from an `EngineMetrics` registry.
+pub layer MetricsApp(move metrics_handle: EngineMetrics): http.App {
+    defer EngineMetrics.close(move metrics_handle)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/metrics", 0)?
+        b.add(.Get, "/health", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 1 {
+            return http.Response.ok("ok")
+        }
+        http.Response.text(200, metrics_handle.render())
+            .with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
+    }
 }

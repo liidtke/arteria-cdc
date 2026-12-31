@@ -19,7 +19,7 @@ priv fn map_kv_error(e: kv.Error) -> arteria.cdc.KvError {
     }
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
 }
@@ -166,6 +166,29 @@ pub fn EmbeddedKv.cas(mut s: EmbeddedKv, key: str, expected: Option<Vec<u8>>, ne
         return false
     }
     store_value(mut s, key, new_value, ttl_ms, now)?
+    true
+}
+
+/// Atomically releases a lease key only when the live value equals `owner`.
+pub fn EmbeddedKv.release_lease(mut s: EmbeddedKv, key: str, owner: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let now = now_ms()
+    let current = live_value(mut s, key, now)?
+    let .Some(value) = current else {
+        return false
+    }
+    if !std.bytes.eq(value, std.bytes.of_str(owner)) {
+        return false
+    }
+    let key_bytes = std.bytes.of_str(key)
+    let exp_bytes = expiry_key(key)
+    try {
+        s.db.delete(key_bytes.view_of())?
+        s.db.delete(exp_bytes.view_of())?
+    } catch {
+        e => fail map_kv_error(e),
+    }
     true
 }
 

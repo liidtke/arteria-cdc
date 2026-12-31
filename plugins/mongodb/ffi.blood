@@ -132,38 +132,72 @@ pub fn watch_start(
     }
 }
 
-/// Polls the next change-stream event; `None` means the stream ended cleanly.
-pub fn watch_next_json(watch: std.ffi.MutPtr<u8>) -> Option<str> needs { MongoSys } fails { arteria.cdc.SourceError } {
-    let cap: u64 = 65_536
-    let limit: u64 = 67_108_864
-    while cap <= limit {
-        let out = std.bytes.Bytes.zeroed(cap)
-        let err = std.bytes.Bytes.zeroed(512)
-        let out_len = std.ffi.CSize.from_u64(0)
-        let err_len = std.ffi.CSize.from_u64(0)
-        let rc = MongoSys.watch_next(
+/// Polls the next change-stream event into a caller-owned reusable scratch buffer; `None` means
+/// no event arrived / the stream ended cleanly.
+pub fn watch_next_json_into(
+    watch: std.ffi.MutPtr<u8>,
+    mut scratch: std.bytes.Bytes,
+) -> Option<str> needs { MongoSys } fails { arteria.cdc.SourceError } {
+    let cap_limit: u64 = 67_108_864
+    if scratch.len() == 0 {
+        scratch = std.bytes.Bytes.zeroed(65_536)
+    }
+    let err = std.bytes.Bytes.zeroed(512)
+    let cap = scratch.len()
+    if cap > cap_limit {
+        fail arteria.cdc.SourceError.Io("MongoDB event exceeded 64 MiB buffer limit")
+    }
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = MongoSys.watch_next(
+        watch,
+        mut scratch.slice_mut(0, cap),
+        mut out_len,
+        mut err.slice_mut(0, 512),
+        mut err_len,
+    )
+    let got = out_len.to_u64()
+    if rc == 0 {
+        let n = std.num.min(got, cap)
+        match try std.bytes.to_str(scratch.view_of()[0..n]) {
+            .Ok(text) => return Option.Some(text),
+            .Err(_) => fail arteria.cdc.SourceError.Protocol("MongoDB event is not UTF-8"),
+        }
+    }
+    if rc == 2 { return Option<str>.None }
+    if rc == 3 {
+        let next_cap = std.num.max(cap * 2, got + 1)
+        if next_cap > cap_limit {
+            fail arteria.cdc.SourceError.Io("MongoDB event exceeded 64 MiB buffer limit")
+        }
+        scratch = std.bytes.Bytes.zeroed(next_cap)
+        let next_out_len = std.ffi.CSize.from_u64(0)
+        let next_err_len = std.ffi.CSize.from_u64(0)
+        let rc2 = MongoSys.watch_next(
             watch,
-            mut out.slice_mut(0, cap),
-            mut out_len,
+            mut scratch.slice_mut(0, next_cap),
+            mut next_out_len,
             mut err.slice_mut(0, 512),
-            mut err_len,
+            mut next_err_len,
         )
-        let got = out_len.to_u64()
-        if rc == 0 {
-            let n = std.num.min(got, cap)
-            match try std.bytes.to_str(out.view_of()[0..n]) {
+        let got2 = next_out_len.to_u64()
+        if rc2 == 0 {
+            let n = std.num.min(got2, next_cap)
+            match try std.bytes.to_str(scratch.view_of()[0..n]) {
                 .Ok(text) => return Option.Some(text),
                 .Err(_) => fail arteria.cdc.SourceError.Protocol("MongoDB event is not UTF-8"),
             }
         }
-        if rc == 2 { return Option<str>.None }
-        if rc == 3 {
-            cap = std.num.max(cap * 2, got + 1)
-            continue
-        }
-        fail parse_error_text(err_text(err.view_of(), err_len.to_u64()))
+        if rc2 == 2 { return Option<str>.None }
+        fail parse_error_text(err_text(err.view_of(), next_err_len.to_u64()))
     }
-    fail arteria.cdc.SourceError.Io("MongoDB event exceeded 64 MiB buffer limit")
+    fail parse_error_text(err_text(err.view_of(), err_len.to_u64()))
+}
+
+/// Compatibility wrapper for callers without a reusable scratch buffer.
+pub fn watch_next_json(watch: std.ffi.MutPtr<u8>) -> Option<str> needs { MongoSys } fails { arteria.cdc.SourceError } {
+    let scratch = std.bytes.Bytes.zeroed(65_536)
+    watch_next_json_into(watch, mut scratch)?
 }
 
 /// Destroys a change stream watch.

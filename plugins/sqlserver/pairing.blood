@@ -8,6 +8,18 @@ pub struct TableLayout {
     pub table: str
     pub capture_instance: str
     pub columns: Vec<arteria.cdc.ColumnSchema>
+    /// Resolved column types aligned with `columns` (empty means lazily resolve per cell).
+    pub column_types: Vec<ColumnType> = []
+}
+
+/// Returns the resolved type for column `index`, falling back to on-demand resolution for
+/// hand-built test layouts.
+pub fn TableLayout.type_at(layout: TableLayout, index: u64) -> ColumnType {
+    if layout.column_types.len() == layout.columns.len() {
+        layout.column_types[index]
+    } else {
+        sql_column_type(layout.columns[index].type_name)
+    }
 }
 
 /// One row from `cdc.<capture_instance>_CT` with normalized position and typed values.
@@ -26,6 +38,58 @@ pub struct PairOutput {
     pub pending: Option<CtRow>
     pub last_cursor: Option<CtCursor>
     pub last_completed: Option<arteria.cdc.Position>
+}
+
+/// Approximate encoded byte size of one model value for poll `max_bytes` budgeting.
+pub fn approx_value_bytes(v: arteria.cdc.Value) -> u64 {
+    match v {
+        .Null => 1,
+        .Bool(_) => 1,
+        .Int(_) | .UInt(_) => 8,
+        .Decimal(s) | .Timestamp(s) | .Uuid(s) | .ObjectId(s) | .Text(s) | .Document(s) => s.len(),
+        .Bytes(hex) => hex.len() / 2,
+        .ToastUnchanged => 0,
+    }
+}
+
+/// Approximate byte size of one CT row (metadata overhead plus typed cell payloads).
+pub fn approx_ct_row_bytes(row: CtRow) -> u64 {
+    let total: u64 = 64 + row.start_lsn.len() + row.seqval.len() + 1
+    for i in 0..row.values.len() {
+        total += approx_value_bytes(row.values[i])
+    }
+    total
+}
+
+priv fn starts_before_pair(rows: [CtRow], i: u64) -> bool {
+    if i + 1 >= rows.len() { return false }
+    if rows[i].operation != 3 || rows[i + 1].operation != 4 { return false }
+    rows[i].start_lsn == rows[i + 1].start_lsn && rows[i].seqval == rows[i + 1].seqval
+}
+
+/// Keeps a prefix of CT rows within `max_bytes` without ever splitting a `(3, 4)` update pair.
+/// Always retains at least the first row-group so a single oversized record still makes progress.
+pub fn fit_ct_rows_bytes(move rows: Vec<CtRow>, max_bytes: u64) -> Vec<CtRow> {
+    let total: u64 = 0
+    let i: u64 = 0
+    let keep: u64 = 0
+    while i < rows.len() {
+        let group_n: u64 = if starts_before_pair(rows.view_of(), i) { 2 } else { 1 }
+        let group_bytes: u64 = 0
+        for j in i..i + group_n {
+            group_bytes += approx_ct_row_bytes(rows[j])
+        }
+        if keep == 0 || total + group_bytes <= max_bytes {
+            total += group_bytes
+            keep = i + group_n
+            i += group_n
+            if total >= max_bytes { break }
+        } else {
+            break
+        }
+    }
+    rows.truncate(keep)
+    rows
 }
 
 /// Validates a layout (non-empty identifiers and at least one primary-key column).
@@ -78,21 +142,21 @@ priv fn pos(lsn: str, seqval: str) -> arteria.cdc.Position {
 priv fn make_record(
     layout: TableLayout,
     op: arteria.cdc.Op,
-    key: str,
+    move key: str,
     lsn: str,
     seqval: str,
-    before: Option<Vec<arteria.cdc.Value>>,
-    after: Option<Vec<arteria.cdc.Value>>,
+    move before: Option<Vec<arteria.cdc.Value>>,
+    move after: Option<Vec<arteria.cdc.Value>>,
 ) -> arteria.cdc.ChangeRecord {
     arteria.cdc.ChangeRecord {
         source: layout.source.clone(),
         table: layout.table.clone(),
         op,
-        key: key.clone(),
+        key,
         position: pos(lsn, seqval),
         schema: schema_for(layout),
-        before: before.clone(),
-        after: after.clone(),
+        before,
+        after,
         ts_ms: 0,
     }
 }
@@ -103,11 +167,11 @@ priv fn make_record(
 pub fn pair_ct_rows(
     layout: TableLayout,
     move rows: Vec<CtRow>,
-    pending: Option<CtRow>,
+    move pending: Option<CtRow>,
 ) -> PairOutput fails { arteria.cdc.SourceError } {
     TableLayout.validate(layout)?
     let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(rows.len())
-    let mut_pending: Option<CtRow> = pending.clone()
+    let mut_pending: Option<CtRow> = pending
     let last_cursor: Option<CtCursor> = .None
     let last_completed: Option<arteria.cdc.Position> = .None
 
@@ -125,7 +189,9 @@ pub fn pair_ct_rows(
                 fail arteria.cdc.SourceError.Protocol("update before-image is not followed by its after-image")
             }
             let key = layout.key_for(row.values)?
-            let record = make_record(layout, .Update, key, lsn, seqval, .Some(before.values), .Some(row.values))
+            let before_values: Option<Vec<arteria.cdc.Value>> = .Some(before.values)
+            let after_values: Option<Vec<arteria.cdc.Value>> = .Some(row.values)
+            let record = make_record(layout, .Update, move key, lsn, seqval, move before_values, move after_values)
             let at = record.position.clone()
             records.push(record)
             last_cursor = .Some(cur)
@@ -137,14 +203,16 @@ pub fn pair_ct_rows(
             fail arteria.cdc.SourceError.Protocol("update after-image without preceding before-image")
         } else if row.operation == 2 {
             let key = layout.key_for(row.values)?
-            let record = make_record(layout, .Create, key, lsn, seqval, .None, .Some(row.values))
+            let after_values: Option<Vec<arteria.cdc.Value>> = .Some(row.values)
+            let record = make_record(layout, .Create, move key, lsn, seqval, .None, move after_values)
             let at = record.position.clone()
             records.push(record)
             last_cursor = .Some(cur)
             last_completed = .Some(at)
         } else if row.operation == 1 {
             let key = layout.key_for(row.values)?
-            let record = make_record(layout, .Delete, key, lsn, seqval, .Some(row.values), .None)
+            let before_values: Option<Vec<arteria.cdc.Value>> = .Some(row.values)
+            let record = make_record(layout, .Delete, move key, lsn, seqval, move before_values, .None)
             let at = record.position.clone()
             records.push(record)
             last_cursor = .Some(cur)

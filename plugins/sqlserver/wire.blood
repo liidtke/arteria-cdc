@@ -2,6 +2,19 @@
 namespace arteria.cdc.sqlserver
 
 
+/// Resolved SQL Server column type used for allocation-free per-cell value dispatch.
+@derive(Copy, Eq, Show)
+pub enum ColumnType {
+    Bit
+    Int
+    Decimal
+    Timestamp
+    Uuid
+    Bytes
+    Document
+    Text
+}
+
 /// One decoded ODBC result set. Cell `None` means SQL NULL; text is already hex for binary columns.
 pub struct ResultSet {
     pub columns: Vec<str>
@@ -73,10 +86,12 @@ priv fn text_of(bytes: [u8]) -> str fails { arteria.cdc.SourceError } {
 }
 
 priv fn starts_with_ci(s: str, prefix: str) -> bool {
-    if s.len() < prefix.len() { return false }
-    for i in 0..prefix.len() {
-        let a = s.byte(i)
-        let b = prefix.byte(i)
+    let bs: [u8] = s
+    let pb: [u8] = prefix
+    if bs.len < pb.len { return false }
+    for i in 0..pb.len {
+        let a = bs[i]
+        let b = pb[i]
         let al: u8 = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
         let bl: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
         if al != bl { return false }
@@ -84,54 +99,77 @@ priv fn starts_with_ci(s: str, prefix: str) -> bool {
     true
 }
 
-/// Parses a text cell into a model arteria.cdc.Value according to the SQL Server type name.
-pub fn parse_value(type_name: str, cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
+/// Resolves a SQL Server type name once (case-insensitive prefix match).
+pub fn sql_column_type(type_name: str) -> ColumnType {
+    let t = type_name.trim()
+    if t.is_empty() {
+        return ColumnType.Text
+    }
+    if starts_with_ci(t, "bit") {
+        return ColumnType.Bit
+    }
+    if starts_with_ci(t, "bigint") || starts_with_ci(t, "int") || starts_with_ci(t, "smallint") || starts_with_ci(t, "tinyint") {
+        return ColumnType.Int
+    }
+    if starts_with_ci(t, "decimal") || starts_with_ci(t, "numeric") || starts_with_ci(t, "money") || starts_with_ci(t, "smallmoney") {
+        return ColumnType.Decimal
+    }
+    if starts_with_ci(t, "datetime") || starts_with_ci(t, "smalldatetime") || starts_with_ci(t, "date") || starts_with_ci(t, "time") {
+        return ColumnType.Timestamp
+    }
+    if starts_with_ci(t, "uniqueidentifier") {
+        return ColumnType.Uuid
+    }
+    if starts_with_ci(t, "binary") || starts_with_ci(t, "varbinary") || starts_with_ci(t, "image") || starts_with_ci(t, "rowversion") || starts_with_ci(t, "timestamp") {
+        return ColumnType.Bytes
+    }
+    if starts_with_ci(t, "xml") || starts_with_ci(t, "json") {
+        return ColumnType.Document
+    }
+    if starts_with_ci(t, "char") || starts_with_ci(t, "varchar") || starts_with_ci(t, "nchar") || starts_with_ci(t, "nvarchar") || starts_with_ci(t, "text") || starts_with_ci(t, "ntext") || starts_with_ci(t, "sysname") {
+        return ColumnType.Text
+    }
+    ColumnType.Text
+}
+
+/// Parses a text cell into a model arteria.cdc.Value using a pre-resolved column type.
+pub fn parse_value_as(column_type: ColumnType, cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
     let .Some(view) = cell else {
         return arteria.cdc.Value.Null
     }
     let raw: str = view.clone()
-    let t = type_name.trim()
-    if t.is_empty() {
-        return arteria.cdc.Value.Text(raw)
+    match column_type {
+        .Bit => {
+            let v = if raw == "1" || raw == "true" || raw == "TRUE" { true } else if raw == "0" || raw == "false" || raw == "FALSE" { false } else { fail arteria.cdc.SourceError.Protocol("invalid bit cell") }
+            arteria.cdc.Value.Bool(v)
+        },
+        .Int => {
+            let n: i64 = try { std.num.parse_i64(raw.trim())? } catch {
+                std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid integer cell"),
+                std.Overflow {} => fail arteria.cdc.SourceError.Protocol("integer cell overflow"),
+            }
+            arteria.cdc.Value.Int(n)
+        },
+        .Decimal => arteria.cdc.Value.Decimal(raw),
+        .Timestamp => arteria.cdc.Value.Timestamp(raw),
+        .Uuid => arteria.cdc.Value.Uuid(raw),
+        .Bytes => arteria.cdc.Value.Bytes(normalize_hex(raw)),
+        .Document => arteria.cdc.Value.Document(raw),
+        .Text => arteria.cdc.Value.Text(raw),
     }
-    if starts_with_ci(t, "bit") {
-        let v = if raw == "1" || raw == "true" || raw == "TRUE" { true } else if raw == "0" || raw == "false" || raw == "FALSE" { false } else { fail arteria.cdc.SourceError.Protocol("invalid bit cell") }
-        return arteria.cdc.Value.Bool(v)
-    }
-    if starts_with_ci(t, "bigint") || starts_with_ci(t, "int") || starts_with_ci(t, "smallint") || starts_with_ci(t, "tinyint") {
-        let n: i64 = try { std.num.parse_i64(raw.trim())? } catch {
-            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid integer cell"),
-            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("integer cell overflow"),
-        }
-        return arteria.cdc.Value.Int(n)
-    }
-    if starts_with_ci(t, "decimal") || starts_with_ci(t, "numeric") || starts_with_ci(t, "money") || starts_with_ci(t, "smallmoney") {
-        return arteria.cdc.Value.Decimal(raw)
-    }
-    if starts_with_ci(t, "datetime") || starts_with_ci(t, "smalldatetime") || starts_with_ci(t, "date") || starts_with_ci(t, "time") {
-        return arteria.cdc.Value.Timestamp(raw)
-    }
-    if starts_with_ci(t, "uniqueidentifier") {
-        return arteria.cdc.Value.Uuid(raw)
-    }
-    if starts_with_ci(t, "binary") || starts_with_ci(t, "varbinary") || starts_with_ci(t, "image") || starts_with_ci(t, "rowversion") || starts_with_ci(t, "timestamp") {
-        return arteria.cdc.Value.Bytes(normalize_hex(raw))
-    }
-    if starts_with_ci(t, "xml") || starts_with_ci(t, "json") {
-        return arteria.cdc.Value.Document(raw)
-    }
-    if starts_with_ci(t, "char") || starts_with_ci(t, "varchar") || starts_with_ci(t, "nchar") || starts_with_ci(t, "nvarchar") || starts_with_ci(t, "text") || starts_with_ci(t, "ntext") || starts_with_ci(t, "sysname") {
-        return arteria.cdc.Value.Text(raw)
-    }
-    arteria.cdc.Value.Text(raw)
+}
+
+/// Parses a text cell into a model arteria.cdc.Value according to the SQL Server type name.
+pub fn parse_value(type_name: str, cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
+    parse_value_as(sql_column_type(type_name), cell)?
 }
 
 priv fn normalize_hex(raw: str) -> str {
     let t = raw.trim()
     let body: view str = if t.starts_with("0x") || t.starts_with("0X") { t[2..] } else { t }
-    let out = std.bytes.Bytes.new()
-    for i in 0..body.len() {
-        let b = body.byte(i)
+    let bs: [u8] = body
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
         let c: u8 = if b >= 'A' && b <= 'F' { b + 32 } else { b }
         out.push_byte(c)
     }

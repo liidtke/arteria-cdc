@@ -3,9 +3,9 @@ namespace arteria.cdc.sqlserver
 
 /// Returns whether `name` is a safe unquoted SQL identifier (`[A-Za-z0-9_]+`).
 pub fn validate_identifier(name: str) -> bool {
-    if name.len() == 0 { return false }
-    for i in 0..name.len() {
-        let b = name.byte(i)
+    let bs: [u8] = name
+    if bs.len == 0 { return false }
+    for b in bs {
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
         if !ok { return false }
     }
@@ -17,10 +17,10 @@ pub fn quote_identifier(name: str) -> str fails { arteria.cdc.SourceError } {
     if !validate_identifier(name) {
         fail arteria.cdc.SourceError.Unsupported("unsafe SQL Server identifier")
     }
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2)
     out.push_byte('[')
-    for i in 0..name.len() {
-        let b = name.byte(i)
+    let bs: [u8] = name
+    for b in bs {
         if b == ']' { out.push_str("]]") } else { out.push_byte(b) }
     }
     out.push_byte(']')
@@ -64,7 +64,7 @@ pub fn capture_columns_sql(capture_instance: str) -> str fails { arteria.cdc.Sou
     if !validate_identifier(capture_instance) {
         fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
     }
-    "SELECT c.name, t.name FROM sys.columns AS c JOIN sys.types AS t ON c.user_type_id = t.user_type_id WHERE c.object_id = OBJECT_ID(N'cdc.${capture_instance}_CT') AND LEFT(c.name, 3) <> N'__$$$' ORDER BY c.column_id"
+    "SELECT c.name, t.name FROM sys.columns AS c JOIN sys.types AS t ON c.user_type_id = t.user_type_id WHERE c.object_id = OBJECT_ID(N'cdc.${capture_instance}_CT') AND LEFT(c.name, 3) <> N'__$' ORDER BY c.column_id"
 }
 
 /// Lists source-table primary key columns in key order.
@@ -124,21 +124,25 @@ pub fn poll_changes_sql(
     out.push(from_lsn)
     out.push(" AND __$$seqval > 0x")
     out.push(from_seq)
-    out.push(") OR (__$$start_lsn = 0x")
-    out.push(from_lsn)
-    out.push(" AND __$$seqval = 0x")
-    out.push(from_seq)
-    out.push(" AND __$$operation > ")
-    out.push_u64(from.operation.to_u64())
-    out.push(")) ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    out.push(")")
+    if from.operation > 0 {
+        out.push(" OR (__$$start_lsn = 0x")
+        out.push(from_lsn)
+        out.push(" AND __$$seqval = 0x")
+        out.push(from_seq)
+        out.push(" AND __$$operation > ")
+        out.push_u64(from.operation.to_u64())
+        out.push(")")
+    }
+    out.push(") ORDER BY __$$start_lsn, __$$seqval, __$$operation")
     out
 }
 
 priv fn quote_string(s: str) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(s.len() + 3)
     out.push_str("N'")
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bs: [u8] = s
+    for b in bs {
         if b == '\'' { out.push_str("''") } else { out.push_byte(b) }
     }
     out.push_byte('\'')
@@ -146,9 +150,9 @@ priv fn quote_string(s: str) -> str {
 }
 
 priv fn valid_decimal_text(s: str) -> bool {
-    if s.len() == 0 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bs: [u8] = s
+    if bs.len == 0 { return false }
+    for b in bs {
         let ok = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == 'e' || b == 'E'
         if !ok { return false }
     }
@@ -156,9 +160,9 @@ priv fn valid_decimal_text(s: str) -> bool {
 }
 
 priv fn valid_hex_text(s: str) -> bool {
-    if s.len() == 0 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let bs: [u8] = s
+    if bs.len == 0 { return false }
+    for b in bs {
         let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
         if !ok { return false }
     }

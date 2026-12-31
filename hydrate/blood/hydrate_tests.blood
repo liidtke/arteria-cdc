@@ -242,3 +242,62 @@ test "url splitting and chunk key helpers match the wire contract" {
     assert keys[0] == "cdc:v1:blob:s:e"
     assert keys[3] == "cdc:v1:blob:s:e:2"
 }
+
+priv fn allow_orders_only(e: arteria.cdc.Envelope) -> bool {
+    e.table == "orders"
+}
+
+test "consume_batch coalesces mixes inline/ref/chunked while filtering and classifying" {
+    let rec = sample_record()
+    let inline_env_value = inline_env(rec)?
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root1 = arteria.cdc.blob_key("siscred", "00000000000000000000000000000011")
+    let ref_env = arteria.cdc.Envelope.offload(rec, root1, encoded)
+
+    let big = big_record()
+    let big_json = arteria.cdc.encode_record(big)
+    let chunked = arteria.cdc.encode_blob_chunked(big_json, 16)?
+    assert chunked.chunks.len() > 1
+    let root2 = arteria.cdc.blob_key("siscred", "00000000000000000000000000000012")
+    let chunk_env = arteria.cdc.Envelope.offload(big, root2, chunked)
+
+    let other = sample_record()
+    other.table = "ignored"
+    let skipped_env = inline_env(other)?
+
+    let all_entries: Vec<(str, Vec<u8>)> = [
+        (root1.clone(), encoded.bytes.clone()),
+        (root2.clone(), chunked.bytes.clone()),
+    ]
+    for i in 0..chunked.chunks.len() {
+        all_entries.push((arteria.cdc.chunk_key(root2, i.to_u16()), chunked.chunks[i].clone()))
+    }
+
+    let bodies: [str] = [
+        arteria.cdc.Envelope.encode(inline_env_value),
+        arteria.cdc.Envelope.encode(ref_env),
+        arteria.cdc.Envelope.encode(chunk_env),
+        "{not json",
+        arteria.cdc.Envelope.encode(skipped_env),
+    ]
+    provide { MGetOnly(all_entries) } {
+        let outcomes = CdcConsumer.new().consume_batch(bodies, allow_orders_only, handler_ok)
+        assert outcomes.len() == 5
+        assert outcomes[0] == ConsumerOutcome.Ack
+        assert outcomes[1] == ConsumerOutcome.Ack
+        assert outcomes[2] == ConsumerOutcome.Ack
+        assert outcomes[3] is .DeadLetter(_)
+        assert outcomes[4] == ConsumerOutcome.SkippedAck
+    }
+}
+
+test "consume_batch makes zero KV calls for inline-only bodies" {
+    let body = arteria.cdc.Envelope.encode(inline_env(sample_record())?)
+    provide { MGetOnly(Vec.new<(str, Vec<u8>)>()) } {
+        let outcomes = CdcConsumer.new().consume_batch([body.clone(), body], allow_orders_only, handler_ok)
+        assert outcomes.len() == 2
+        assert outcomes[0] == ConsumerOutcome.Ack
+        assert outcomes[1] == ConsumerOutcome.Ack
+    }
+}

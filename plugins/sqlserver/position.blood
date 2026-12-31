@@ -21,8 +21,9 @@ pub fn normalize_lsn(raw: str) -> str fails { arteria.cdc.SourceError } {
         fail arteria.cdc.SourceError.Protocol("invalid LSN hex length")
     }
     let out = std.bytes.Bytes.new()
-    for i in 0..body.len() {
-        let b = body.byte(i)
+    let bs: [u8] = body
+    for i in 0..bs.len {
+        let b = bs[i]
         let n = hex_nibble(b)
         if n == 255 {
             fail arteria.cdc.SourceError.Protocol("invalid LSN hex digit")
@@ -46,23 +47,26 @@ pub fn normalize_seqval(raw: str) -> str fails { arteria.cdc.SourceError } {
 
 /// Lexicographic comparison of two normalized 20-character LSNs (numeric order).
 pub fn compare_lsn(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
     let i: u64 = 0
-    while i < a.len() && i < b.len() {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb { return .Less }
-        if ab > bb { return .Greater }
+    while i < ab.len && i < bb.len {
+        let x = ab[i]
+        let y = bb[i]
+        if x < y { return .Less }
+        if x > y { return .Greater }
         i += 1
     }
-    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
 }
 
 /// True when `normalized` is the zero LSN.
 pub fn is_zero_lsn(normalized: str) -> bool {
-    for i in 0..normalized.len() {
-        if normalized.byte(i) != '0' { return false }
+    let bs: [u8] = normalized
+    for b in bs {
+        if b != '0' { return false }
     }
-    normalized.len() > 0
+    bs.len > 0
 }
 
 /// True when `checkpoint >= min`.

@@ -3,8 +3,23 @@
 /// `DELETE /blob/<key>`. Keys are one path segment (the CDC key alphabet has no raw `/`).
 namespace arteria.cdc.kv
 
+priv fn open_blob_store(dir: str) -> std.sync.Mutex<EmbeddedKv> needs { std.sys.Fs } fails { arteria.cdc.KvError } {
+    let store = EmbeddedKv.open(dir)?
+    std.sync.Mutex.new<EmbeddedKv>(store)
+}
+
+priv fn close_blob_store(move store: std.sync.Mutex<EmbeddedKv>) needs { std.sys.Fs } {
+    let inner = store.into_inner()
+    EmbeddedKv.close_quiet(move inner)
+}
+
 /// HTTP app layer serving blob keys from an embedded KV directory.
-pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError } {
+    // One open directory lock for the app lifetime; concurrent requests serialize on the mutex
+    // instead of racing to open the same EmbeddedKv (which would fail with `Locked`/503).
+    let store: std.sync.Mutex<EmbeddedKv> = open_blob_store(dir)?
+    defer close_blob_store(move store)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/blob/{key}", 0)?
         b.add(.Put, "/blob/{key}", 1)?
@@ -15,26 +30,31 @@ pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let .Some(key) = req.param(0) else { return http.Response.status(400) }
         if key.len() == 0 { return http.Response.status(400) }
-        let store = match try EmbeddedKv.open(dir) {
-            .Ok(s) => s,
-            .Err(_) => return http.Response.status(503),
-        }
-        defer EmbeddedKv.close_quiet(move store)
         let route = req.route_id()
         if route == 0 {
-            match try store.get(key) {
+            let fetched: Result<Option<Vec<u8>>, arteria.cdc.KvError> = try {
+                store.with { mut s => s.get(key)? }
+            }
+            match fetched {
                 .Ok(.Some(value)) => http.Response.bytes(200, value),
                 .Ok(.None) => http.Response.status(404),
                 .Err(_) => http.Response.status(500),
             }
         } else if route == 1 {
             let body = std.slice.to_vec(req.body_bytes())
-            match try store.put_if_absent(key, body.view_of(), 0) {
-                .Ok(inserted) => if inserted { http.Response.status(201) } else { http.Response.no_content() },
+            let inserted: Result<bool, arteria.cdc.KvError> = try {
+                store.with { mut s => s.put_if_absent(key, body.view_of(), 0)? }
+            }
+            match inserted {
+                .Ok(true) => http.Response.status(201),
+                .Ok(false) => http.Response.no_content(),
                 .Err(_) => http.Response.status(500),
             }
         } else if route == 2 {
-            match try store.delete(key) {
+            let deleted: Result<bool, arteria.cdc.KvError> = try {
+                store.with { mut s => s.delete(key)? }
+            }
+            match deleted {
                 .Ok(true) => http.Response.no_content(),
                 .Ok(false) => http.Response.status(404),
                 .Err(_) => http.Response.status(500),

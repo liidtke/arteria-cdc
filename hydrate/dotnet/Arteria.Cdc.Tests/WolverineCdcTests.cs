@@ -107,6 +107,39 @@ public class WolverineCdcTests
     }
 
     [Test]
+    public async Task Redriven_delivery_topic_is_hydrated_and_dispatched_as_typed_change()
+    {
+        await using var broker = new TestBroker();
+        var store = new FakeBlobStore();
+        var (env, key, root, chunks) = BloodFixtures.RefEnvelope(chunked: true, chunkSize: 64);
+        BloodFixtures.Store(store, env, key, root, chunks);
+        var sink = new OrderRowSink();
+        using var host = BuildHost(broker, sink, store);
+        await host.StartAsync();
+        try
+        {
+            await broker.WaitAsync(
+                () => broker.Received.OfType<Subscribe>().Any(s => s.Subscription == "orders-sub"),
+                "subscription");
+            await broker.SendDeliveryAsync(BloodFixtures.Delivery(
+                System.Text.Encoding.UTF8.GetBytes(env.Json()),
+                tag: 78,
+                topic: "$redrive.orders-sub"));
+
+            var received = await sink.First.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.That(received.Source, Is.EqualTo("siscred"));
+            Assert.That(received.After!.Id, Is.EqualTo(42));
+            Assert.That(received.After.Status, Is.EqualTo("paid"));
+            await broker.WaitAsync(() => broker.Acked.Contains(78), "redrive ack");
+            Assert.That(broker.Nacked, Is.Empty);
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Test]
     public async Task Pre_filter_acks_without_kv_or_dispatch_and_missing_blob_retries_with_alert()
     {
         await using var broker = new TestBroker();
@@ -153,6 +186,32 @@ public class WolverineCdcTests
         {
             await host2.StopAsync();
         }
+    }
+
+    [Test]
+    public async Task CdcChangeJson_serializes_row_fields_with_fidelity()
+    {
+        var store = new FakeBlobStore();
+        var (inline, _, _) = BloodFixtures.InlineEnvelope();
+        var hydrator = new CdcHydrator(store);
+        var change = await hydrator.HydrateAsync(inline);
+
+        var bytes = CdcChangeJson.Serialize(change, typeof(CdcChange<OrderRow>));
+        using var doc = JsonDocument.Parse(bytes);
+        var root = doc.RootElement;
+        Assert.That(root.GetProperty("source").GetString(), Is.EqualTo("siscred"));
+        Assert.That(root.GetProperty("table").GetString(), Is.EqualTo("orders"));
+        Assert.That(root.GetProperty("op").GetString(), Is.EqualTo("u"));
+        Assert.That(root.GetProperty("after").GetProperty("id").GetInt64(), Is.EqualTo(42));
+        Assert.That(root.GetProperty("after").GetProperty("status").GetString(), Is.EqualTo("paid"));
+        Assert.That(root.GetProperty("before").GetProperty("status").GetString(), Is.EqualTo("open"));
+
+        var round = JsonSerializer.Deserialize<CdcChange<OrderRow>>(
+            bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.That(round, Is.Not.Null);
+        Assert.That(round!.After!.Id, Is.EqualTo(42));
+        Assert.That(round.After.Status, Is.EqualTo("paid"));
+        Assert.That(round.Before!.Status, Is.EqualTo("open"));
     }
 
     [Test]
