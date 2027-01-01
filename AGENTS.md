@@ -53,10 +53,26 @@ CDC engine for Arteria with hybrid inline/KV-offload payloads. Plan and stages: 
     generic client packages are published/pinned; run
     `dotnet test hydrate/dotnet/Arteria.Cdc.slnx`. Generic client tests run in
     `../arteria/client/dotnet`.
+  - Multi-table / throughput invariants (see `docs/sustained-throughput.md`):
+    - SQL `_CT` polls use `ORDER BY __$start_lsn, __$command_id, __$seqval, __$operation` (the
+      `_CT` clustered index key order; `(3,4)` pairing and cursor `WHERE` predicates unchanged)
+      and cached prepared statements (`blood_cdc_sqlserver_poll_prepared`).
+    - `RespKv.cas_many` (and `KvBackend.cas_many`) is still per-key Lua CAS inside bounded
+      `MULTI`/`EXEC` (`<=512` ops / `<=4 MiB`); callers use `cas_checkpoint_many_verified`, which
+      only treats `false` results as committed if a read-back equals target bytes, and only then
+      advances in-memory positions after `confirm_decisions`.
+    - Scheduler `Batch.source_rows` counts consumed CT rows (not paired records) so refunds match
+      CT-row grants; scheduler refund arithmetic must keep using CT rows.
+    - `CodecScratch` / `prepare_batch_with_scratch` must stay byte-identical to
+      `prepare_batch` (parity tested); `MongoSource.poll_batch` never recreates a healthy watch
+      on Active/Idle cadence changes. In `sqlserver_shim.c` `fetch_cell`, `SQL_C_WCHAR` truncated
+      chunks carry 4094 data bytes + 2-byte NUL terminator (never include the terminator).
 - **Stage status:** Stages 2-5 implemented (core, SQL Server/MongoDB plugins, Resp/Embedded/S3 KV
   adapters, blobd, engine run/snapshot/status/rewind/cost, backup/rewind planner, generic
   Blood/F#/C# clients in `arteria`, optional CDC hydration adapters including the live Blood
-  hydration loop). `arteria.client` + `arteria.wire` are pinned from `arteria` commit `2049250`.
+  hydration loop). `arteria.client` + `arteria.wire` are pinned from `arteria` commit `30fce39`
+  (`max_frame` publish frame splitting, sliding-window `publish_window`, `tls.Tls`/`TlsRoots`
+  in client `needs` rows).
   Live local Podman runs verified SQL Server 2022 CDC, MongoDB 8.2 change streams, Kvrocks,
   MinIO/S3 KV, Arteria hydration, field-for-field data fidelity, snapshot→restore→rewind→replay
   including failure variants, multi-node broker failover, live Mongo 286 injection, Blood broker

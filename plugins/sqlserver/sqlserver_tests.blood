@@ -90,6 +90,14 @@ test "lsn normalization ordering and sql literals" {
 
 test "cursor ordering and position conversion" {
     let p = arteria.cdc.Position.SqlServer { lsn: "0x1", seqval: "0x2" }
+    let p_json = std.json.encode(p)
+    let p_back: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(p_json)?
+    assert p_back == p
+    let mongo_pos = arteria.cdc.Position.MongoDb { resume_token: "", operation_time_ms: 1_700_000_000_000, operation_time_inc: 0 }
+    let mongo_json = std.json.encode(mongo_pos)
+    let mongo_back: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(mongo_json)?
+    assert mongo_back == mongo_pos
+    assert mongo_json.contains("\"resume_token\":\"\"")
     let c = CtCursor.from_position(p)?
     assert c.lsn == "00000000000000000001" && c.seqval == "00000000000000000002"
     assert c.to_position() == arteria.cdc.Position.SqlServer { lsn: "00000000000000000001", seqval: "00000000000000000002" }
@@ -115,6 +123,11 @@ test "query builders validate identifiers and render CDC queries" {
     assert min_lsn_sql("dbo_orders")?.contains("N'dbo_orders'")
     let bad_min: Result<str, arteria.cdc.SourceError> = try min_lsn_sql("x'; drop")
     assert bad_min is .Err(.Unsupported(_))
+    let time_sql = lsn_for_time_ms_sql(1_700_000_123_456)?
+    assert time_sql == "SELECT CONVERT(varchar(42), sys.fn_cdc_map_time_to_lsn('largest less than or equal', DATEADD(millisecond, 456, DATEADD(second, 1700000123, CONVERT(datetime2(3), '1970-01-01T00:00:00', 126)))), 1)"
+    assert lsn_for_time_ms_sql(0)?.contains("DATEADD(millisecond, 0, DATEADD(second, 0,")
+    let too_late: Result<str, arteria.cdc.SourceError> = try lsn_for_time_ms_sql(2_147_483_648_000)
+    assert too_late is .Err(.Unsupported(_))
     assert change_tables_sql().contains("cdc.change_tables")
     assert capture_columns_sql("dbo_orders")?.contains("OBJECT_ID(N'cdc.dbo_orders_CT')")
     assert capture_columns_sql("dbo_orders")?.contains("N'__$'")
@@ -127,7 +140,7 @@ test "query builders validate identifiers and render CDC queries" {
     assert sql.contains("[id],[tenant],[payload]")
     assert sql.contains("__$$start_lsn <= 0x00000000000000000040")
     assert sql.contains("__$$operation > 3")
-    assert sql.contains("ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    assert sql.contains("ORDER BY __$$start_lsn, __$$command_id, __$$seqval, __$$operation")
     let pair_start = CtCursor { lsn: "0x10", seqval: "0x20", operation: 0 }
     let sql_start = poll_changes_sql("dbo_orders", ["id"], pair_start, "0x40", 4)?
     assert !sql_start.contains("__$$operation >")
@@ -355,4 +368,248 @@ test "poll fetch requests the matching after-image when a batch ends on a before
     assert paired.records[0].op == .Update
     assert paired.pending is .None
     assert paired.last_completed is .Some(_)
+}
+
+test "typed snapshot literals cover temporal uuid and binary keys" {
+    let dt = sql_value_literal_typed(arteria.cdc.Value.Timestamp("2026-01-02 03:04:05.1234567"), .Timestamp, "datetime2(7)")?
+    assert dt == "CONVERT(datetime2(7), N'2026-01-02T03:04:05.1234567', 126)"
+    let date = sql_value_literal_typed(arteria.cdc.Value.Timestamp("2026-01-02T03:04:05"), .Timestamp, "date")?
+    assert date == "CONVERT(date, N'2026-01-02', 23)"
+    let tm = sql_value_literal_typed(arteria.cdc.Value.Timestamp("03:04:05.1234567"), .Timestamp, "time")?
+    assert tm == "CONVERT(time, N'03:04:05.1234567')"
+    let dto = sql_value_literal_typed(arteria.cdc.Value.Timestamp("2026-01-02 03:04:05.1234567 +00:00"), .Timestamp, "datetimeoffset")?
+    assert dto == "CONVERT(datetimeoffset, N'2026-01-02T03:04:05.1234567+00:00')"
+    let uid = sql_value_literal_typed(arteria.cdc.Value.Uuid("0f8fad5b-d9cb-469f-a165-70867728950e"), .Uuid, "uniqueidentifier")?
+    assert uid == "CONVERT(uniqueidentifier, N'0f8fad5b-d9cb-469f-a165-70867728950e')"
+    let vb = sql_value_literal_typed(arteria.cdc.Value.Bytes("0aff"), .Bytes, "varbinary(16)")?
+    assert vb == "CONVERT(varbinary(16), 0x0aff)"
+    let rv = sql_value_literal_typed(arteria.cdc.Value.Bytes("0000000000000001"), .Bytes, "rowversion")?
+    assert rv == "CONVERT(binary(8), 0x0000000000000001)"
+    let tsv = sql_value_literal_typed(arteria.cdc.Value.Bytes("0000000000000001"), .Bytes, "timestamp")?
+    assert tsv == "CONVERT(binary(8), 0x0000000000000001)"
+    assert sql_value_literal_typed(arteria.cdc.Value.Text("O'Brien"), .Text, "nvarchar(32)")? == "N'O''Brien'"
+    assert sql_value_literal_typed(arteria.cdc.Value.Int(-7), .Int, "int")? == "-7"
+    assert sql_value_literal_typed(arteria.cdc.Value.Decimal("12.3400"), .Decimal, "decimal(18,4)")? == "12.3400"
+    assert sql_value_literal(arteria.cdc.Value.Timestamp("2026-01-02T03:04:05"))? == "CONVERT(datetime2(7), N'2026-01-02T03:04:05', 126)"
+
+    let bad_type: Result<str, arteria.cdc.SourceError> = try sql_value_literal_typed(arteria.cdc.Value.Timestamp("2026-01-02"), .Timestamp, "datetime2); DROP TABLE x;--")
+    assert bad_type is .Err(.Unsupported(_))
+    let bad_ts: Result<str, arteria.cdc.SourceError> = try sql_value_literal_typed(arteria.cdc.Value.Timestamp("2026-01-02'; DROP"), .Timestamp, "datetime2")
+    assert bad_ts is .Err(.Protocol(_))
+    let bad_uid: Result<str, arteria.cdc.SourceError> = try sql_value_literal_typed(arteria.cdc.Value.Uuid("not-a-uuid'"), .Uuid, "uniqueidentifier")
+    assert bad_uid is .Err(.Protocol(_))
+    let bad_hex: Result<str, arteria.cdc.SourceError> = try sql_value_literal_typed(arteria.cdc.Value.Bytes("zz"), .Bytes, "varbinary(16)")
+    assert bad_hex is .Err(.Protocol(_))
+
+    let sql = snapshot_page_sql_typed(
+        "dbo.orders",
+        ["id", "created"],
+        ["id", "created"],
+        [.Int, .Timestamp],
+        ["int", "datetime2(7)"],
+        [arteria.cdc.Value.Int(10), arteria.cdc.Value.Timestamp("2026-01-02 03:04:05")],
+        50,
+    )?
+    assert sql.contains("CONVERT(datetime2(7), N'2026-01-02T03:04:05', 126)")
+    assert sql.contains("([id] = 10 AND [created] > CONVERT(datetime2(7)")
+    let bad_width: Result<str, arteria.cdc.SourceError> = try snapshot_page_sql_typed("dbo.orders", ["id"], ["id"], [.Int], [], [arteria.cdc.Value.Int(1)], 5)
+    assert bad_width is .Err(.Protocol(_))
+}
+
+test "poll resume keeps from authoritative and re-emits uncommitted rows" {
+    let base = CtCursor { lsn: "00000000000000000001", seqval: "00000000000000000001", operation: 0 }
+    let r0 = poll_resume(base, .None, .None)
+    assert !r0.resume_pending && r0.cursor == base
+
+    let before = test_row("00000000000000000002", "00000000000000000001", 3, 1, "a", "01")
+    let r1 = poll_resume(base, .Some(before.clone()), .Some(base.clone()))
+    assert r1.resume_pending
+    assert r1.cursor.lsn == before.start_lsn && r1.cursor.seqval == before.seqval && r1.cursor.operation == 3
+
+    let older = CtCursor { lsn: "00000000000000000000", seqval: "00000000000000000000", operation: 0 }
+    let r2 = poll_resume(older, .Some(before), .Some(base))
+    assert !r2.resume_pending && r2.cursor == older
+}
+
+test "oversized scratch buffers shrink back to the baseline" {
+    let big = std.bytes.Bytes.zeroed(200_000)
+    shrink_scratch(mut big)
+    assert big.len() == SCRATCH_BASELINE_BYTES
+    let small = std.bytes.Bytes.zeroed(1024)
+    shrink_scratch(mut small)
+    assert small.len() == 1024
+}
+
+test "batched capture metadata query, parsing and max_lsn mapping" {
+    let sql = change_tables_metadata_sql()
+    assert sql.contains("cdc.change_tables")
+    assert sql.contains("sys.fn_cdc_get_min_lsn(ct.capture_instance)")
+    assert sql.contains("AS min_lsn")
+    assert sql.contains("ORDER BY ct.start_lsn, ct.capture_instance")
+
+    let rs = decode_result(encode_result_for_test(["capture_instance", "start_lsn", "source_table", "min_lsn"], [
+        [.Some("dbo_orders"), .Some("0x00000000000000000010"), .Some("dbo.orders"), .Some("0x00000000000000000005")],
+        [.Some("dbo_items"), .Some("0x00000000000000000020"), .Some("dbo.items"), .None],
+    ]))?
+    let meta = parse_capture_metadata(rs)?
+    assert meta.len() == 2
+    assert meta[0].name == "dbo_orders"
+    assert meta[0].start_lsn == "00000000000000000010"
+    assert meta[0].min_lsn == .Some("00000000000000000005")
+    assert meta[1].min_lsn is .None
+
+    let max_rs = decode_result(encode_result_for_test(["max_lsn"], [[.Some("0x0000000000000000000A")]]))?
+    assert max_lsn_from_result(max_rs)? == .Some("0000000000000000000a")
+    let null_rs = decode_result(encode_result_for_test(["max_lsn"], [[.None]]))?
+    assert max_lsn_from_result(null_rs)? is .None
+    let bad_rs = decode_result(encode_result_for_test(["max_lsn"], [[.Some("0xzz")]]))?
+    let bad = try max_lsn_from_result(bad_rs)
+    assert bad is .Err(.Protocol(_))
+    let short_rs = decode_result(encode_result_for_test(["a", "b", "c"], [[.Some("x"), .Some("y"), .Some("z")]]))?
+    let short: Result<Vec<CaptureMetadata>, arteria.cdc.SourceError> = try parse_capture_metadata(short_rs)
+    assert short is .Err(.Protocol(_))
+}
+
+test "batched rotation detection across tables and retention floors" {
+    let tables = [
+        TableDescriptor { table: "dbo.orders", capture_instance: "dbo_orders" },
+        TableDescriptor { table: "dbo.items", capture_instance: "dbo_items" },
+        TableDescriptor { table: "dbo.audit", capture_instance: "dbo_audit" },
+        TableDescriptor { table: "dbo.gone", capture_instance: "dbo_gone" },
+    ]
+    let meta = [
+        CaptureMetadata { name: "dbo_orders", source_table: "dbo.orders", start_lsn: "00000000000000000010", min_lsn: .Some("00000000000000000005") },
+        CaptureMetadata { name: "dbo_orders_v2", source_table: "dbo.orders", start_lsn: "00000000000000000030", min_lsn: .Some("00000000000000000020") },
+        CaptureMetadata { name: "dbo_items_v2", source_table: "dbo.items", start_lsn: "00000000000000000020", min_lsn: .Some("00000000000000000008") },
+        CaptureMetadata { name: "dbo_audit", source_table: "dbo.audit", start_lsn: "00000000000000000010", min_lsn: .None },
+    ]
+    let statuses = detect_table_captures(tables, meta)
+    assert statuses.len() == 4
+    assert statuses[0].event == CaptureEvent.PendingRotation { active: "dbo_orders", newer: "dbo_orders_v2" }
+    assert statuses[0].selected_instance == .Some("dbo_orders")
+    assert statuses[0].min_lsn == .Some("00000000000000000005")
+    assert statuses[1].event == CaptureEvent.Rotated { from: "dbo_items", to: "dbo_items_v2" }
+    assert statuses[1].selected_instance == .Some("dbo_items_v2")
+    assert statuses[1].min_lsn == .Some("00000000000000000008")
+    assert statuses[2].event == CaptureEvent.Active
+    assert statuses[2].selected_instance == .Some("dbo_audit")
+    assert statuses[2].min_lsn is .None
+    assert statuses[3].event == CaptureEvent.Missing
+    assert statuses[3].selected_instance is .None && statuses[3].min_lsn is .None
+}
+
+test "multi config validation rejects empty and duplicate descriptors" {
+    let ok = MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [
+            TableDescriptor { table: "dbo.orders", capture_instance: "dbo_orders" },
+            TableDescriptor { table: "dbo.items", capture_instance: "dbo_items" },
+        ],
+    }
+    assert ok.metadata_refresh_cycles == 1
+    MultiConfig.validate(ok)?
+    let empty: Result<(), arteria.cdc.SourceError> = try MultiConfig.validate(MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [],
+    })
+    assert empty is .Err(.Unsupported(_))
+    let dup_table: Result<(), arteria.cdc.SourceError> = try MultiConfig.validate(MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [
+            TableDescriptor { table: "dbo.orders", capture_instance: "dbo_orders" },
+            TableDescriptor { table: "dbo.ORDERS", capture_instance: "dbo_orders_v2" },
+        ],
+    })
+    assert dup_table is .Err(.Unsupported(_))
+    let dup_instance: Result<(), arteria.cdc.SourceError> = try MultiConfig.validate(MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [
+            TableDescriptor { table: "dbo.orders", capture_instance: "dbo_orders" },
+            TableDescriptor { table: "dbo.items", capture_instance: "dbo_orders" },
+        ],
+    })
+    assert dup_instance is .Err(.Unsupported(_))
+    let bad_instance: Result<(), arteria.cdc.SourceError> = try MultiConfig.validate(MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [TableDescriptor { table: "dbo.orders", capture_instance: "x'; drop" }],
+    })
+    assert bad_instance is .Err(.Unsupported(_))
+    let bad_table: Result<(), arteria.cdc.SourceError> = try MultiConfig.validate(MultiConfig {
+        connection_string: "DSN=test",
+        source_id: "siscred",
+        tables: [TableDescriptor { table: "dbo..orders", capture_instance: "dbo_orders" }],
+    })
+    assert bad_table is .Err(.Unsupported(_))
+}
+
+test "prepared CT poll SQL binds and binary LSN conversion match literal predicates" {
+    let tpl = poll_changes_prepared_sql("dbo_orders", ["id", "tenant", "payload"])?
+    assert tpl.contains("SELECT TOP (?)")
+    assert tpl.contains("FROM cdc.[dbo_orders_CT]")
+    assert tpl.contains("[id],[tenant],[payload]")
+    assert tpl.contains("__$$start_lsn <= ? AND (__$$start_lsn > ?")
+    assert tpl.contains(") OR (__$$start_lsn = ? AND __$$seqval = ? AND ? > 0 AND __$$operation > ?))")
+    assert tpl.contains("ORDER BY __$$start_lsn, __$$command_id, __$$seqval, __$$operation")
+    assert tpl.split("?").len() == 10
+
+    let bad: Result<str, arteria.cdc.SourceError> = try poll_changes_prepared_sql("dbo;bad", ["id"])
+    assert bad is .Err(.Unsupported(_))
+    let empty_cols: Result<str, arteria.cdc.SourceError> = try poll_changes_prepared_sql("dbo_orders", [])
+    assert empty_cols is .Err(.Unsupported(_))
+
+    let bin = lsn_to_bin10("0x00000098000051b00016")?
+    assert bin.len() == 10
+    assert bin[0] == 0u8 && bin[3] == 152u8 && bin[9] == 22u8
+    let one = lsn_to_bin10("1")?
+    assert one.len() == 10 && one[9] == 1u8 && one[0] == 0u8
+    assert normalize_lsn("0x0000000000000000000A")? == "0000000000000000000a"
+    assert normalize_lsn("000000000000000000ab")? == "000000000000000000ab"
+}
+
+test "rows_to_ct_rows_move and parse_value_move match borrowing variants byte for byte" {
+    let layout = test_layout()
+    let bytes = encode_result_for_test(
+        ["start_lsn", "seqval", "op", "id", "tenant", "payload"],
+        [
+            [.Some("0x2A"), .Some("0x20"), .Some("2"), .Some("7"), .Some("acme"), .Some("ABCD")],
+            [.Some("0x2A"), .Some("0x21"), .Some("1"), .Some("8"), .Some("beta"), .None],
+            [.Some("0x0000002B0000012C0003"), .Some("00000000000000000005"), .Some("3"), .Some("9"), .Some("unicode-☃"), .Some("00ff")],
+        ],
+    )
+    let rs = decode_result(bytes)?
+    let borrowed = rows_to_ct_rows(layout, rs)?
+    let moved = rows_to_ct_rows_move(layout, rs)?
+    assert borrowed == moved
+    assert moved.len() == 3
+    assert moved[0].start_lsn == "0000000000000000002a"
+
+    for ct in [ColumnType.Bit, ColumnType.Int, ColumnType.Decimal, ColumnType.Timestamp, ColumnType.Uuid, ColumnType.Bytes, ColumnType.Document, ColumnType.Text] {
+        let txts = ["1", "true", "0", "FALSE", "12.50", "abcd", "plain text"]
+        for txt in move txts {
+            // Only compare when both succeed (different types accept different strings).
+            let a: Result<arteria.cdc.Value, arteria.cdc.SourceError> = try parse_value_as(ct, .Some(txt.clone()))
+            let b: Result<arteria.cdc.Value, arteria.cdc.SourceError> = try parse_value_move(ct, .Some(txt))
+            match a {
+                .Ok(va) => {
+                    let vb = b?
+                    assert va == vb
+                },
+                .Err(ea) => assert b is .Err(_),
+            }
+        }
+        assert parse_value_as(ct, .None)? == parse_value_move(ct, .None)?
+    }
+
+    let values = [arteria.cdc.Value.Int(42), arteria.cdc.Value.Text("a&b=c d/ü"), arteria.cdc.Value.Text("ignored")]
+    let direct = layout.key_for(values)?
+    let via_parts = arteria.cdc.canonical_key([
+        arteria.cdc.KeyPart { name: "id", value: arteria.cdc.Value.Int(42) },
+        arteria.cdc.KeyPart { name: "tenant", value: arteria.cdc.Value.Text("a&b=c d/ü") },
+    ])
+    assert direct == via_parts
 }

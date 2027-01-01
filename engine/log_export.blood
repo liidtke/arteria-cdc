@@ -1,0 +1,629 @@
+/// OTLP/HTTP JSON log export: bounded queue, background worker, OTLP JSON encoding and a
+/// minimal cleartext HTTP/1.1 client for a local/private collector.
+namespace arteria.cdc.main
+
+/// One header sent with OTLP export requests. `Show` redacts the value.
+@derive(Eq)
+pub struct ExportHeader {
+    pub name: str,
+    pub value: str,
+}
+
+impl std.Show for ExportHeader {
+    fn show(x: ExportHeader, mut s: str) {
+        s.push("ExportHeader { name: ")
+        s.push(x.name)
+        s.push(", value: <REDACTED> }")
+    }
+}
+
+/// `%XX` decoded, keeping `+` literal (OTLP header env encoding).
+pub fn percent_decode_header(raw: str) -> str {
+    let bytes: Vec<u8> = []
+    let rb: [u8] = raw
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = rb[i]
+        if c == '%' && i + 2 < raw.len() {
+            let hi = hex_value(rb[i + 1])
+            let lo = hex_value(rb[i + 2])
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(c)
+        i += 1
+    }
+    match (try std.text.from_utf8(bytes)) {
+        .Ok(s) => s,
+        .Err(_) => raw.clone(),
+    }
+}
+
+/// Parses `OTEL_EXPORTER_OTLP_HEADERS` (`name=value,name2=value2`).
+pub fn parse_export_headers(raw: str) -> Vec<ExportHeader> {
+    let out: Vec<ExportHeader> = []
+    for part in raw.split(",") {
+        let item = part.trim()
+        let eq = (try item.find("=")).ok()
+        if eq is .Some(pos) {
+            let name = item[0..pos].trim()
+            if !name.is_empty() {
+                let value = percent_decode_header(item[pos + 1..].trim())
+                out.push(ExportHeader { name: name.clone(), value })
+            }
+        }
+    }
+    out
+}
+
+/// Parsed `http://HOST[:PORT][/BASE]` OTLP endpoint.
+@derive(Eq, Show)
+pub struct OtlpEndpoint {
+    pub host: str = "",
+    pub port: u16 = 4318,
+    /// Authority sent as the HTTP `Host` header.
+    pub authority: str = "",
+    /// `host:port` or `[ipv6]:port` for `SocketAddr.parse`.
+    pub dial: str = "",
+    /// Path of the OTLP logs request (`/v1/logs` below `BASE`).
+    pub path: str = "",
+}
+
+/// Parses and validates an OTLP/HTTP endpoint. Only cleartext `http://` with an IP literal or
+/// `localhost` host is accepted; use a local collector/agent for HTTPS intakes.
+pub fn parse_otlp_endpoint(endpoint: str) -> Option<OtlpEndpoint> {
+    let e = endpoint.trim()
+    if !e.starts_with("http://") { return .None }
+    let rest = e[7..].clone()
+    if rest.is_empty() { return .None }
+    let rb: [u8] = rest
+    for i in 0..rest.len() {
+        let b = rb[i]
+        if b <= ' ' || b == '?' || b == '#' { return .None }
+    }
+    let slash = (try rest.find("/")).ok()
+    let authority = if slash is .Some(i) { rest[0..i].clone() } else { rest.clone() }
+    let base = if slash is .Some(i) { rest[i..].clone() } else { "" }
+    if authority.is_empty() || authority.contains("@") { return .None }
+    let host = ""
+    let port: u16 = 4318
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok() ?? return .None
+        if close < 2 { return .None }
+        host = authority[1..close].clone()
+        if close + 1 < authority.len() {
+            if authority.byte(close + 1) != ':' { return .None }
+            let p = std.num.parse_u64(authority[close + 2..]) ?? return .None
+            if p == 0 || p > 65535 { return .None }
+            port = p.to_u16()
+        }
+    } else {
+        let colon = (try authority.find(":")).ok()
+        if colon is .Some(c) {
+            host = authority[0..c].clone()
+            let p = std.num.parse_u64(authority[c + 1..]) ?? return .None
+            if p == 0 || p > 65535 { return .None }
+            port = p.to_u16()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.is_empty() { return .None }
+    let hb: [u8] = host
+    for i in 0..host.len() {
+        let b = hb[i]
+        if b != '.' && b != ':' && b != '-' && b != '%' && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
+    }
+    let dial_host = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let bracketed = if dial_host.contains(":") { "[$dial_host]" } else { dial_host.clone() }
+    let dial = "${bracketed}:$port"
+    let _ = std.sys.SocketAddr.parse(dial) ?? return .None
+    let path = if base.is_empty() {
+        "/v1/logs"
+    } else {
+        let trimmed = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+        if trimmed.is_empty() { "/v1/logs" } else { "${trimmed}/v1/logs" }
+    }
+    .Some(OtlpEndpoint { host, port, authority, dial, path })
+}
+
+/// Whether `endpoint` is empty or a valid OTLP/HTTP endpoint.
+pub fn otlp_endpoint_ok(endpoint: str) -> bool {
+    if endpoint.trim().is_empty() { return true }
+    parse_otlp_endpoint(endpoint).is_some()
+}
+
+/// One log record queued for export.
+@derive(Eq, Show)
+pub struct LogExportRecord {
+    pub ts_ms: u64,
+    pub event: LogEvent,
+}
+
+/// Exporter counters, shared by the broker and worker without locking.
+pub struct LogExportStats {
+    pub sent: std.sync.Atomic<u64>,
+    pub failed: std.sync.Atomic<u64>,
+    pub dropped: std.sync.Atomic<u64>,
+    pub queued: std.sync.Atomic<u64>,
+    pub last_success_seconds: std.sync.Atomic<u64>,
+}
+
+/// Bounded export queue owned by the broker side of `serve`; the worker borrows it.
+pub struct LogExportQueue {
+    priv ch: std.sync.Channel<LogExportRecord>,
+    priv stats: std.sync.Shared<LogExportStats>,
+    /// Last export error; only the worker touches it.
+    priv last_error: std.sync.Shared<std.sync.Mutex<str>>,
+}
+
+/// Queue producer handle kept by the server; shares the channel and stats with the queue.
+pub struct LogExportSink {
+    priv sink: std.sync.Sink<LogExportRecord>,
+    priv stats: std.sync.Shared<LogExportStats>,
+}
+
+pub fn LogExportQueue.new(capacity: u64) -> LogExportQueue {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    let stats = LogExportStats {
+        sent: std.sync.Atomic.new<u64>(0),
+        failed: std.sync.Atomic.new<u64>(0),
+        dropped: std.sync.Atomic.new<u64>(0),
+        queued: std.sync.Atomic.new<u64>(0),
+        last_success_seconds: std.sync.Atomic.new<u64>(0),
+    }
+    LogExportQueue {
+        ch: std.sync.Channel.new<LogExportRecord>(cap),
+        stats: std.sync.Shared.new<LogExportStats>(stats),
+        last_error: std.sync.Shared.new_mutex<str>(""),
+    }
+}
+
+/// A producer handle on `q` and its counters.
+pub fn LogExportQueue.sink(q: LogExportQueue) -> LogExportSink {
+    LogExportSink { sink: std.sync.Channel.sink(q.ch), stats: std.sync.Shared.share(q.stats) }
+}
+
+pub fn LogExportQueue.is_closed(q: LogExportQueue) -> bool { q.ch.is_closed() }
+
+pub fn LogExportQueue.close(move q: LogExportQueue) {
+    let LogExportQueue { ch, stats, last_error } = move q
+    std.sync.Channel.release<LogExportRecord>(move ch)
+    std.sync.Shared.release<LogExportStats>(move stats)
+    std.sync.Shared.release_mutex<str>(move last_error)
+}
+
+/// Closes the channel so the worker drains and exits, and releases the handles.
+pub fn LogExportSink.close(move h: LogExportSink) {
+    std.sync.Sink.close(h.sink)
+    std.sync.Sink.release(move h.sink)
+    std.sync.Shared.release<LogExportStats>(move h.stats)
+}
+
+/// Queues `e` for export if the queue has room; count is kept even when the exporter is off.
+pub fn LogExportSink.record(h: LogExportSink, ts_ms: u64, e: LogEvent) {
+    let rec = LogExportRecord { ts_ms, event: e.clone() }
+    match std.sync.Sink.try_send(h.sink, move rec) {
+        .Ok(_) => h.stats.with { s => let _ = s.queued.fetch_add(1, std.sync.Ordering.Relaxed) },
+        .Err(_) => h.stats.with { s => let _ = s.dropped.fetch_add(1, std.sync.Ordering.Relaxed) },
+    }
+}
+
+priv fn queued_sub(s: LogExportStats, count: u64) {
+    loop {
+        let cur = s.queued.load(std.sync.Ordering.Acquire)
+        let next = if cur >= count { cur - count } else { 0 }
+        let (_, ok) = s.queued.compare_exchange(cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok { break }
+    }
+}
+
+priv fn stats_failure(q: LogExportQueue, count: u64, message: str) {
+    q.stats.with { s =>
+        let _ = s.failed.fetch_add(count, std.sync.Ordering.Relaxed)
+        queued_sub(s, count)
+    }
+    q.last_error.with_mutex { mut st: str => st = message.clone() }
+}
+
+priv fn stats_success(q: LogExportQueue, count: u64, seconds: u64) {
+    q.stats.with { s =>
+        let _ = s.sent.fetch_add(count, std.sync.Ordering.Relaxed)
+        s.last_success_seconds.store(seconds, std.sync.Ordering.Relaxed)
+        queued_sub(s, count)
+    }
+    q.last_error.with_mutex { mut st: str => st = "" }
+}
+
+priv fn stats_last_error(q: LogExportQueue) -> str {
+    std.sync.Shared.with_mutex<str, str>(q.last_error) { mut st: str => st.clone() }
+}
+
+priv fn queue_take(q: LogExportQueue) -> Option<LogExportRecord> {
+    match q.ch.try_recv() {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+priv fn export_ms_to_ns(ms: u64) -> u64 {
+    if ms > 18_446_744_073_709 { std.u64.MAX } else { ms * 1_000_000 }
+}
+
+priv fn json_string(s: str) -> str { std.json.encode(s) }
+
+priv fn attr_json(key: str, value: str) -> str {
+    "{\"key\":${std.json.encode(key)},\"value\":{\"stringValue\":${std.json.encode(value)}}}"
+}
+
+priv fn log_record_json(rec: LogExportRecord) -> str {
+    let e = rec.event
+    let ns = export_ms_to_ns(rec.ts_ms)
+    let attrs: Vec<str> = [attr_json("event.name", e.event)]
+    for f in bounded_fields(e.fields.clone()) {
+        attrs.push(attr_json(f.key, f.value))
+    }
+    let out = "{\"timeUnixNano\":\"$ns\",\"observedTimeUnixNano\":\"$ns\",\"severityNumber\":${severity_number(e.level)},\"severityText\":${json_string(severity_text(e.level))},\"body\":{\"stringValue\":${json_string(e.msg)}},\"attributes\":[${std.text.join(attrs, ",")}]"
+    if !e.trace_id.is_empty() {
+        out.push(",\"traceId\":${json_string(e.trace_id)},\"spanId\":${json_string(e.span_id)},\"flags\":${e.trace_flags}")
+    }
+    out.push("}")
+    out
+}
+
+/// OTLP `ExportLogsServiceRequest` JSON for `records`, with service/instance/environment resource
+/// attributes and the `arteria-cdc` scope.
+pub fn encode_otlp_logs(records: [LogExportRecord], s: LogSettings) -> str {
+    let resource: Vec<str> = [
+        attr_json("service.name", s.service_name),
+        attr_json("service.version", SERVICE_VERSION),
+        attr_json("telemetry.sdk.name", "blood"),
+        attr_json("telemetry.sdk.language", "blood"),
+        attr_json("telemetry.sdk.version", SERVICE_VERSION),
+    ]
+    if !s.instance_id.is_empty() { resource.push(attr_json("service.instance.id", s.instance_id)) }
+    if !s.environment.is_empty() { resource.push(attr_json("deployment.environment.name", s.environment)) }
+    let logs: Vec<str> = []
+    for rec in records {
+        logs.push(log_record_json(rec))
+    }
+    "{\"resourceLogs\":[{\"resource\":{\"attributes\":[${std.text.join(resource, ",")}]},\"scopeLogs\":[{\"scope\":{\"name\":\"arteria-cdc\",\"version\":${json_string(SERVICE_VERSION)}},\"logRecords\":[${std.text.join(logs, ",")}]}]}]}"
+}
+
+/// Outcome of one OTLP HTTP POST; `status` 0 means no response (`error` says why).
+@derive(Eq, Show)
+pub struct ExportOutcome {
+    pub status: u16 = 0,
+    pub error: str = "",
+    pub retryable: bool = false,
+}
+
+priv fn reserved_header(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "content-type" || lower == "content-encoding" || lower == "content-length" || lower == "connection" || lower == "host"
+}
+
+priv fn valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let nb: [u8] = name
+    for i in 0..name.len() {
+        let c = nb[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_header_value(v: str) -> bool {
+    let vb: [u8] = v
+    for i in 0..v.len() {
+        let c = vb[i]
+        if c < 0x20 && c != '\t' || c == 127 { return false }
+    }
+    true
+}
+
+priv fn raw_set_nonblocking(fd: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(f, on)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, from)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut into, max)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_close(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, writable: bool) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: 1 }
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+    }
+}
+
+priv fn wait_io(mut poll: std.sys.Poller, fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if !watch_fd(mut poll, fd, writable) { return false }
+    let ready = Vec.with_capacity(1)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now))
+        if got is .Err(_) { return false }
+        for ev in ready {
+            if ev.error { return false }
+            if writable && ev.writable { return true }
+            if !writable && ev.readable { return true }
+        }
+    }
+}
+
+/// Parses a complete HTTP response: `.Some((status, complete))` once the header block exists.
+priv fn response_progress(raw: [u8]) -> Option<(u16, bool)> {
+    let text = std.text.from_utf8_lossy(raw)
+    let head_end = (try text.find("\r\n\r\n")).ok() ?? return .None
+    let head = text[0..head_end].clone()
+    let lines = head.split("\r\n")
+    let first = lines.get_cloned(0) ?? return .Some((0, true))
+    let parts = first.split(" ")
+    if parts.len() < 2 { return .Some((0, true)) }
+    let status = std.num.parse_u64(parts[1]) ?? 0
+    let body_len = raw.len() - (head_end + 4)
+    let content_length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = (try line.find(":")).ok() ?? continue
+        let name = std.text.ascii_lower_str(line[0..colon].trim())
+        if name == "content-length" {
+            let parsed = std.num.parse_u64(line[colon + 1..].trim()) ?? 0
+            content_length = .Some(parsed)
+        }
+    }
+    let complete = if content_length is .Some(want) { body_len >= want } else { true }
+    .Some((status.to_u16(), complete))
+}
+
+/// POSTs OTLP JSON to `ep.path`. Never sends or reports custom header values.
+pub fn post_otlp_logs(ep: OtlpEndpoint, headers: [ExportHeader], payload: str, gzip: bool, timeout_ms: u64) -> ExportOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let header_text = ""
+    for h in headers {
+        if !valid_header_name(h.name) || !valid_header_value(h.value) {
+            return ExportOutcome { status: 0, error: "invalid OTLP header", retryable: false }
+        }
+        if reserved_header(h.name) { continue }
+        header_text.push("${h.name}: ${h.value}\r\n")
+    }
+    let body: Vec<u8> = if gzip {
+        std.compress.gzip.compress(std.bytes.of_str(payload))
+    } else {
+        []
+    }
+    let body_len = if gzip { body.len() } else { payload.len() }
+    let head = "POST ${ep.path} HTTP/1.1\r\nHost: ${ep.authority}\r\nContent-Type: application/json\r\n${if gzip { "Content-Encoding: gzip\r\n" } else { "" }}Content-Length: $body_len\r\nConnection: close\r\n$header_text\r\n"
+    let req = std.bytes.Bytes.new()
+    req.push_str(head)
+    if gzip { req.push_bytes(body.view_of()) } else { req.push_str(payload) }
+    let timeout_ns = std.u64.saturating_mul(std.num.min(timeout_ms, 600_000), 1_000_000)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    let sec = timeout_ms / 1000
+    let nsec = (timeout_ms % 1000) * 1_000_000
+    let addr = std.sys.SocketAddr.parse(ep.dial) ?? return ExportOutcome { status: 0, error: "invalid OTLP endpoint", retryable: false }
+    let fd_result: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: sec.to_i64(), nsec: nsec.to_i64() }))
+    let fd = match move fd_result {
+        .Ok(f) => std.os.into_raw(move f),
+        .Err(_) => return ExportOutcome { status: 0, error: "connect failed", retryable: true },
+    }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(_) => {
+            raw_close(fd)
+            return ExportOutcome { status: 0, error: "poll unavailable", retryable: false }
+        },
+    }
+    let nb = raw_set_nonblocking(fd, true)
+    if nb is .Err(_) {
+        std.sys.Poll.close(mut poll) ?? ()
+        raw_close(fd)
+        return ExportOutcome { status: 0, error: "socket setup failed", retryable: false }
+    }
+    let sent: bool = loop (at: u64 = 0) {
+        if at >= req.len() { break true }
+        if !wait_io(mut poll, fd, true, deadline) { break false }
+        match raw_send_from(fd, req, at) {
+            .Ok(n) => if n == 0 { break false } else { continue(at + n) },
+            .Err(e) => match e.kind {
+                .WouldBlock => continue(at),
+                _ => break false,
+            },
+        }
+    }
+    let got = std.bytes.Bytes.new()
+    let complete = false
+    if sent {
+        loop {
+            if got.len() > 65535 { break }
+            if !wait_io(mut poll, fd, false, deadline) { break }
+            match raw_recv(fd, mut got, 65536) {
+                .Ok(0) => break,
+                .Ok(_) => {
+                    if response_progress(got.view_of()) is .Some((_, true)) { complete = true; break }
+                },
+                .Err(e) => match e.kind {
+                    .WouldBlock => continue,
+                    _ => break,
+                },
+            }
+        }
+    }
+    let outcome: ExportOutcome = if !sent {
+        ExportOutcome { status: 0, error: "request timeout", retryable: true }
+    } else if !complete {
+        ExportOutcome { status: 0, error: "response timeout", retryable: true }
+    } else {
+        match response_progress(got.view_of()) {
+            .Some((status, _)) => {
+                let retryable = status == 429 || status == 502 || status == 503 || status == 504
+                let error_text = if status >= 200 && status < 300 { "" } else { "HTTP ${status}" }
+                ExportOutcome { status, error: error_text, retryable }
+            },
+            .None => ExportOutcome { status: 0, error: "malformed response", retryable: true },
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    raw_close(fd)
+    outcome
+}
+
+priv fn seconds_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+priv fn sleep_until(deadline_ns: u64, ms: u64) -> bool needs { std.sys.Clock } {
+    let d = std.u64.saturating_mul(ms, 1_000_000)
+    let end = std.u64.saturating_add(std.sys.Clock.now(), d)
+    let stop = if deadline_ns < end { deadline_ns } else { end }
+    while std.sys.Clock.now() < stop {
+        let now = std.sys.Clock.now()
+        let rem = stop - now
+        let slice = if rem > 50_000_000 { 50_000_000 } else { rem }
+        std.sys.Clock.sleep(std.time.nanos(slice))
+    }
+    deadline_ns == std.u64.MAX || std.sys.Clock.now() < deadline_ns
+}
+
+priv fn remaining_timeout_ms(timeout_ms: u64, deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    if deadline_ns == std.u64.MAX { return timeout_ms }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return 0 }
+    let rem_ms = (deadline_ns - now + 999_999) / 1_000_000
+    if rem_ms == 0 { 1 } else if rem_ms < timeout_ms { rem_ms } else { timeout_ms }
+}
+
+priv fn export_batch(q: LogExportQueue, s: LogSettings, ep: OtlpEndpoint, batch: [LogExportRecord], close_deadline: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let payload = encode_otlp_logs(batch, s)
+    let count = batch.len()
+    let attempt: u64 = 0
+    loop {
+        let timeout = remaining_timeout_ms(s.otlp_timeout_ms, close_deadline)
+        if timeout == 0 {
+            stats_failure(q, count, "shutdown deadline exceeded")
+            return
+        }
+        let outcome = post_otlp_logs(ep, s.otlp_headers, payload, s.otlp_gzip, timeout)
+        let ok = outcome.status >= 200 && outcome.status < 300
+        if ok {
+            stats_success(q, count, seconds_now())
+            return
+        }
+        let can_retry = outcome.retryable && attempt < 2
+        if can_retry && remaining_timeout_ms(s.otlp_timeout_ms, close_deadline) > 0 {
+            attempt += 1
+            let backoff = 100 * attempt
+            if !sleep_until(close_deadline, backoff) {
+                stats_failure(q, count, "shutdown deadline exceeded")
+                return
+            }
+            continue
+        }
+        let msg = if outcome.error.is_empty() { "export failed" } else { outcome.error.clone() }
+        let previous = stats_last_error(q)
+        stats_failure(q, count, msg)
+        if previous != msg {
+            std.sys.Stdio.eprintln("arteria-cdc: OTLP log export failed: $msg")
+        }
+        return
+    }
+}
+
+priv fn drain_failed(q: LogExportQueue, count: u64, msg: str) {
+    let n = count
+    while queue_take(q) is .Some(_) {
+        n += 1
+        if n > 1_000_000 { break }
+    }
+    if n > 0 { stats_failure(q, n, msg) }
+}
+
+/// Background export worker: drains batches from `q` until the sink closes the channel, then
+/// flushes within `otlp_shutdown_ms`.
+pub fn log_export_worker(q: LogExportQueue, s: LogSettings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ep) = parse_otlp_endpoint(s.otlp_endpoint) else { return }
+    let batch_max = if s.otlp_batch == 0 { 1 } else { s.otlp_batch }
+    let flush_ns = std.u64.saturating_mul(s.otlp_flush_ms, 1_000_000)
+    let shutdown_ns = std.u64.saturating_mul(s.otlp_shutdown_ms, 1_000_000)
+    let close_deadline = std.u64.MAX
+    loop {
+        let first: LogExportRecord = if q.is_closed() {
+            match queue_take(q) {
+                .Some(r) => r,
+                .None => break,
+            }
+        } else {
+            try { q.ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+        }
+        if close_deadline == std.u64.MAX && q.is_closed() {
+            close_deadline = std.u64.saturating_add(std.sys.Clock.now(), shutdown_ns)
+        }
+        let batch: Vec<LogExportRecord> = [first]
+        let gather_deadline = std.u64.saturating_add(std.sys.Clock.now(), flush_ns)
+        while batch.len() < batch_max {
+            if q.is_closed() {
+                match queue_take(q) {
+                    .Some(r) => batch.push(r),
+                    .None => break,
+                }
+                continue
+            }
+            let now = std.sys.Clock.now()
+            if now >= gather_deadline { break }
+            match q.ch.recv_timeout(gather_deadline - now) {
+                .Ok(r) => batch.push(r),
+                .Err(_) => break,
+            }
+        }
+        if close_deadline == std.u64.MAX && q.is_closed() {
+            close_deadline = std.u64.saturating_add(std.sys.Clock.now(), shutdown_ns)
+        }
+        if close_deadline != std.u64.MAX && std.sys.Clock.now() >= close_deadline {
+            stats_failure(q, batch.len(), "shutdown deadline exceeded")
+            drain_failed(q, 0, "shutdown deadline exceeded")
+            break
+        }
+        export_batch(q, s, ep, batch, close_deadline)
+        if q.is_closed() {
+            if close_deadline != std.u64.MAX && std.sys.Clock.now() >= close_deadline {
+                drain_failed(q, 0, "shutdown deadline exceeded")
+                break
+            }
+            if q.ch.len() == 0 { break }
+        }
+    }
+}

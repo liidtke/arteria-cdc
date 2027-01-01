@@ -8,7 +8,12 @@ pub const METRIC_EVENTS_INLINE: str = "events_inline_total"
 pub const METRIC_BYTES_UNCOMPRESSED: str = "bytes_uncompressed_total"
 pub const METRIC_BYTES_COMPRESSED: str = "bytes_compressed_total"
 pub const METRIC_COMMIT_LATENCY: str = "batch_commit_seconds"
+pub const METRIC_POLL_LATENCY: str = "poll_seconds"
+pub const METRIC_ENCODE_LATENCY: str = "encode_seconds"
+pub const METRIC_PUBLISH_LATENCY: str = "publish_seconds"
+pub const METRIC_CHECKPOINT_LATENCY: str = "checkpoint_seconds"
 pub const METRIC_BLOB_PUT_FAILURES: str = "blob_put_failures_total"
+pub const METRIC_TABLES_QUARANTINED: str = "tables_quarantined_total"
 
 /// Creates a prefixed registry (`arteria_cdc_*`).
 priv fn new_registry() -> metrics.Registry fails { metrics.Error } {
@@ -30,7 +35,12 @@ pub struct EngineMetrics {
     priv bytes_uncompressed: metrics.Counter,
     priv bytes_compressed: metrics.Counter,
     priv blob_put_failures: metrics.Counter,
+    priv tables_quarantined: metrics.Counter,
     priv batch_commit: metrics.Histogram,
+    priv poll_stage: metrics.Histogram,
+    priv encode_stage: metrics.Histogram,
+    priv publish_stage: metrics.Histogram,
+    priv checkpoint_stage: metrics.Histogram,
 }
 
 /// Builds the prefixed registry and registers all engine metrics.
@@ -49,12 +59,23 @@ pub fn EngineMetrics.new() -> EngineMetrics fails { metrics.Error } {
     errdefer bytes_compressed.close()
     let blob_put_failures = registry.counter(METRIC_BLOB_PUT_FAILURES, "KV blob/chunk put_if_absent failures")?
     errdefer blob_put_failures.close()
+    let tables_quarantined = registry.counter(METRIC_TABLES_QUARANTINED, "Tables/collections quarantined by error policy")?
+    errdefer tables_quarantined.close()
     let batch_commit = registry.histogram(
         METRIC_COMMIT_LATENCY,
         "Seconds from batch publish start through checkpoint CAS",
         [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
     )?
     errdefer batch_commit.close()
+    let stage_buckets: [f64] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+    let poll_stage = registry.histogram(METRIC_POLL_LATENCY, "Seconds spent polling source per tick", stage_buckets)?
+    errdefer poll_stage.close()
+    let encode_stage = registry.histogram(METRIC_ENCODE_LATENCY, "Seconds spent encoding/compressing records per batch", stage_buckets)?
+    errdefer encode_stage.close()
+    let publish_stage = registry.histogram(METRIC_PUBLISH_LATENCY, "Seconds spent publishing and awaiting confirms per batch", stage_buckets)?
+    errdefer publish_stage.close()
+    let checkpoint_stage = registry.histogram(METRIC_CHECKPOINT_LATENCY, "Seconds spent committing checkpoints per batch", stage_buckets)?
+    errdefer checkpoint_stage.close()
     EngineMetrics {
         registry,
         events_published,
@@ -63,7 +84,12 @@ pub fn EngineMetrics.new() -> EngineMetrics fails { metrics.Error } {
         bytes_uncompressed,
         bytes_compressed,
         blob_put_failures,
+        tables_quarantined,
         batch_commit,
+        poll_stage,
+        encode_stage,
+        publish_stage,
+        checkpoint_stage,
     }
 }
 
@@ -77,7 +103,12 @@ pub fn EngineMetrics.share(m: EngineMetrics) -> EngineMetrics {
         bytes_uncompressed: metrics.Counter.share(m.bytes_uncompressed),
         bytes_compressed: metrics.Counter.share(m.bytes_compressed),
         blob_put_failures: metrics.Counter.share(m.blob_put_failures),
+        tables_quarantined: metrics.Counter.share(m.tables_quarantined),
         batch_commit: metrics.Histogram.share(m.batch_commit),
+        poll_stage: metrics.Histogram.share(m.poll_stage),
+        encode_stage: metrics.Histogram.share(m.encode_stage),
+        publish_stage: metrics.Histogram.share(m.publish_stage),
+        checkpoint_stage: metrics.Histogram.share(m.checkpoint_stage),
     }
 }
 
@@ -91,7 +122,12 @@ pub fn EngineMetrics.close(move m: EngineMetrics) {
         bytes_uncompressed,
         bytes_compressed,
         blob_put_failures,
+        tables_quarantined,
         batch_commit,
+        poll_stage,
+        encode_stage,
+        publish_stage,
+        checkpoint_stage,
     } = move m
     events_published.close()
     events_inline.close()
@@ -99,7 +135,12 @@ pub fn EngineMetrics.close(move m: EngineMetrics) {
     bytes_uncompressed.close()
     bytes_compressed.close()
     blob_put_failures.close()
+    tables_quarantined.close()
     batch_commit.close()
+    poll_stage.close()
+    encode_stage.close()
+    publish_stage.close()
+    checkpoint_stage.close()
     registry.close()
 }
 
@@ -129,9 +170,38 @@ pub fn EngineMetrics.record_blob_put_failure(m: EngineMetrics) {
     m.blob_put_failures.inc()
 }
 
+/// Increments the quarantined table/collection counter.
+pub fn EngineMetrics.record_table_quarantined(m: EngineMetrics) {
+    m.tables_quarantined.inc()
+}
+
 /// Observes one batch publish-through-checkpoint latency in seconds.
 pub fn EngineMetrics.record_commit_seconds(m: EngineMetrics, seconds: f64) {
     m.batch_commit.observe(seconds)
+}
+
+priv fn stage_seconds(elapsed_ns: u64) -> f64 {
+    elapsed_ns.to_f64() / 1_000_000_000.0
+}
+
+/// Observes source poll duration (one tick for multi-table sources).
+pub fn EngineMetrics.record_poll_seconds(m: EngineMetrics, elapsed_ns: u64) {
+    m.poll_stage.observe(stage_seconds(elapsed_ns))
+}
+
+/// Observes batch encode/compress duration.
+pub fn EngineMetrics.record_encode_seconds(m: EngineMetrics, elapsed_ns: u64) {
+    m.encode_stage.observe(stage_seconds(elapsed_ns))
+}
+
+/// Observes broker publish + confirm wait duration.
+pub fn EngineMetrics.record_publish_seconds(m: EngineMetrics, elapsed_ns: u64) {
+    m.publish_stage.observe(stage_seconds(elapsed_ns))
+}
+
+/// Observes checkpoint CAS commit duration.
+pub fn EngineMetrics.record_checkpoint_seconds(m: EngineMetrics, elapsed_ns: u64) {
+    m.checkpoint_stage.observe(stage_seconds(elapsed_ns))
 }
 
 /// HTTP app layer serving `GET /metrics` and `GET /health` from an `EngineMetrics` registry.

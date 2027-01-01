@@ -12,6 +12,7 @@ Package {
             "blood_cdc_sqlserver_open",
             "blood_cdc_sqlserver_close",
             "blood_cdc_sqlserver_query",
+            "blood_cdc_sqlserver_poll_prepared",
             "blood_cdc_sqlserver_result",
         ]
         linux: Link {

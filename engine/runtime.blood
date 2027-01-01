@@ -5,12 +5,25 @@ namespace arteria.cdc.main
 @derive(Show)
 pub enum RunError {
     Config(str)
+    /// The lease is owned by another engine (`LeaseLost`); fail closed.
     Lease(str)
+    /// Renewal could not be confirmed before the safe lease window closed; stop and reacquire.
+    LeaseFenced(str)
+    /// A termination signal interrupted a wait or retry loop.
+    Interrupted
     Source(arteria.cdc.SourceError)
     Kv(arteria.cdc.KvError)
     Client(arteria.client.Error)
     Pipeline(arteria.cdc.PipelineError)
     Checkpoint(str)
+}
+
+/// Failure classification for bounded KV operation retries.
+@derive(Eq, Show)
+pub enum KvRetryFailure {
+    Fatal(arteria.cdc.KvError)
+    Exhausted(arteria.cdc.KvError)
+    Interrupted
 }
 
 @derive(Copy, Eq, Show)
@@ -46,6 +59,11 @@ priv fn runtime_wall_ns() -> u64 needs { std.sys.Clock } {
     if ns <= 0 { 0 } else { ns.to_u64() }
 }
 
+priv fn elapsed_ns_since(started_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = runtime_wall_ns()
+    if now > started_ns { now - started_ns } else { 0 }
+}
+
 /// Lease renewal cadence: one third of the TTL, clamped to at least one second.
 pub fn lease_renew_interval_ms(lease_ttl_ms: u64) -> u64 {
     std.num.max(lease_ttl_ms / 3, 1_000)
@@ -58,19 +76,75 @@ pub fn idle_delay_ms(previous_ms: u64, poll_wait_ms: u64) -> u64 {
     std.num.min(previous_ms * 2, poll_wait_ms)
 }
 
+/// True when a termination signal is already pending.
+pub fn signal_pending(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_)
+}
+
 /// Sleeps up to `delay_ms` in short chunks so SIGTERM/SIGINT drains promptly. Returns false when
 /// a termination signal arrived during the sleep.
-priv fn sleep_idle(delay_ms: u64, signals: std.sys.SignalWatcher) -> bool
+pub fn sleep_idle(delay_ms: u64, signals: std.sys.SignalWatcher) -> bool
     needs { std.sys.Clock, std.sys.Signals }
 {
+    if signal_pending(signals) { return false }
     let remaining = delay_ms
     while remaining > 0 {
-        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { return false }
         let step = std.num.min(remaining, 50)
         std.sys.Clock.sleep(std.time.nanos(step * 1_000_000))
         remaining -= step
+        if signal_pending(signals) { return false }
     }
     true
+}
+
+/// Safe lease window: two thirds of the configured TTL.
+pub fn lease_safe_window_ms(lease_ttl_ms: u64) -> u64 {
+    if lease_ttl_ms == 0 { 0 } else { lease_ttl_ms - lease_ttl_ms / 3 }
+}
+
+/// True when elapsed time since the last confirmed renewal reached the safe 2/3 window.
+pub fn lease_deadline_passed(now_ms: u64, lease_at_ms: u64, lease_ttl_ms: u64) -> bool {
+    lease_ttl_ms > 0 && now_ms.saturating_sub(lease_at_ms) >= lease_safe_window_ms(lease_ttl_ms)
+}
+
+/// Absolute wall-clock deadline for confirming a lease renewal.
+pub fn lease_safe_deadline_ms(lease_at_ms: u64, lease_ttl_ms: u64) -> u64 {
+    std.u64.saturating_add(lease_at_ms, lease_safe_window_ms(lease_ttl_ms))
+}
+
+/// Exponential retry delay base before jitter, clamped to `[0, cap_ms]`.
+pub fn backoff_base_ms(attempt: u64, base_ms: u64, cap_ms: u64) -> u64 {
+    let n = std.num.min(attempt, 20)
+    loop (i: u64 = 0, d: u64 = std.num.min(base_ms, cap_ms)) {
+        if i >= n || d >= cap_ms { break d }
+        continue(i + 1, std.num.min(std.u64.saturating_mul(d, 2), cap_ms))
+    }
+}
+
+/// Full-jitter style bounded backoff in `[base/2, base]`, deterministic for a sample value.
+pub fn jittered_backoff_ms(attempt: u64, base_ms: u64, cap_ms: u64, sample: u64) -> u64 {
+    let base = backoff_base_ms(attempt, base_ms, cap_ms)
+    if base == 0 { return 0 }
+    let low = base / 2
+    let span = base - low + 1
+    low + (sample % span)
+}
+
+priv fn retry_sample() -> u64 needs { std.sys.Clock } {
+    runtime_wall_ns() % 1_000_003
+}
+
+priv fn clone_position(p: arteria.cdc.Position) -> arteria.cdc.Position {
+    match p {
+        .SqlServer { lsn, seqval } => .SqlServer { lsn: lsn.clone(), seqval: seqval.clone() },
+        .MongoDb { resume_token, operation_time_ms, operation_time_inc } => .MongoDb {
+            resume_token: resume_token.clone(),
+            operation_time_ms: operation_time_ms,
+            operation_time_inc: operation_time_inc,
+        },
+        .Postgres { lsn } => .Postgres { lsn: lsn },
+        .MariaDb { gtid } => .MariaDb { gtid: gtid.clone() },
+    }
 }
 
 pub fn make_owner(source_id: str) -> str needs { std.sys.Clock, std.sys.Random } {
@@ -110,7 +184,7 @@ pub fn open_live_client(move cfg: EngineConfig) -> arteria.client.Client needs {
     arteria.client.Client.new(client_cfg)
 }
 
-pub fn close_live_client(move client: arteria.client.Client) needs { std.sys.Net, std.sys.Poll } {
+pub fn close_live_client(move client: arteria.client.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     arteria.client.Client.close(move client)
 }
 
@@ -125,21 +199,375 @@ pub fn pipeline_args(cfg: EngineConfig) -> arteria.cdc.PipelineConfig {
     }
 }
 
+/// Resolved SQL Server table descriptors from `[[source.tables]]`, or the legacy single-table
+/// fields when no table array is configured.
+pub fn sql_table_descriptors(cfg: EngineConfig) -> Vec<arteria.cdc.sqlserver.TableDescriptor> {
+    let configured = configured_source_tables(cfg)
+    let out = Vec.with_capacity<arteria.cdc.sqlserver.TableDescriptor>(if configured.len() > 0 { configured.len() } else { 1 })
+    if configured.len() > 0 {
+        for i in 0..configured.len() {
+            let t = configured[i]
+            out.push(arteria.cdc.sqlserver.TableDescriptor {
+                table: t.table.clone(),
+                capture_instance: t.capture_instance.clone(),
+            })
+        }
+    } else {
+        out.push(arteria.cdc.sqlserver.TableDescriptor {
+            table: cfg.source_table.clone(),
+            capture_instance: cfg.source_capture_instance.clone(),
+        })
+    }
+    out
+}
+
+/// Whether SQL Server multi-table mode (per-table checkpoints and `SqlServerMultiSource`) is active.
+pub fn is_multi_table_sql(cfg: EngineConfig) -> bool {
+    cfg.source_kind.trim() == "sqlserver" && sql_table_descriptors(cfg).len() > 1
+}
+
+/// Resolved MongoDB collection allow-list from `[[source.tables]]` (empty means all collections
+/// in database-watch mode or the legacy single collection otherwise).
+pub fn mongo_collections(cfg: EngineConfig) -> Vec<str> {
+    let configured = configured_source_tables(cfg)
+    let out = Vec.with_capacity<str>(configured.len())
+    for i in 0..configured.len() {
+        let t = configured[i]
+        if t.table.len() > 0 { out.push(t.table.clone()) }
+    }
+    out
+}
+
+/// Whether MongoDB database-watch mode is active.
+pub fn mongo_watch_database(cfg: EngineConfig) -> bool {
+    if cfg.source_mongo_watch_database { return true }
+    configured_source_tables(cfg).len() > 0
+}
+
+/// Checkpoint key for `table` under `cfg`: SQL multi-table uses per-table keys; legacy single
+/// table and MongoDB shared-cursor sources keep `cdc:v1:checkpoint:<source>`.
+pub fn checkpoint_key_for_cfg(cfg: EngineConfig, source: str, table: str) -> str {
+    arteria.cdc.checkpoint_key_for(source, table, !is_multi_table_sql(cfg))
+}
+
+/// `(table, checkpoint_key)` pairs for status/rewind commands.
+pub fn configured_checkpoint_entries(cfg: EngineConfig, source: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if is_multi_table_sql(cfg) {
+        let descs = sql_table_descriptors(cfg)
+        for i in 0..descs.len() {
+            let key = arteria.cdc.checkpoint_key_for(source, descs[i].table.clone(), false)
+            out.push((descs[i].table.clone(), key))
+        }
+    } else {
+        let table = if cfg.source_kind.trim() == "mongodb" {
+            cfg.source_mongo_collection.clone()
+        } else {
+            let descs = sql_table_descriptors(cfg)
+            if descs.len() > 0 { descs[0].table.clone() } else { cfg.source_table.clone() }
+        }
+        out.push((table, arteria.cdc.checkpoint_key(source)))
+    }
+    out
+}
+
+/// Table names whose snapshot state belongs to this source configuration.
+pub fn configured_snapshot_tables(cfg: EngineConfig) -> Vec<str> {
+    let out = Vec.new<str>()
+    if cfg.source_kind.trim() == "mongodb" {
+        let cols = mongo_collections(cfg)
+        if cols.len() > 0 {
+            for i in 0..cols.len() { out.push(cols[i].clone()) }
+        } else if cfg.source_mongo_collection.len() > 0 {
+            out.push(cfg.source_mongo_collection.clone())
+        }
+    } else if cfg.source_kind.trim() != "mongodb" {
+        let descs = sql_table_descriptors(cfg)
+        for i in 0..descs.len() {
+            if descs[i].table.len() > 0 && !out.contains(descs[i].table.clone()) { out.push(descs[i].table.clone()) }
+        }
+    } else if cfg.source_table.len() > 0 {
+        out.push(cfg.source_table.clone())
+    }
+    out
+}
+
+/// Per-table fault classification.
+@derive(Copy, Eq, Show)
+pub enum TableFaultKind {
+    Io
+    RetentionGap
+    Rejected
+    Unsupported
+    Protocol
+    Auth
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableFaultAction {
+    ReopenSource
+    QuarantineTable
+    Fatal
+}
+
+pub fn table_fault_name(kind: TableFaultKind) -> str {
+    match kind {
+        .Io => "io",
+        .RetentionGap => "retention_gap",
+        .Rejected => "rejected",
+        .Unsupported => "unsupported",
+        .Protocol => "protocol",
+        .Auth => "auth",
+    }
+}
+
+pub fn table_fault_kind(e: arteria.cdc.SourceError) -> TableFaultKind {
+    match e {
+        .Io(_) => .Io,
+        .RetentionGap { .. } => .RetentionGap,
+        .Rejected(_) => .Rejected,
+        .Unsupported(_) => .Unsupported,
+        .Protocol(_) => .Protocol,
+        .Auth(_) => .Auth,
+    }
+}
+
+/// Classifies a source error for one table under the configured error policy. Auth and global
+/// connection faults stay fatal/reopen; per-table faults quarantine only when configured.
+pub fn table_fault_action(kind: TableFaultKind, policy: SourceErrorPolicy) -> TableFaultAction {
+    match kind {
+        .Io => .ReopenSource,
+        .Auth => .Fatal,
+        .RetentionGap | .Rejected | .Unsupported | .Protocol => if policy is .QuarantineTable {
+            .QuarantineTable
+        } else {
+            .Fatal
+        },
+    }
+}
+
+/// Quarantine state machine for one table/collection.
+@derive(Eq, Show)
+pub struct TableHealth {
+    pub quarantined: bool = false,
+    pub fault: str = "",
+    pub reason: str = "",
+}
+
+pub fn table_health_after_fault(
+    move health: TableHealth,
+    kind: TableFaultKind,
+    policy: SourceErrorPolicy,
+    reason: str,
+) -> (TableHealth, TableFaultAction, bool) {
+    let action = table_fault_action(kind, policy)
+    if action is .QuarantineTable {
+        if health.quarantined { return (health, action, false) }
+        return (TableHealth { quarantined: true, fault: table_fault_name(kind), reason: reason.clone() }, action, true)
+    }
+    (health, action, false)
+}
+
+/// Human-readable fault for a capture metadata status; `None` when active.
+pub fn capture_status_fault(status: arteria.cdc.sqlserver.TableCaptureStatus) -> Option<(str, str)> {
+    match status.event {
+        .Active => .None,
+        .Missing => .Some(("rejected", "capture instance '${status.configured_instance}' is missing for table '${status.table}'")),
+        .Rotated { from, to } => .Some(("rejected", "capture instance '${from}' was rotated to '${to}' for table '${status.table}'")),
+        .PendingRotation { active, newer } => .Some(("rejected", "capture instance '${active}' has pending rotation to '${newer}' for table '${status.table}'")),
+    }
+}
+
+/// Fair deficit/round-robin scheduler grant for one table in a tick.
+@derive(Copy, Eq, Show)
+pub struct TickGrant {
+    pub table_index: u64
+    pub max_events: u64
+}
+
+@derive(Eq, Show)
+pub struct SchedulerTickPlan {
+    pub grants: Vec<TickGrant>
+    pub next_cursor: u64
+    pub deficits: Vec<i64>
+}
+
+/// Per-ready-table quantum distributed within one tick's event budget.
+pub fn scheduler_quantum(max_events: u64, ready_count: u64) -> u64 {
+    if max_events == 0 || ready_count == 0 { return 0 }
+    std.num.max(max_events / ready_count, 1)
+}
+
+/// Plans one fair round-robin tick: each ready table receives its accumulated deficit (capped),
+/// then grants are handed out in cyclic order until the tick event budget is exhausted. Ready
+/// tables skipped because the budget ran out stay at the front of the next tick via `next_cursor`.
+pub fn plan_scheduler_tick(
+    ready: [bool],
+    deficits: [i64],
+    start_cursor: u64,
+    max_events: u64,
+    quantum: u64,
+    deficit_cap: i64,
+) -> SchedulerTickPlan {
+    let n = ready.len()
+    let next_deficits = Vec.with_capacity<i64>(n)
+    let ready_count: u64 = 0
+    for i in 0..n {
+        let base = if i < deficits.len() { deficits[i] } else { 0 }
+        if ready[i] {
+            ready_count += 1
+            let raised = base + quantum.to_i64()
+            next_deficits.push(std.num.min(raised, deficit_cap))
+        } else {
+            next_deficits.push(base)
+        }
+    }
+    let grants = Vec.new<TickGrant>()
+    if n == 0 || max_events == 0 || ready_count == 0 || quantum == 0 {
+        return SchedulerTickPlan { grants, next_cursor: start_cursor, deficits: next_deficits }
+    }
+    let cursor_start = if n == 0 { 0 } else { start_cursor % n }
+    let cursor = cursor_start
+    let remaining = max_events
+    let examined: u64 = 0
+    while remaining > 0 && examined < ready_count {
+        if ready[cursor] {
+            let available = if next_deficits[cursor] > 0 { next_deficits[cursor].to_u64() } else { 0 }
+            if available > 0 {
+                let granted = std.num.min(available, remaining)
+                grants.push(TickGrant { table_index: cursor, max_events: granted })
+                next_deficits[cursor] = next_deficits[cursor] - granted.to_i64()
+                remaining -= granted
+            }
+            examined += 1
+        }
+        cursor = (cursor + 1) % n
+    }
+    SchedulerTickPlan { grants, next_cursor: cursor, deficits: next_deficits }
+}
+
+/// Refunds budget a table did not use back into its deficit (capped), keeping long-term fairness.
+pub fn scheduler_refund_deficit(deficit: i64, granted: u64, delivered: u64, cap: i64) -> i64 {
+    let used = std.num.min(granted, delivered)
+    let unused = granted - used
+    std.num.min(deficit + unused.to_i64(), cap)
+}
+
+/// Per-table adaptive poll pacing: work keeps the table hot; an empty poll backs off toward
+/// `poll_wait_ms`.
+pub fn table_poll_schedule_after(
+    had_work: bool,
+    current_idle_ms: u64,
+    poll_wait_ms: u64,
+    now_ms: u64,
+) -> (u64, u64) {
+    if had_work { return (0, now_ms) }
+    let delay = idle_delay_ms(current_idle_ms, poll_wait_ms)
+    (delay, now_ms.saturating_add(delay))
+}
+
+/// Message span for one table inside a coalesced multi-table publish batch.
+@derive(Copy, Eq, Show)
+pub struct ConfirmSpan {
+    pub table_index: u64
+    pub count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConfirmDecision {
+    pub table_index: u64,
+    pub start: u64,
+    pub count: u64,
+    pub commit: bool,
+    pub reject_index: u64 = 0,
+    pub reject_code: u16 = 0,
+}
+
+/// Maps coalesced confirm codes back to per-table checkpoint commit decisions. A table commits
+/// only when every one of its confirms is zero-code.
+pub fn confirm_decisions(spans: [ConfirmSpan], codes: [u16]) -> Vec<ConfirmDecision> {
+    let out = Vec.with_capacity<ConfirmDecision>(spans.len())
+    let offset: u64 = 0
+    for s in spans {
+        let commit = true
+        let first_bad: u64 = 0
+        let first_code: u16 = 0
+        for j in 0..s.count {
+            let idx = offset + j
+            let code: u16 = if idx < codes.len() { codes[idx] } else { 1 }
+            if code != 0 && commit && first_code == 0 {
+                commit = false
+                first_bad = idx
+                first_code = code
+            }
+        }
+        out.push(ConfirmDecision {
+            table_index: s.table_index,
+            start: offset,
+            count: s.count,
+            commit,
+            reject_index: first_bad,
+            reject_code: first_code,
+        })
+        offset += s.count
+    }
+    out
+}
+
+/// A quarantined collection/table for per-table filtered routing.
+@derive(Eq, Show)
+pub struct QuarantinedTable {
+    pub table: str,
+    pub reason: str = "",
+}
+
+pub fn is_table_quarantined(table: str, quarantined: [QuarantinedTable]) -> bool {
+    for q in quarantined {
+        if q.table == table { return true }
+    }
+    false
+}
+
+/// Drops records belonging to quarantined collections while preserving order of the rest.
+/// Position-only advancement still uses the batch's shared next_position.
+pub fn filter_quarantined_records(
+    move records: Vec<arteria.cdc.ChangeRecord>,
+    quarantined: [QuarantinedTable],
+) -> (Vec<arteria.cdc.ChangeRecord>, u64) {
+    let kept = Vec.with_capacity<arteria.cdc.ChangeRecord>(records.len())
+    let dropped: u64 = 0
+    for r in move records {
+        if is_table_quarantined(r.table, quarantined) {
+            dropped += 1
+        } else {
+            kept.push(r)
+        }
+    }
+    (kept, dropped)
+}
+
 priv fn sql_source_config(cfg: EngineConfig) -> arteria.cdc.sqlserver.Config {
+    let descs = sql_table_descriptors(cfg)
+    let table = if descs.len() > 0 { descs[0].table.clone() } else { cfg.source_table.clone() }
+    let capture = if descs.len() > 0 { descs[0].capture_instance.clone() } else { cfg.source_capture_instance.clone() }
     arteria.cdc.sqlserver.Config {
         connection_string: cfg.source_connection.clone(),
         source_id: cfg.source_id.clone(),
-        table: cfg.source_table.clone(),
-        capture_instance: cfg.source_capture_instance.clone(),
+        table,
+        capture_instance: capture,
     }
 }
 
 priv fn mongo_source_config(cfg: EngineConfig) -> arteria.cdc.mongodb.MongoConfig {
+    let watch_db = mongo_watch_database(cfg)
+    let collections = mongo_collections(cfg)
     arteria.cdc.mongodb.MongoConfig {
         source_id: cfg.source_id.clone(),
         uri: cfg.source_connection.clone(),
         database: cfg.source_mongo_database.clone(),
         collection: cfg.source_mongo_collection.clone(),
+        watch_database: watch_db,
+        collections,
         full_document: cfg.source_mongo_full_document.clone(),
         // `startAfter` is valid for ordinary and post-`invalidate` tokens, so a restart after
         // collection drop/rename can resume without the `resumeAfter` invalidate error (260).
@@ -154,6 +582,37 @@ priv fn read_checkpoint_raw(source: str) -> Option<Vec<u8>> needs { KvBackend } 
         .Ok(value) => value,
         .Err(e) => fail RunError.Kv(e),
     }
+}
+
+priv fn read_checkpoint_key_retry(
+    key: str,
+    source: str,
+    lease_at_ms: u64,
+    lease_ttl_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> Option<Vec<u8>>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    let deadline_ms = kv_deadline_ms(source, lease_at_ms, lease_ttl_ms)
+    let got: Result<Option<Vec<u8>>, KvRetryFailure> = try kv_get_budget(key, deadline_ms, signals)
+    match got {
+        .Ok(value) => value,
+        .Err(failure) => fail kv_failure_to_run(failure, lease_ttl_ms > 0 && source.len() > 0, "read checkpoint"),
+    }
+}
+
+priv fn read_checkpoint_raw_retry(
+    source: str,
+    lease_at_ms: u64,
+    lease_ttl_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> Option<Vec<u8>>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    read_checkpoint_key_retry(
+        arteria.cdc.checkpoint_key(source), source, lease_at_ms, lease_ttl_ms, signals)?
 }
 
 priv fn validate_source_kind(kind: str) -> () fails { RunError } {
@@ -195,21 +654,314 @@ priv fn decode_checkpoint(raw: Option<Vec<u8>>, kind: str) -> arteria.cdc.Positi
     }
 }
 
-priv fn acquire_lease(source: str, owner: str, ttl_ms: u64) -> () needs { KvBackend, std.sys.Clock } fails { RunError } {
+priv fn kv_retry_delay_ms(attempt: u64, deadline_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = runtime_wall_ms()
+    if now >= deadline_ms { return 0 }
+    let remaining = deadline_ms - now
+    let delay = jittered_backoff_ms(attempt, 100, 2_000, retry_sample())
+    std.num.min(delay, remaining)
+}
+
+priv fn kv_get_budget(
+    key: str,
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> Option<Vec<u8>>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<Option<Vec<u8>>, arteria.cdc.KvError> = try KvBackend.get(key)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_put_if_absent_budget(
+    key: str,
+    value: [u8],
+    ttl_ms: u64,
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> bool
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<bool, arteria.cdc.KvError> = try KvBackend.put_if_absent(key, value, ttl_ms)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_put_if_absent_many_budget(
+    writes: [arteria.cdc.KvWrite],
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> Vec<bool>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<Vec<bool>, arteria.cdc.KvError> = try KvBackend.put_if_absent_many(writes)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_cas_budget(
+    key: str,
+    expected: Option<Vec<u8>>,
+    new_value: [u8],
+    ttl_ms: u64,
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> bool
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<bool, arteria.cdc.KvError> = try KvBackend.cas(key, expected, new_value, ttl_ms)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_cas_many_budget(
+    ops: [arteria.cdc.KvCas],
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> Vec<bool>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<Vec<bool>, arteria.cdc.KvError> = try KvBackend.cas_many(ops)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_renew_lease_budget(
+    key: str,
+    owner: str,
+    ttl_ms: u64,
+    deadline_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> bool
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { KvRetryFailure }
+{
+    let attempt: u64 = 0
+    loop {
+        if signal_pending(signals) { fail KvRetryFailure.Interrupted }
+        let res: Result<bool, arteria.cdc.KvError> = try KvBackend.renew_lease(key, owner, ttl_ms)
+        match res {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if !kv_error_recoverable(e) { fail KvRetryFailure.Fatal(e) }
+                if runtime_wall_ms() >= deadline_ms { fail KvRetryFailure.Exhausted(e) }
+                let delay = kv_retry_delay_ms(attempt, deadline_ms)
+                if !sleep_idle(delay, signals) { fail KvRetryFailure.Interrupted }
+                attempt += 1
+            },
+        }
+    }
+}
+
+priv fn kv_deadline_ms(source: str, lease_at_ms: u64, lease_ttl_ms: u64) -> u64 needs { std.sys.Clock } {
+    if source.len() > 0 && lease_ttl_ms > 0 {
+        lease_safe_deadline_ms(lease_at_ms, lease_ttl_ms)
+    } else {
+        std.u64.saturating_add(runtime_wall_ms(), 30_000)
+    }
+}
+
+priv fn kv_failure_to_run(move failure: KvRetryFailure, fence_on_exhaust: bool, what: str) -> RunError {
+    match move failure {
+        .Fatal(e) => RunError.Kv(e),
+        .Exhausted(e) => if fence_on_exhaust {
+            RunError.LeaseFenced("${what}: lease margin exhausted (${std.text.show(e)})")
+        } else {
+            RunError.Kv(e)
+        },
+        .Interrupted => RunError.Interrupted,
+    }
+}
+
+priv fn renew_lease(
+    source: str,
+    owner: str,
+    ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> u64
+    needs { KvBackend, std.sys.Stdio, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    let key = arteria.cdc.lease_key(source)
+    let now0 = runtime_wall_ms()
+    if ttl_ms > 0 && lease_deadline_passed(now0, lease_at_ms, ttl_ms) {
+        log.record(LogEvent.error(EVENT_LEASE_LOST, "lease renewal deadline passed", [
+            ("arteria.cdc.source.id", source.clone()),
+        ]))
+        fail RunError.LeaseFenced("lease ${key} renewal deadline passed")
+    }
+    let deadline_ms: u64 = if ttl_ms == 0 {
+        std.u64.saturating_add(now0, 30_000)
+    } else {
+        lease_safe_deadline_ms(lease_at_ms, ttl_ms)
+    }
+    let renewed: Result<bool, KvRetryFailure> = try kv_renew_lease_budget(key, owner, ttl_ms, deadline_ms, signals)
+    match move renewed {
+        .Ok(true) => runtime_wall_ms(),
+        .Ok(false) => {
+            log.record(LogEvent.error(EVENT_LEASE_LOST, "lease lost", [
+                ("arteria.cdc.source.id", source.clone()),
+            ]))
+            fail RunError.Lease("lease ${key} lost")
+        },
+        .Err(KvRetryFailure.Fatal(e)) => fail RunError.Kv(e),
+        .Err(KvRetryFailure.Exhausted(e)) => {
+            log.record(LogEvent.error(EVENT_LEASE_LOST, "lease renewal failed", [
+                ("arteria.cdc.source.id", source.clone()),
+                ("error.message", std.text.show(e.clone())),
+            ]))
+            fail RunError.LeaseFenced("lease ${key} renewal not confirmed before safe deadline")
+        },
+        .Err(KvRetryFailure.Interrupted) => fail RunError.Interrupted,
+    }
+}
+
+priv fn guard_lease(
+    source: str,
+    owner: str,
+    ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+    force: bool,
+) -> u64
+    needs { KvBackend, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    if source.len() == 0 || ttl_ms == 0 { return lease_at_ms }
+    let now = runtime_wall_ms()
+    if lease_deadline_passed(now, lease_at_ms, ttl_ms) {
+        fail RunError.LeaseFenced("lease for ${source} passed its safe renewal window")
+    }
+    if force || now.saturating_sub(lease_at_ms) >= lease_renew_interval_ms(ttl_ms) {
+        return renew_lease(source, owner, ttl_ms, lease_at_ms, signals, log)?
+    }
+    lease_at_ms
+}
+
+priv fn sleep_with_lease(
+    delay_ms: u64,
+    source: str,
+    owner: str,
+    ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> u64
+    needs { KvBackend, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    if signal_pending(signals) { fail RunError.Interrupted }
+    if delay_ms == 0 { return lease_at_ms }
+    loop (left: u64 = delay_ms, at: u64 = lease_at_ms) {
+        if signal_pending(signals) { fail RunError.Interrupted }
+        let updated: u64 = guard_lease(source, owner, ttl_ms, at, signals, log, false)?
+        if left == 0 { break updated }
+        let step = std.num.min(left, 50)
+        if !sleep_idle(step, signals) { fail RunError.Interrupted }
+        continue(left - step, updated)
+    }
+}
+
+priv fn acquire_lease(
+    source: str,
+    owner: str,
+    ttl_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> u64
+    needs { KvBackend, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
     let key = arteria.cdc.lease_key(source)
     let value = std.bytes.of_str(owner)
-    let deadline_ms = runtime_wall_ms() + ttl_ms * 2 + 1_000
+    let deadline_ms = std.u64.saturating_add(runtime_wall_ms(), std.u64.saturating_add(std.u64.saturating_mul(ttl_ms, 2), 1_000))
     loop {
-        let first: Result<bool, arteria.cdc.KvError> = try KvBackend.put_if_absent(key, value.view_of(), ttl_ms)
+        if signal_pending(signals) { fail RunError.Interrupted }
+        let first: Result<bool, KvRetryFailure> = try kv_put_if_absent_budget(key, value.view_of(), ttl_ms, deadline_ms, signals)
         let acquired = match first {
             .Ok(v) => v,
-            .Err(e) => fail RunError.Kv(e),
+            .Err(failure) => fail kv_failure_to_run(failure, false, "acquire lease"),
         }
-        if acquired { return }
-        let current_res: Result<Option<Vec<u8>>, arteria.cdc.KvError> = try KvBackend.get(key)
+        if acquired {
+            log.record(LogEvent.info(EVENT_LEASE_ACQUIRED, "lease acquired", [
+                ("arteria.cdc.source.id", source.clone()),
+                ("arteria.cdc.lease.ttl_ms", "${ttl_ms}"),
+            ]))
+            return runtime_wall_ms()
+        }
+        let current_res: Result<Option<Vec<u8>>, KvRetryFailure> = try kv_get_budget(key, deadline_ms, signals)
         let current = match current_res {
             .Ok(v) => v,
-            .Err(e) => fail RunError.Kv(e),
+            .Err(failure) => fail kv_failure_to_run(failure, false, "acquire lease"),
         }
         match current {
             .Some(raw) => {
@@ -218,35 +970,64 @@ priv fn acquire_lease(source: str, owner: str, ttl_ms: u64) -> () needs { KvBack
                     .Err(_) => "",
                 }
                 if text == owner {
-                    renew_lease(source, owner, ttl_ms)?
-                    return
+                    let confirmed = renew_lease(source, owner, ttl_ms, runtime_wall_ms(), signals, log)?
+                    log.record(LogEvent.info(EVENT_LEASE_ACQUIRED, "lease acquired", [
+                        ("arteria.cdc.source.id", source.clone()),
+                        ("arteria.cdc.lease.ttl_ms", "${ttl_ms}"),
+                    ]))
+                    return confirmed
                 }
             },
-            .None => continue,
+            .None => (),
         }
-        if runtime_wall_ms() >= deadline_ms {
+        let now = runtime_wall_ms()
+        if now >= deadline_ms {
             fail RunError.Lease("lease ${key} is held by another engine")
         }
-        std.sys.Clock.sleep(std.time.nanos(250_000_000))
+        let delay = std.num.min(250, deadline_ms - now)
+        if !sleep_idle(delay, signals) { fail RunError.Interrupted }
     }
 }
 
-priv fn renew_lease(source: str, owner: str, ttl_ms: u64) -> () needs { KvBackend } fails { RunError } {
-    let key = arteria.cdc.lease_key(source)
-    let renewed: Result<bool, arteria.cdc.KvError> = try KvBackend.renew_lease(key, owner, ttl_ms)
-    match renewed {
-        .Ok(true) => (),
-        .Ok(false) => fail RunError.Lease("lease ${key} lost"),
-        .Err(e) => fail RunError.Kv(e.clone()),
-    }
-}
-
-priv fn release_lease(source: str, owner: str) needs { KvBackend } {
+priv fn release_lease(source: str, owner: str, log: Logger) needs { KvBackend, std.sys.Stdio, std.sys.Clock } {
     let key = arteria.cdc.lease_key(source)
     let released: Result<bool, arteria.cdc.KvError> = try KvBackend.release_lease(key, owner)
     match released {
-        .Ok(_) => (),
+        .Ok(_) => log.record(LogEvent.info(EVENT_LEASE_RELEASED, "lease released", [("arteria.cdc.source.id", source.clone())])),
         .Err(_) => (),
+    }
+}
+
+/// Strict fail-closed classification for source failures.
+pub fn source_error_recoverable(e: arteria.cdc.SourceError) -> bool {
+    match e {
+        .Io(_) => true,
+        .Auth(_) | .Unsupported(_) | .Protocol(_) |
+        .RetentionGap { expected: _, available: _ } | .Rejected(_) => false,
+    }
+}
+
+/// Strict fail-closed classification for KV failures.
+pub fn kv_error_recoverable(e: arteria.cdc.KvError) -> bool {
+    match e {
+        .Io(_) | .Timeout | .Unavailable => true,
+        .Invalid(_) => false,
+    }
+}
+
+/// Broker error codes that permit idempotent retry of the same publish batch.
+pub fn broker_code_retryable(code: arteria.wire.Code) -> bool {
+    match code {
+        .Busy | .ShuttingDown | .Internal | .Full => true,
+        _ => false,
+    }
+}
+
+/// True for per-message confirm rejections that are transient on a single-node broker.
+pub fn confirm_code_retryable(code: u16) -> bool {
+    match arteria.wire.Code.from_u16(code) {
+        .Some(c) => broker_code_retryable(c),
+        .None => false,
     }
 }
 
@@ -256,8 +1037,44 @@ pub fn client_error_retryable(e: arteria.client.Error) -> bool {
     match e {
         .Io(_) => true,
         .Closed(_, _) => true,
-        .Broker(code, _) => code == .ShuttingDown || code == .Internal,
+        .Broker(code, _) => broker_code_retryable(code),
         .Config(_) | .Protocol(_) => false,
+    }
+}
+
+/// Best-effort idle keepalive: pings the broker through the client's normal reconnect path so
+/// idle producer connections stay warm and recover after a broker restart. Never fails the loop.
+priv fn keepalive_client(mut client: arteria.client.Client)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+{
+    let pinged: Result<(), arteria.client.Error> = try client.ping()
+    match pinged {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Strict classification for pipeline failures (only transient confirm rejections retry).
+pub fn pipeline_error_recoverable(e: arteria.cdc.PipelineError) -> bool {
+    match e {
+        .Source(se) => source_error_recoverable(se),
+        .Kv(ke) => kv_error_recoverable(ke),
+        .ConfirmRejected { index: _, code } => confirm_code_retryable(code),
+        .Publish(_) | .ConfirmCount { expected: _, got: _ } |
+        .CheckpointConflict { source: _ } | .Codec(_) |
+        .SourceMismatch { expected: _, got: _ } => false,
+    }
+}
+
+/// Strict classification for runtime errors: fatal failures stay fatal, transient ones recover.
+pub fn run_error_recoverable(e: RunError) -> bool {
+    match e {
+        .Config(_) | .Lease(_) | .Interrupted | .Checkpoint(_) => false,
+        .LeaseFenced(_) => true,
+        .Source(se) => source_error_recoverable(se),
+        .Kv(ke) => kv_error_recoverable(ke),
+        .Client(ce) => client_error_retryable(ce),
+        .Pipeline(pe) => pipeline_error_recoverable(pe),
     }
 }
 
@@ -278,34 +1095,66 @@ priv fn clone_publish_messages(
     out
 }
 
-priv fn write_blob_writes(writes: [arteria.cdc.KvWrite], m: EngineMetrics) needs { KvBackend } fails { RunError } {
+priv fn write_blob_writes(
+    writes: [arteria.cdc.KvWrite],
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+    m: EngineMetrics,
+) -> ()
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
     if writes.len() == 0 { return }
-    let put_res: Result<Vec<bool>, arteria.cdc.KvError> = try KvBackend.put_if_absent_many(writes)
+    let put_res: Result<Vec<bool>, KvRetryFailure> = try kv_put_if_absent_many_budget(writes, deadline_ms, signals)
     match put_res {
         .Ok(_) => (),
-        .Err(e) => {
+        .Err(failure) => {
             m.record_blob_put_failure()
-            fail RunError.Kv(e)
+            fail kv_failure_to_run(failure, fence_on_exhaust, "blob write")
         },
     }
 }
 
-priv fn publish_wire(
-    move messages: Vec<arteria.cdc.PublishMessage>,
+priv fn declare_topic_if_needed(
+    topic: str,
+    topics: TopicSettings,
     mut client: arteria.client.Client,
     mut declared_topics: Set<str>,
-) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { RunError } {
+) -> () needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs } fails { RunError } {
+    if declared_topics.contains(topic) { return }
+    let decl_res: Result<(), arteria.client.Error> = try {
+        if topics.min_age_ms > 0 || topics.partitions > 0 {
+            let _ = client.declare_topic_with(topic, topics.partitions, 0, 0, topics.min_age_ms)?
+        } else {
+            let _ = client.declare_topic(topic, 0)?
+        }
+    }
+    match decl_res {
+        .Ok(_) => {
+            let _ = declared_topics.insert(topic.clone())
+        },
+        .Err(e) => {
+            // A transport failure keeps the declaration in the client's reconnect replay list,
+            // so remember it locally to avoid sending a duplicate declaration on retry.
+            if client_error_retryable(e) {
+                let _ = declared_topics.insert(topic.clone())
+            }
+            fail RunError.Client(e)
+        },
+    }
+}
+
+priv fn publish_wire_codes(
+    move messages: Vec<arteria.cdc.PublishMessage>,
+    mut client: arteria.client.Client,
+    topics: TopicSettings,
+    mut declared_topics: Set<str>,
+) -> Vec<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs } fails { RunError } {
     let published_count = messages.len()
     let wire_messages = Vec.with_capacity<arteria.wire.Message>(published_count)
     for msg in move messages {
-        if !declared_topics.contains(msg.topic.clone()) {
-            let decl_res: Result<(), arteria.client.Error> = try client.declare_topic(msg.topic, 0)
-            match decl_res {
-                .Ok(_) => (),
-                .Err(e) => fail RunError.Client(e),
-            }
-            let _ = declared_topics.insert(msg.topic.clone())
-        }
+        declare_topic_if_needed(msg.topic, topics, mut client, mut declared_topics)?
         wire_messages.push(arteria.wire.Message {
             topic: msg.topic,
             key: msg.key,
@@ -314,6 +1163,8 @@ priv fn publish_wire(
             body: msg.body,
         })
     }
+    // Pinned `arteria.client` (>=30fce39) splits frames by `session.max_frame` and refills the
+    // sliding inflight window continuously, so one call pipelines large multi-table batches.
     let publish_res: Result<Vec<arteria.wire.Outcome>, arteria.client.Error> = try client.publish_batch(move wire_messages)
     let outcomes = match publish_res {
         .Ok(v) => v,
@@ -325,11 +1176,26 @@ priv fn publish_wire(
             got: outcomes.len(),
         })
     }
+    let codes = Vec.with_capacity<u16>(outcomes.len())
     for i in 0..outcomes.len() {
-        if outcomes[i].code != 0 {
+        codes.push(outcomes[i].code)
+    }
+    codes
+}
+
+priv fn publish_wire(
+    move messages: Vec<arteria.cdc.PublishMessage>,
+    mut client: arteria.client.Client,
+    topics: TopicSettings,
+    mut declared_topics: Set<str>,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs } fails { RunError } {
+    let published_count = messages.len()
+    let codes = publish_wire_codes(move messages, mut client, topics, mut declared_topics)?
+    for i in 0..codes.len() {
+        if codes[i] != 0 {
             fail RunError.Pipeline(arteria.cdc.PipelineError.ConfirmRejected {
                 index: i,
-                code: outcomes[i].code,
+                code: codes[i],
             })
         }
     }
@@ -338,53 +1204,105 @@ priv fn publish_wire(
 
 priv fn publish_prepared(
     prepared: arteria.cdc.PreparedBatch,
+    source_id: str,
     mut client: arteria.client.Client,
+    topics: TopicSettings,
     lease_source: str,
     owner: str,
+    lease_ttl_ms: u64,
+    lease_at_ms: u64,
     max_attempts: u64,
     m: EngineMetrics,
     mut declared_topics: Set<str>,
-    lease_ttl_ms: u64,
-) -> PublishedBatch
-    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> (PublishedBatch, u64)
+    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
-    write_blob_writes(prepared.writes.view_of(), m)?
-    if lease_source.len() > 0 {
-        renew_lease(lease_source, owner, lease_ttl_ms)?
+    let lease_active = lease_source.len() > 0 && lease_ttl_ms > 0
+    let lease_at = lease_at_ms
+    if lease_active && prepared.writes.len() > 0 {
+        // Renew immediately before writing durable blobs so a slow blob upload cannot outlive the lease.
+        lease_at = guard_lease(lease_source, owner, lease_ttl_ms, lease_at, signals, log, true)?
     }
-    let delay_ms: u64 = 100
+    let blob_deadline_ms = kv_deadline_ms(lease_source, lease_at, lease_ttl_ms)
+    write_blob_writes(prepared.writes.view_of(), blob_deadline_ms, lease_active, signals, m)?
     let attempts: u64 = 0
+    let retry_index: u64 = 0
     loop {
+        if signal_pending(signals) { fail RunError.Interrupted }
+        if lease_active {
+            lease_at = guard_lease(lease_source, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        }
         attempts += 1
         let messages = clone_publish_messages(prepared.messages.view_of())
-        let attempt: Result<u64, RunError> = try publish_wire(move messages, mut client, mut declared_topics)
+        let attempt: Result<u64, RunError> = try publish_wire(move messages, mut client, topics, mut declared_topics)
         match attempt {
             .Ok(published) => {
-                if lease_source.len() > 0 {
-                    renew_lease(lease_source, owner, lease_ttl_ms)?
+                if lease_active {
+                    lease_at = guard_lease(lease_source, owner, lease_ttl_ms, lease_at, signals, log, false)?
                 }
                 m.record_publish(published, prepared.offloaded, prepared.bytes_uncompressed, prepared.bytes_compressed)
-                return PublishedBatch {
+                log.record(LogEvent.info(EVENT_BATCH_PUBLISHED, "batch published", [
+                    ("arteria.cdc.source.id", source_id.clone()),
+                    ("arteria.cdc.published", "${published}"),
+                    ("arteria.cdc.offloaded", "${prepared.offloaded}"),
+                    ("arteria.cdc.chunked", "${prepared.chunked}"),
+                    ("arteria.cdc.bytes.uncompressed", "${prepared.bytes_uncompressed}"),
+                    ("arteria.cdc.bytes.compressed", "${prepared.bytes_compressed}"),
+                    ("arteria.cdc.attempts", "${attempts}"),
+                ]))
+                return (PublishedBatch {
                     published,
                     offloaded: prepared.offloaded,
                     chunked: prepared.chunked,
                     last_position: prepared.last_position.clone(),
-                }
+                }, lease_at)
             },
-            .Err(failure) => match failure {
-                .Client(e) => {
-                    declared_topics.clear()
-                    if !client_error_retryable(e) || (max_attempts > 0 && attempts >= max_attempts) {
-                        fail RunError.Client(e)
+            .Err(failure) => {
+                let retry_delay_ms = jittered_backoff_ms(retry_index, 100, 2_000, retry_sample())
+                match move failure {
+                    .Client(e) => {
+                        // The client remembers declarations and replays them on reconnect; keep
+                        // the local set so reconnects never trigger duplicate declarations.
+                        if !client_error_retryable(e) || (max_attempts > 0 && attempts >= max_attempts) {
+                            fail RunError.Client(e)
+                        }
+                        log.record(LogEvent.warn(EVENT_CLIENT_RETRY, "retrying Arteria publish", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.attempts", "${attempts}"),
+                            ("arteria.cdc.retry_delay_ms", "${retry_delay_ms}"),
+                            ("error.message", std.text.show(e)),
+                        ]))
+                    },
+                    .Pipeline(pe) => {
+                        // The connection is still alive after an idempotent confirm rejection; topics stay declared.
+                        if !pipeline_error_recoverable(pe) || (max_attempts > 0 && attempts >= max_attempts) {
+                            fail RunError.Pipeline(pe)
+                        }
+                        log.record(LogEvent.warn(EVENT_CLIENT_RETRY, "retrying Arteria publish", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.attempts", "${attempts}"),
+                            ("arteria.cdc.retry_delay_ms", "${retry_delay_ms}"),
+                            ("error.message", std.text.show(pe)),
+                        ]))
+                    },
+                    other => fail other,
+                }
+                if lease_active {
+                    lease_at = guard_lease(lease_source, owner, lease_ttl_ms, lease_at, signals, log, false)?
+                    let now = runtime_wall_ms()
+                    let deadline = lease_safe_deadline_ms(lease_at, lease_ttl_ms)
+                    if now >= deadline {
+                        fail RunError.LeaseFenced("lease for ${source_id} passed its safe renewal window during publish retry")
                     }
-                    if lease_source.len() > 0 {
-                        renew_lease(lease_source, owner, lease_ttl_ms)?
-                    }
-                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000))
-                    delay_ms = std.num.min(delay_ms * 2, 2_000)
-                },
-                other => fail other,
+                    let sleep_ms = std.num.min(retry_delay_ms, deadline - now)
+                    lease_at = sleep_with_lease(sleep_ms, lease_source, owner, lease_ttl_ms, lease_at, signals, log)?
+                } else {
+                    if !sleep_idle(retry_delay_ms, signals) { fail RunError.Interrupted }
+                }
+                retry_index += 1
             },
         }
     }
@@ -394,48 +1312,63 @@ priv fn publish_records(
     pipe_cfg: arteria.cdc.PipelineConfig,
     move records: Vec<arteria.cdc.ChangeRecord>,
     mut client: arteria.client.Client,
+    topics: TopicSettings,
     m: EngineMetrics,
     mut declared_topics: Set<str>,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
 ) -> PublishedBatch
-    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
+    let source_id = pipe_cfg.source_id.clone()
     let prepared_res: Result<arteria.cdc.PreparedBatch, arteria.cdc.PipelineError> = try arteria.cdc.prepare_batch(pipe_cfg, move records)
     let prepared = match prepared_res {
         .Ok(p) => p,
         .Err(e) => fail RunError.Pipeline(e),
     }
-    publish_prepared(prepared, mut client, "", "", 1, m, mut declared_topics, 0)?
+    let published_pair = publish_prepared(
+        prepared, source_id, mut client, topics, "", "", 0, 0, 1, m, mut declared_topics, signals, log)?
+    let (published, _) = published_pair
+    published
 }
 
 priv fn publish_records_retry(
     pipe_cfg: arteria.cdc.PipelineConfig,
     move records: Vec<arteria.cdc.ChangeRecord>,
     mut client: arteria.client.Client,
+    topics: TopicSettings,
     lease_source: str,
     owner: str,
+    lease_ttl_ms: u64,
+    lease_at_ms: u64,
     max_attempts: u64,
     m: EngineMetrics,
     mut declared_topics: Set<str>,
-    lease_ttl_ms: u64,
-) -> PublishedBatch
-    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    signals: std.sys.SignalWatcher,
+    mut enc_scratch: arteria.cdc.CodecScratch,
+    log: Logger,
+) -> (PublishedBatch, u64)
+    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
-    let prepared_res: Result<arteria.cdc.PreparedBatch, arteria.cdc.PipelineError> = try arteria.cdc.prepare_batch(pipe_cfg, move records)
+    let source_id = pipe_cfg.source_id.clone()
+    let prepared_res: Result<arteria.cdc.PreparedBatch, arteria.cdc.PipelineError> = try arteria.cdc.prepare_batch_with_scratch(pipe_cfg, move records, mut enc_scratch)
     let prepared = match prepared_res {
         .Ok(p) => p,
         .Err(e) => fail RunError.Pipeline(e),
     }
-    publish_prepared(prepared, mut client, lease_source, owner, max_attempts, m, mut declared_topics, lease_ttl_ms)?
+    publish_prepared(
+        prepared, source_id, mut client, topics, lease_source, owner, lease_ttl_ms, lease_at_ms, max_attempts,
+        m, mut declared_topics, signals, log)?
 }
 
-priv fn commit_checkpoint(
+priv fn commit_checkpoint_key(
+    key: str,
     source: str,
     current: Option<Vec<u8>>,
     position: arteria.cdc.Position,
 ) -> () needs { KvBackend } fails { RunError } {
-    let key = arteria.cdc.checkpoint_key(source)
     let encoded = std.bytes.of_str(std.json.encode(position))
     let swapped_res: Result<bool, arteria.cdc.KvError> = try KvBackend.cas(key, current, encoded.view_of(), 0)
     let swapped = match swapped_res {
@@ -445,6 +1378,88 @@ priv fn commit_checkpoint(
     if !swapped {
         fail RunError.Checkpoint("checkpoint CAS conflict for ${source}")
     }
+}
+
+priv fn commit_checkpoint(
+    source: str,
+    current: Option<Vec<u8>>,
+    position: arteria.cdc.Position,
+) -> () needs { KvBackend } fails { RunError } {
+    commit_checkpoint_key(arteria.cdc.checkpoint_key(source), source, current, position)?
+}
+
+priv fn commit_checkpoint_key_retry(
+    key: str,
+    source: str,
+    current: Option<Vec<u8>>,
+    position: arteria.cdc.Position,
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+) -> () needs { KvBackend, std.sys.Clock, std.sys.Signals } fails { RunError } {
+    let encoded = std.bytes.of_str(std.json.encode(position))
+    let swapped_res: Result<bool, KvRetryFailure> = try kv_cas_budget(key, current, encoded.view_of(), 0, deadline_ms, signals)
+    let swapped = match swapped_res {
+        .Ok(v) => v,
+        .Err(failure) => fail kv_failure_to_run(failure, fence_on_exhaust, "checkpoint CAS"),
+    }
+    if !swapped {
+        fail RunError.Checkpoint("checkpoint CAS conflict for ${source}")
+    }
+}
+
+/// Runs one batched checkpoint CAS and returns a verified per-op success flag. An op whose CAS
+/// reported `false` (for example because an earlier sub-batch committed before a transport error
+/// and the whole batch was retried) is read back once: a stored value already equal to `value`
+/// counts as committed; any other value stays `false` so the caller fails closed on conflict.
+priv fn cas_checkpoint_many_verified(
+    ops: [arteria.cdc.KvCas],
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+) -> Vec<bool>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    if ops.len() == 0 { return [] }
+    let raw_res: Result<Vec<bool>, KvRetryFailure> = try kv_cas_many_budget(ops, deadline_ms, signals)
+    let raw: Vec<bool> = match raw_res {
+        .Ok(v) => v,
+        .Err(failure) => fail kv_failure_to_run(failure, fence_on_exhaust, "checkpoint CAS"),
+    }
+    if raw.len() != ops.len() {
+        fail RunError.Kv(arteria.cdc.KvError.Io("checkpoint cas_many result count mismatch"))
+    }
+    let out = Vec.with_capacity<bool>(ops.len())
+    for i in 0..ops.len() {
+        if raw[i] {
+            out.push(true)
+        } else {
+            let cur_res: Result<Option<Vec<u8>>, KvRetryFailure> = try kv_get_budget(ops[i].key, deadline_ms, signals)
+            let cur: Option<Vec<u8>> = match cur_res {
+                .Ok(v) => v,
+                .Err(failure) => fail kv_failure_to_run(failure, fence_on_exhaust, "checkpoint CAS verify"),
+            }
+            let already = match cur {
+                .Some(bytes) => std.bytes.eq(bytes.view_of(), ops[i].value.view_of()),
+                .None => false,
+            }
+            out.push(already)
+        }
+    }
+    out
+}
+
+priv fn commit_checkpoint_retry(
+    source: str,
+    current: Option<Vec<u8>>,
+    position: arteria.cdc.Position,
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+) -> () needs { KvBackend, std.sys.Clock, std.sys.Signals } fails { RunError } {
+    commit_checkpoint_key_retry(
+        arteria.cdc.checkpoint_key(source), source, current, position, deadline_ms, fence_on_exhaust, signals)?
 }
 
 priv fn is_checkpoint_at(current: Option<Vec<u8>>, position: arteria.cdc.Position) -> bool {
@@ -459,7 +1474,7 @@ priv fn open_sql(cfg: EngineConfig) -> arteria.cdc.sqlserver.SqlServerSource
     fails { RunError }
 {
     let opened: Result<arteria.cdc.sqlserver.SqlServerSource, arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerSource.open(sql_source_config(cfg))
-    match opened {
+    match move opened {
         .Ok(source) => source,
         .Err(e) => fail RunError.Source(e),
     }
@@ -470,9 +1485,127 @@ priv fn open_mongo(cfg: EngineConfig) -> arteria.cdc.mongodb.MongoSource
     fails { RunError }
 {
     let opened: Result<arteria.cdc.mongodb.MongoSource, arteria.cdc.SourceError> = try arteria.cdc.mongodb.MongoSource.open(mongo_source_config(cfg))
-    match opened {
+    match move opened {
         .Ok(source) => source,
         .Err(e) => fail RunError.Source(e),
+    }
+}
+
+priv fn open_sql_supervised(
+    cfg: EngineConfig,
+    source_id: str,
+    owner: str,
+    lease_ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> (arteria.cdc.sqlserver.SqlServerSource, u64)
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    loop (lease_at: u64 = lease_at_ms, attempt: u64 = 0) {
+        if signal_pending(signals) { fail RunError.Interrupted }
+        let lease_now: u64 = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        let opened: Result<arteria.cdc.sqlserver.SqlServerSource, RunError> = try open_sql(cfg)
+        match move opened {
+            .Ok(source) => {
+                let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerSource.validate(mut source)
+                match valid {
+                    .Ok(_) => return (source, lease_now),
+                    .Err(e) => {
+                        arteria.cdc.sqlserver.SqlServerSource.close(move source)
+                        if !source_error_recoverable(e) { fail RunError.Source(e) }
+                        log.record(LogEvent.warn(EVENT_POLL_FAILED, "source validation failed", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.source.kind", "sqlserver"),
+                            ("error.message", std.text.show(e)),
+                        ]))
+                        let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                        let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                        match slept {
+                            .Ok(ms) => continue(ms, attempt + 1),
+                            .Err(e2) => fail e2,
+                        }
+                    },
+                }
+            },
+            .Err(failure) => match move failure {
+                .Source(e) => {
+                    if !source_error_recoverable(e) { fail RunError.Source(e) }
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "source open failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", "sqlserver"),
+                        ("error.message", std.text.show(e)),
+                    ]))
+                    let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(ms, attempt + 1),
+                        .Err(e2) => fail e2,
+                    }
+                },
+                other => fail other,
+            },
+        }
+    }
+}
+
+priv fn open_mongo_supervised(
+    cfg: EngineConfig,
+    source_id: str,
+    owner: str,
+    lease_ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> (arteria.cdc.mongodb.MongoSource, u64)
+    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    loop (lease_at: u64 = lease_at_ms, attempt: u64 = 0) {
+        if signal_pending(signals) { fail RunError.Interrupted }
+        let lease_now: u64 = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        let opened: Result<arteria.cdc.mongodb.MongoSource, RunError> = try open_mongo(cfg)
+        match move opened {
+            .Ok(source) => {
+                let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.mongodb.MongoSource.validate(mut source)
+                match valid {
+                    .Ok(_) => return (source, lease_now),
+                    .Err(e) => {
+                        arteria.cdc.mongodb.MongoSource.close(move source)
+                        if !source_error_recoverable(e) { fail RunError.Source(e) }
+                        log.record(LogEvent.warn(EVENT_POLL_FAILED, "source validation failed", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.source.kind", "mongodb"),
+                            ("error.message", std.text.show(e)),
+                        ]))
+                        let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                        let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                        match slept {
+                            .Ok(ms) => continue(ms, attempt + 1),
+                            .Err(e2) => fail e2,
+                        }
+                    },
+                }
+            },
+            .Err(failure) => match move failure {
+                .Source(e) => {
+                    if !source_error_recoverable(e) { fail RunError.Source(e) }
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "source open failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", "mongodb"),
+                        ("error.message", std.text.show(e)),
+                    ]))
+                    let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(ms, attempt + 1),
+                        .Err(e2) => fail e2,
+                    }
+                },
+                other => fail other,
+            },
+        }
     }
 }
 
@@ -488,7 +1621,7 @@ priv fn poll_sql(
 {
     let polled: Result<arteria.cdc.Batch, arteria.cdc.SourceError> = try source.poll_batch(
         from, max_events, max_bytes, poll_wait_ms)
-    match polled {
+    match move polled {
         .Ok(batch) => batch,
         .Err(e) => fail RunError.Source(e),
     }
@@ -506,21 +1639,22 @@ priv fn poll_mongo(
 {
     let polled: Result<arteria.cdc.Batch, arteria.cdc.SourceError> = try source.poll_batch(
         from, max_events, max_bytes, poll_wait_ms)
-    match polled {
+    match move polled {
         .Ok(batch) => batch,
         .Err(e) => fail RunError.Source(e),
     }
 }
 
-pub fn run_sql(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher) -> Result<RunSummary, RunError>
-    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+pub fn run_sql(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher, log: Logger) -> Result<RunSummary, RunError>
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
 {
-    try run_sql_impl(cfg, opts, owner, mut client, m, signals)
+    try run_sql_impl(cfg, opts, owner, mut client, m, signals, log)
 }
 
 priv fn apply_polled_batch(
     source_id: str,
     pipe_cfg: arteria.cdc.PipelineConfig,
+    topics: TopicSettings,
     opts: Options,
     move records: Vec<arteria.cdc.ChangeRecord>,
     move next_position: Option<arteria.cdc.Position>,
@@ -529,30 +1663,57 @@ priv fn apply_polled_batch(
     m: EngineMetrics,
     mut declared_topics: Set<str>,
     lease_ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
     summary: RunSummary,
-) -> (Option<arteria.cdc.Position>, u64, RunSummary)
-    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    mut enc_scratch: arteria.cdc.CodecScratch,
+    log: Logger,
+) -> (Option<arteria.cdc.Position>, u64, RunSummary, u64)
+    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
+    let lease_active = source_id.len() > 0 && lease_ttl_ms > 0
+    let lease_at = if lease_active {
+        guard_lease(source_id, owner, lease_ttl_ms, lease_at_ms, signals, log, false)?
+    } else {
+        lease_at_ms
+    }
     let target_opt: Option<arteria.cdc.Position> = match next_position {
         .Some(p) => .Some(p),
         .None => if records.len() > 0 { .Some(records[records.len() - 1].position.clone()) } else { .None },
     }
     let .Some(target) = target_opt else {
-        return (.None, records.len(), summary)
+        return (.None, records.len(), summary, lease_at)
     }
-    let current = read_checkpoint_raw(source_id)?
+    let current = read_checkpoint_raw_retry(source_id, lease_at, lease_ttl_ms, signals)?
     let record_count = records.len()
     let updated = summary
     if !is_checkpoint_at(current, target) {
         if record_count > 0 {
             let started_ns = runtime_wall_ns()
-            let published = publish_records_retry(
-                pipe_cfg, move records, mut client, source_id, owner,
-                if opts.once { 4 } else { 0 }, m, mut declared_topics, lease_ttl_ms)?
-            commit_checkpoint(source_id, current, target)?
+            let publish_pair = publish_records_retry(
+                pipe_cfg, move records, mut client, topics, source_id, owner,
+                lease_ttl_ms, lease_at, if opts.once { 4 } else { 0 },
+                m, mut declared_topics, signals, mut enc_scratch, log)?
+            let (published, lease_after_publish) = publish_pair
+            lease_at = lease_after_publish
+            // Keep lease renewed on its timer cadence while still fencing past the safe window.
+            if lease_active {
+                lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+            }
+            let deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+            let ckpt_started_ns = runtime_wall_ns()
+            commit_checkpoint_retry(source_id, current, target, deadline_ms, lease_active, signals)?
+            m.record_checkpoint_seconds(elapsed_ns_since(ckpt_started_ns))
             let elapsed_ns = if runtime_wall_ns() > started_ns { runtime_wall_ns() - started_ns } else { 0 }
             m.record_commit_seconds(elapsed_ns.to_f64() / 1_000_000_000.0)
+            log.record(LogEvent.info(EVENT_CHECKPOINT_COMMITTED, "checkpoint committed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.records", "${record_count}"),
+                ("arteria.cdc.published", "${published.published}"),
+                ("arteria.cdc.offloaded", "${published.offloaded}"),
+                ("arteria.cdc.chunked", "${published.chunked}"),
+            ]))
             updated.polls += 1
             updated.published += published.published
             updated.offloaded += published.offloaded
@@ -560,22 +1721,26 @@ priv fn apply_polled_batch(
         } else {
             // Position-only advance (for example a Mongo invalidate stop): no payload to
             // publish, but the checkpoint must move so the next poll can resume.
-            commit_checkpoint(source_id, current, target)?
+            if lease_active {
+                lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+            }
+            let deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+            commit_checkpoint_retry(source_id, current, target, deadline_ms, lease_active, signals)?
+            log.record(LogEvent.info(EVENT_CHECKPOINT_COMMITTED, "checkpoint committed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.records", "0"),
+            ]))
         }
     }
-    (.Some(target), record_count, updated)
+    (.Some(target), record_count, updated, lease_at)
 }
 
-priv fn run_sql_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher) -> RunSummary
-    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+priv fn run_sql_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher, log: Logger) -> RunSummary
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
-    let source = open_sql(cfg)?
-    defer { arteria.cdc.sqlserver.SqlServerSource.close(move source) }
-    let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerSource.validate(mut source)
-    match valid {
-        .Ok(_) => (),
-        .Err(e) => fail RunError.Source(e),
+    if is_multi_table_sql(cfg) {
+        return run_sql_multi_impl(cfg, opts, owner, mut client, m, signals, log)?
     }
     let source_id = cfg.source_id.clone()
     let pipe_cfg = pipeline_args(cfg)
@@ -583,97 +1748,1394 @@ priv fn run_sql_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: a
     let max_bytes = cfg.max_bytes
     let poll_wait_ms = cfg.poll_wait_ms
     let lease_ttl_ms = cfg.lease_ttl_ms
-    acquire_lease(source_id, owner, lease_ttl_ms)?
-    defer release_lease(source_id, owner)
-    let initial_raw = read_checkpoint_raw(source_id)?
+    let summary = RunSummary {}
+    let acquired: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+    let lease_started_ms = match acquired {
+        .Ok(v) => v,
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    defer release_lease(source_id, owner, log)
+    let source_opt: Option<arteria.cdc.sqlserver.SqlServerSource> = .None
+    defer {
+        match move source_opt {
+            .Some(s) => arteria.cdc.sqlserver.SqlServerSource.close(move s),
+            .None => (),
+        }
+    }
+    let initial_raw = read_checkpoint_raw_retry(source_id, lease_started_ms, lease_ttl_ms, signals)?
     let initial_from = decode_checkpoint(initial_raw, cfg.source_kind)?
     let declared_topics = Set.new<str>()
-    let lease_started_ms = runtime_wall_ms()
-    let summary = RunSummary {}
-    loop (from: arteria.cdc.Position = initial_from, idle_delay: u64 = 0, lease_at_ms: u64 = lease_started_ms) {
-        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
-        let lease_at_after: u64 = if runtime_wall_ms().saturating_sub(lease_at_ms) >= lease_renew_interval_ms(lease_ttl_ms) {
-            renew_lease(source_id, owner, lease_ttl_ms)?
-            runtime_wall_ms()
-        } else {
-            lease_at_ms
+    let enc_scratch = arteria.cdc.CodecScratch.new()
+    loop (from: arteria.cdc.Position = initial_from, idle_delay: u64 = 0, lease_at_ms: u64 = lease_started_ms, source_retry: u64 = 0) {
+        if signal_pending(signals) { break }
+        let lease_now: u64 = lease_at_ms
+        if source_opt is .None {
+            let opened: Result<(arteria.cdc.sqlserver.SqlServerSource, u64), RunError> = try open_sql_supervised(
+                cfg, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+            match move opened {
+                .Ok(pair) => {
+                    let (src, lease_after_open) = pair
+                    let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerSource>>(mut source_opt, .Some(src))
+                    match old {
+                        .Some(stale) => arteria.cdc.sqlserver.SqlServerSource.close(move stale),
+                        .None => (),
+                    }
+                    lease_now = lease_after_open
+                    log.record(LogEvent.info(EVENT_SOURCE_OPENED, "source opened", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                    ]))
+                    log.record(LogEvent.info(EVENT_SOURCE_VALIDATED, "source validated", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                    ]))
+                },
+                .Err(.Interrupted) => break,
+                .Err(.LeaseFenced(_)) => {
+                    let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                    match re {
+                        .Ok(ms) => continue(clone_position(from), idle_delay, ms, source_retry),
+                        .Err(.Interrupted) => break,
+                        .Err(e) => fail e,
+                    }
+                },
+                .Err(e) => fail e,
+            }
         }
-        let batch = poll_sql(mut source, from, max_events, max_bytes, poll_wait_ms)?
+        let guarded: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_now, signals, log, false)
+        let lease_before_poll = match guarded {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(clone_position(from), idle_delay, ms, source_retry),
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        let held = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerSource>>(mut source_opt, .None)
+        let .Some(src) = held else {
+            fail RunError.Config("SQL source handle missing before poll")
+        }
+        let poll_started_ns = runtime_wall_ns()
+        let polled: Result<arteria.cdc.Batch, RunError> = try poll_sql(mut src, clone_position(from), max_events, max_bytes, poll_wait_ms)
+        m.record_poll_seconds(elapsed_ns_since(poll_started_ns))
+        let batch = match move polled {
+            .Ok(b) => {
+                let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerSource>>(mut source_opt, .Some(src))
+                match old {
+                    .Some(stale) => arteria.cdc.sqlserver.SqlServerSource.close(move stale),
+                    .None => (),
+                }
+                b
+            },
+            .Err(failure) => {
+                let recoverable = run_error_recoverable(failure)
+                let error_text = std.text.show(failure)
+                arteria.cdc.sqlserver.SqlServerSource.close(move src)
+                if recoverable {
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "poll failed; reopening source", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                        ("error.message", error_text),
+                    ]))
+                    let delay = jittered_backoff_ms(source_retry, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(
+                        delay, source_id, owner, lease_ttl_ms, lease_before_poll, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(clone_position(from), idle_delay, ms, source_retry + 1),
+                        .Err(.Interrupted) => break,
+                        .Err(.LeaseFenced(_)) => {
+                            let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                            match re {
+                                .Ok(ms) => continue(clone_position(from), idle_delay, ms, source_retry + 1),
+                                .Err(.Interrupted) => break,
+                                .Err(e) => fail e,
+                            }
+                        },
+                        .Err(e) => fail e,
+                    }
+                } else {
+                    log.record(LogEvent.error(EVENT_POLL_FAILED, "poll failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                        ("error.message", error_text),
+                    ]))
+                    fail failure
+                }
+            },
+        }
         let arteria.cdc.Batch { records, next_position, .. } = batch
-        let (target_opt, record_count, next_summary) = apply_polled_batch(
-            source_id, pipe_cfg, opts, move records, move next_position, mut client, owner,
-            m, mut declared_topics, lease_ttl_ms, summary)?
+        let applied: Result<(Option<arteria.cdc.Position>, u64, RunSummary, u64), RunError> = try apply_polled_batch(
+            source_id, pipe_cfg, topic_settings_of(cfg), opts, move records, move next_position, mut client, owner,
+            m, mut declared_topics, lease_ttl_ms, lease_before_poll, signals, summary, mut enc_scratch, log)
+        let (target_opt, record_count, next_summary, lease_after_apply) = match move applied {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(clone_position(from), idle_delay, ms, 0),
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
         summary = next_summary
         let .Some(target) = target_opt else {
             if opts.once { break }
+            keepalive_client(mut client)
             let delay = idle_delay_ms(idle_delay, poll_wait_ms)
             if delay > 0 {
-                if !sleep_idle(delay, signals) { break }
+                let slept: Result<u64, RunError> = try sleep_with_lease(
+                    delay, source_id, owner, lease_ttl_ms, lease_after_apply, signals, log)
+                let lease_idle = match slept {
+                    .Ok(ms) => ms,
+                    .Err(.Interrupted) => break,
+                    .Err(.LeaseFenced(_)) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        match re {
+                            .Ok(ms) => continue(clone_position(from), delay, ms, 0),
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                    },
+                    .Err(e) => fail e,
+                }
+                continue(clone_position(from), delay, lease_idle, source_retry)
             }
-            continue(from, delay, lease_at_after)
+            continue(clone_position(from), delay, lease_after_apply, 0)
         }
         if record_count > 0 {
-            arteria.cdc.sqlserver.SqlServerSource.acknowledge(mut source, target)
+            let current_held = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerSource>>(mut source_opt, .None)
+            let .Some(live) = current_held else {
+                fail RunError.Config("SQL source handle missing before acknowledge")
+            }
+            arteria.cdc.sqlserver.SqlServerSource.acknowledge(mut live, target.clone())
+            let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerSource>>(mut source_opt, .Some(live))
+            match old {
+                .Some(stale) => arteria.cdc.sqlserver.SqlServerSource.close(move stale),
+                .None => (),
+            }
         }
         if opts.once { break }
-        continue(target, 0, lease_at_after)
+        continue(clone_position(target), 0, lease_after_apply, 0)
     }
     summary
 }
 
-pub fn run_mongo(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher) -> Result<RunSummary, RunError>
-    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals }
-{
-    try run_mongo_impl(cfg, opts, owner, mut client, m, signals)
+priv struct SqlTableRuntimeState {
+    pub descriptor: arteria.cdc.sqlserver.TableDescriptor,
+    pub checkpoint_key: str,
+    pub from: arteria.cdc.Position,
+    pub checkpoint_raw: Option<Vec<u8>>,
+    pub health: TableHealth,
+    pub idle_delay_ms: u64,
+    pub next_due_ms: u64,
+    pub deficit: i64,
 }
 
-priv fn run_mongo_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher) -> RunSummary
-    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+priv struct PolledTableBatch {
+    pub table_index: u64,
+    pub records: Vec<arteria.cdc.ChangeRecord>,
+    pub next_position: Option<arteria.cdc.Position>,
+}
+
+priv struct PendingPositionCommit {
+    pub table_index: u64,
+    pub target: arteria.cdc.Position,
+}
+
+priv fn sql_multi_config(
+    cfg: EngineConfig,
+    tables: Vec<arteria.cdc.sqlserver.TableDescriptor>,
+) -> arteria.cdc.sqlserver.MultiConfig {
+    arteria.cdc.sqlserver.MultiConfig {
+        connection_string: cfg.source_connection.clone(),
+        source_id: cfg.source_id.clone(),
+        tables: tables.clone(),
+        metadata_refresh_cycles: cfg.source_metadata_refresh_cycles,
+    }
+}
+
+priv fn open_sql_multi(
+    cfg: EngineConfig,
+    tables: Vec<arteria.cdc.sqlserver.TableDescriptor>,
+) -> arteria.cdc.sqlserver.SqlServerMultiSource
+    needs { arteria.cdc.sqlserver.OdbcSys }
     fails { RunError }
 {
-    let source = open_mongo(cfg)?
-    defer { arteria.cdc.mongodb.MongoSource.close(move source) }
-    let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.mongodb.MongoSource.validate(mut source)
-    match valid {
-        .Ok(_) => (),
+    let opened: Result<arteria.cdc.sqlserver.SqlServerMultiSource, arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerMultiSource.open(sql_multi_config(cfg, tables))
+    match move opened {
+        .Ok(source) => source,
         .Err(e) => fail RunError.Source(e),
     }
+}
+
+priv fn probe_sql_capture_statuses(
+    cfg: EngineConfig,
+    tables: Vec<arteria.cdc.sqlserver.TableDescriptor>,
+) -> Vec<arteria.cdc.sqlserver.TableCaptureStatus>
+    needs { arteria.cdc.sqlserver.OdbcSys }
+    fails { arteria.cdc.SourceError }
+{
+    let conn = arteria.cdc.sqlserver.connect(cfg.source_connection)?
+    defer arteria.cdc.sqlserver.disconnect(conn)
+    let scratch = std.bytes.Bytes.zeroed(65_536)
+    errdefer { let _ = std.bytes.Bytes.into_vec(move scratch) }
+    let rs = arteria.cdc.sqlserver.query_result_into(
+        conn, arteria.cdc.sqlserver.change_tables_metadata_sql(), 100_000, mut scratch)?
+    let meta = arteria.cdc.sqlserver.parse_capture_metadata(rs)?
+    let _ = std.bytes.Bytes.into_vec(move scratch)
+    arteria.cdc.sqlserver.detect_table_captures(tables.view_of(), meta.view_of())
+}
+
+priv fn run_error_is_rejected(e: RunError) -> bool {
+    match e {
+        .Source(se) => se is arteria.cdc.SourceError.Rejected(_),
+        _ => false,
+    }
+}
+
+priv fn open_sql_multi_supervised(
+    cfg: EngineConfig,
+    tables: Vec<arteria.cdc.sqlserver.TableDescriptor>,
+    source_id: str,
+    owner: str,
+    lease_ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> (arteria.cdc.sqlserver.SqlServerMultiSource, u64)
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    loop (lease_at: u64 = lease_at_ms, attempt: u64 = 0) {
+        if signal_pending(signals) { fail RunError.Interrupted }
+        let lease_now: u64 = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        let opened: Result<arteria.cdc.sqlserver.SqlServerMultiSource, RunError> = try open_sql_multi(cfg, tables)
+        match move opened {
+            .Ok(source) => {
+                let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerMultiSource.validate(mut source)
+                match valid {
+                    .Ok(_) => return (source, lease_now),
+                    .Err(e) => {
+                        arteria.cdc.sqlserver.SqlServerMultiSource.close(move source)
+                        if !source_error_recoverable(e) { fail RunError.Source(e) }
+                        log.record(LogEvent.warn(EVENT_POLL_FAILED, "source validation failed", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.source.kind", "sqlserver"),
+                            ("error.message", std.text.show(e)),
+                        ]))
+                        let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                        let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                        match slept {
+                            .Ok(ms) => continue(ms, attempt + 1),
+                            .Err(e2) => fail e2,
+                        }
+                    },
+                }
+            },
+            .Err(failure) => match move failure {
+                .Source(e) => {
+                    if !source_error_recoverable(e) { fail RunError.Source(e) }
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "source open failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", "sqlserver"),
+                        ("error.message", std.text.show(e)),
+                    ]))
+                    let delay = jittered_backoff_ms(attempt, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(delay, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(ms, attempt + 1),
+                        .Err(e2) => fail e2,
+                    }
+                },
+                other => fail other,
+            },
+        }
+    }
+}
+
+priv fn init_sql_table_states(
+    cfg: EngineConfig,
+    tables: Vec<arteria.cdc.sqlserver.TableDescriptor>,
+) -> Vec<SqlTableRuntimeState> {
+    let source_id = cfg.source_id.clone()
+    let out = Vec.with_capacity<SqlTableRuntimeState>(tables.len())
+    for i in 0..tables.len() {
+        let d = tables[i]
+        let key = checkpoint_key_for_cfg(cfg, source_id, d.table)
+        out.push(SqlTableRuntimeState {
+            descriptor: d.clone(),
+            checkpoint_key: key,
+            from: .SqlServer { lsn: "00000000000000000000", seqval: "00000000000000000000" },
+            checkpoint_raw: .None,
+            health: TableHealth {},
+            idle_delay_ms: 0,
+            next_due_ms: 0,
+            deficit: 0,
+        })
+    }
+    out
+}
+
+priv fn reload_sql_multi_checkpoints(
+    cfg: EngineConfig,
+    mut states: Vec<SqlTableRuntimeState>,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+) -> () needs { KvBackend, std.sys.Clock, std.sys.Signals } fails { RunError } {
+    let source_id = cfg.source_id.clone()
+    let ttl = cfg.lease_ttl_ms
+    for i in 0..states.len() {
+        let key = states[i].checkpoint_key.clone()
+        let raw = read_checkpoint_key_retry(key, source_id, lease_at_ms, ttl, signals)?
+        let kept = clone_raw_option(raw)
+        let pos = decode_checkpoint(kept, "sqlserver")?
+        states[i].from = pos
+        states[i].checkpoint_raw = clone_raw_option(raw)
+    }
+}
+
+priv struct QuarantineRecord {
+    pub source_id: str,
+    pub table: str,
+    pub fault_kind: str,
+    pub reason: str,
+}
+
+priv fn record_table_quarantine(
+    move rec: QuarantineRecord,
+    m: EngineMetrics,
+    log: Logger,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    m.record_table_quarantined()
+    log.record(LogEvent.error(EVENT_TABLE_QUARANTINED, "table quarantined", [
+        ("arteria.cdc.source.id", rec.source_id),
+        ("arteria.cdc.table", rec.table),
+        ("arteria.cdc.table.fault", rec.fault_kind),
+        ("error.message", rec.reason),
+    ]))
+}
+
+priv fn apply_sql_multi_tick(
+    cfg: EngineConfig,
+    pipe_cfg: arteria.cdc.PipelineConfig,
+    topics: TopicSettings,
+    mut client: arteria.client.Client,
+    opts: Options,
+    owner: str,
+    m: EngineMetrics,
+    mut declared_topics: Set<str>,
+    policy: SourceErrorPolicy,
+    mut states: Vec<SqlTableRuntimeState>,
+    state_to_source: [Option<u64>],
+    move polled: Vec<PolledTableBatch>,
+    mut src: arteria.cdc.sqlserver.SqlServerMultiSource,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    mut summary: RunSummary,
+    mut enc_scratch: arteria.cdc.CodecScratch,
+    log: Logger,
+) -> (RunSummary, u64)
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    fails { RunError }
+{
+    let source_id = cfg.source_id.clone()
+    let lease_ttl_ms = cfg.lease_ttl_ms
+    let lease_active = source_id.len() > 0 && lease_ttl_ms > 0
+    let lease_at = lease_at_ms
+
+    let flat = Vec.new<arteria.cdc.ChangeRecord>()
+    let spans = Vec.new<ConfirmSpan>()
+    let span_targets = Vec.new<arteria.cdc.Position>()
+    let position_only = Vec.new<PendingPositionCommit>()
+    for p in move polled {
+        let idx = p.table_index
+        let rec_count = p.records.len()
+        let target_opt: Option<arteria.cdc.Position> = match p.next_position {
+            .Some(pos) => .Some(pos),
+            .None => if rec_count > 0 { .Some(p.records[rec_count - 1].position.clone()) } else { .None },
+        }
+        let .Some(target) = target_opt else { continue }
+        if rec_count > 0 {
+            spans.push(ConfirmSpan { table_index: idx, count: rec_count })
+            span_targets.push(target)
+            for r in move p.records {
+                flat.push(r)
+            }
+        } else {
+            position_only.push(PendingPositionCommit { table_index: idx, target })
+        }
+    }
+
+    let fatal_confirm_index: Option<u64> = .None
+    let fatal_confirm_code: u16 = 0
+    if flat.len() > 0 {
+        let encode_started_ns = runtime_wall_ns()
+        let prepared_res: Result<arteria.cdc.PreparedBatch, arteria.cdc.PipelineError> = try arteria.cdc.prepare_batch_with_scratch(pipe_cfg, move flat, mut enc_scratch)
+        let prepared = match prepared_res {
+            .Ok(p) => p,
+            .Err(e) => fail RunError.Pipeline(e),
+        }
+        m.record_encode_seconds(elapsed_ns_since(encode_started_ns))
+        if lease_active {
+            lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, true)?
+        }
+        let blob_deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+        write_blob_writes(prepared.writes.view_of(), blob_deadline_ms, lease_active, signals, m)?
+
+        let max_attempts: u64 = if opts.once { 4 } else { 0 }
+        let attempts: u64 = 0
+        let retry_index: u64 = 0
+        let publish_started_ns = runtime_wall_ns()
+        let codes: Vec<u16> = loop {
+            if signal_pending(signals) { fail RunError.Interrupted }
+            if lease_active {
+                lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+            }
+            attempts += 1
+            let messages = clone_publish_messages(prepared.messages.view_of())
+            let attempt: Result<Vec<u16>, RunError> = try publish_wire_codes(
+                move messages, mut client, topics, mut declared_topics)
+            match move attempt {
+                .Ok(out) => {
+                    let has_retryable: bool = false
+                    let has_fatal_code: bool = false
+                    let first_retryable_index: u64 = 0
+                    let first_retryable_code: u16 = 0
+                    for i in 0..out.len() {
+                        let c = out[i]
+                        if c != 0 && confirm_code_retryable(c) {
+                            if !has_retryable { first_retryable_index = i; first_retryable_code = c }
+                            has_retryable = true
+                        } else if c != 0 {
+                            has_fatal_code = true
+                        }
+                    }
+                    if has_retryable && !has_fatal_code {
+                        if max_attempts > 0 && attempts >= max_attempts {
+                            fail RunError.Pipeline(arteria.cdc.PipelineError.ConfirmRejected {
+                                index: first_retryable_index,
+                                code: first_retryable_code,
+                            })
+                        }
+                        let retry_delay_ms = jittered_backoff_ms(retry_index, 100, 2_000, retry_sample())
+                        log.record(LogEvent.warn(EVENT_CLIENT_RETRY, "retrying Arteria publish", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.attempts", "${attempts}"),
+                            ("arteria.cdc.retry_delay_ms", "${retry_delay_ms}"),
+                            ("error.message", "confirm code ${first_retryable_code}"),
+                        ]))
+                        if lease_active {
+                            lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+                            let now = runtime_wall_ms()
+                            let deadline = lease_safe_deadline_ms(lease_at, lease_ttl_ms)
+                            if now >= deadline {
+                                fail RunError.LeaseFenced("lease for ${source_id} passed its safe renewal window during publish retry")
+                            }
+                            let sleep_ms = std.num.min(retry_delay_ms, deadline - now)
+                            lease_at = sleep_with_lease(sleep_ms, source_id, owner, lease_ttl_ms, lease_at, signals, log)?
+                        } else if !sleep_idle(retry_delay_ms, signals) {
+                            fail RunError.Interrupted
+                        }
+                        retry_index += 1
+                        continue
+                    }
+                    break move out
+                },
+                .Err(failure) => {
+                    let retry_delay_ms = jittered_backoff_ms(retry_index, 100, 2_000, retry_sample())
+                    match move failure {
+                        .Client(e) => {
+                            if !client_error_retryable(e) || (max_attempts > 0 && attempts >= max_attempts) {
+                                fail RunError.Client(e)
+                            }
+                            log.record(LogEvent.warn(EVENT_CLIENT_RETRY, "retrying Arteria publish", [
+                                ("arteria.cdc.source.id", source_id.clone()),
+                                ("arteria.cdc.attempts", "${attempts}"),
+                                ("arteria.cdc.retry_delay_ms", "${retry_delay_ms}"),
+                                ("error.message", std.text.show(e)),
+                            ]))
+                        },
+                        .Pipeline(pe) => {
+                            if !pipeline_error_recoverable(pe) || (max_attempts > 0 && attempts >= max_attempts) {
+                                fail RunError.Pipeline(pe)
+                            }
+                            log.record(LogEvent.warn(EVENT_CLIENT_RETRY, "retrying Arteria publish", [
+                                ("arteria.cdc.source.id", source_id.clone()),
+                                ("arteria.cdc.attempts", "${attempts}"),
+                                ("arteria.cdc.retry_delay_ms", "${retry_delay_ms}"),
+                                ("error.message", std.text.show(pe)),
+                            ]))
+                        },
+                        other => fail other,
+                    }
+                    if lease_active {
+                        lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+                        let now = runtime_wall_ms()
+                        let deadline = lease_safe_deadline_ms(lease_at, lease_ttl_ms)
+                        if now >= deadline {
+                            fail RunError.LeaseFenced("lease for ${source_id} passed its safe renewal window during publish retry")
+                        }
+                        let sleep_ms = std.num.min(retry_delay_ms, deadline - now)
+                        lease_at = sleep_with_lease(sleep_ms, source_id, owner, lease_ttl_ms, lease_at, signals, log)?
+                    } else if !sleep_idle(retry_delay_ms, signals) {
+                        fail RunError.Interrupted
+                    }
+                    retry_index += 1
+                },
+            }
+        }
+
+        m.record_publish_seconds(elapsed_ns_since(publish_started_ns))
+        if lease_active {
+            lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        }
+        let ckpt_started_ns = runtime_wall_ns()
+        let decisions = confirm_decisions(spans.view_of(), codes.view_of())
+        let confirmed_messages: u64 = 0
+        let committed_tables: u64 = 0
+        let main_ckpts = Vec.new<PendingPositionCommit>()
+        let main_counts = Vec.new<u64>()
+        for di in 0..decisions.len() {
+            let dec = decisions[di]
+            let idx = dec.table_index
+            if dec.commit {
+                main_ckpts.push(PendingPositionCommit { table_index: idx, target: span_targets[di].clone() })
+                main_counts.push(dec.count)
+            } else {
+                if policy is .QuarantineTable {
+                    let reason = "publish confirm rejected with code ${dec.reject_code}"
+                    let (next_health, _, newly) = table_health_after_fault(
+                        states[idx].health.clone(), .Rejected, policy, reason)
+                    states[idx].health = next_health
+                    if newly {
+                        record_table_quarantine(
+                            move QuarantineRecord {
+                                source_id: source_id.clone(),
+                                table: states[idx].descriptor.table.clone(),
+                                fault_kind: "confirm_rejected",
+                                reason: reason.clone(),
+                            }, m, log)
+                    }
+                } else if fatal_confirm_code == 0 {
+                    fatal_confirm_index = .Some(dec.reject_index)
+                    fatal_confirm_code = dec.reject_code
+                }
+            }
+        }
+        if main_ckpts.len() > 0 {
+            if lease_active {
+                lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+            }
+            let deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+            let ops = Vec.with_capacity<arteria.cdc.KvCas>(main_ckpts.len())
+            for i in 0..main_ckpts.len() {
+                let idx = main_ckpts[i].table_index
+                ops.push(arteria.cdc.KvCas {
+                    key: states[idx].checkpoint_key.clone(),
+                    expected: clone_raw_option(states[idx].checkpoint_raw),
+                    value: std.bytes.of_str(std.json.encode(main_ckpts[i].target)),
+                    ttl_ms: 0,
+                })
+            }
+            let verified = cas_checkpoint_many_verified(ops.view_of(), deadline_ms, lease_active, signals)?
+            for i in 0..main_ckpts.len() {
+                if !verified[i] {
+                    fail RunError.Checkpoint("checkpoint CAS conflict for ${source_id}")
+                }
+                let idx = main_ckpts[i].table_index
+                let target = main_ckpts[i].target.clone()
+                states[idx].from = target.clone()
+                states[idx].checkpoint_raw = .Some(ops[i].value.clone())
+                match state_to_source[idx] {
+                    .Some(source_idx) => arteria.cdc.sqlserver.SqlServerMultiSource.acknowledge(mut src, source_idx, target),
+                    .None => (),
+                }
+                confirmed_messages += main_counts[i]
+                committed_tables += 1
+                summary.polls += 1
+            }
+        }
+        m.record_checkpoint_seconds(elapsed_ns_since(ckpt_started_ns))
+        if lease_active {
+            lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        }
+        let full_commit = confirmed_messages == prepared.messages.len()
+        m.record_commit_seconds(elapsed_ns_since(encode_started_ns).to_f64() / 1_000_000_000.0)
+        m.record_publish(
+            confirmed_messages,
+            if full_commit { prepared.offloaded } else { 0 },
+            if full_commit { prepared.bytes_uncompressed } else { 0 },
+            if full_commit { prepared.bytes_compressed } else { 0 },
+        )
+        summary.published += confirmed_messages
+        if full_commit {
+            summary.offloaded += prepared.offloaded
+            summary.chunked += prepared.chunked
+        }
+        log.record(LogEvent.info(EVENT_BATCH_PUBLISHED, "batch published", [
+            ("arteria.cdc.source.id", source_id.clone()),
+            ("arteria.cdc.published", "${confirmed_messages}"),
+            ("arteria.cdc.offloaded", "${prepared.offloaded}"),
+            ("arteria.cdc.chunked", "${prepared.chunked}"),
+            ("arteria.cdc.bytes.uncompressed", "${prepared.bytes_uncompressed}"),
+            ("arteria.cdc.bytes.compressed", "${prepared.bytes_compressed}"),
+            ("arteria.cdc.attempts", "${attempts}"),
+            ("arteria.cdc.tables", "${committed_tables}"),
+        ]))
+        if fatal_confirm_code != 0 {
+            let bad_index = fatal_confirm_index ?? 0
+            fail RunError.Pipeline(arteria.cdc.PipelineError.ConfirmRejected {
+                index: bad_index,
+                code: fatal_confirm_code,
+            })
+        }
+    }
+
+    let pos_ckpts = Vec.new<PendingPositionCommit>()
+    for item in move position_only {
+        if is_checkpoint_at(clone_raw_option(states[item.table_index].checkpoint_raw), item.target) {
+            continue
+        }
+        pos_ckpts.push(item)
+    }
+    if pos_ckpts.len() > 0 {
+        if lease_active {
+            lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, false)?
+        }
+        let deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+        let ops = Vec.with_capacity<arteria.cdc.KvCas>(pos_ckpts.len())
+        for i in 0..pos_ckpts.len() {
+            let idx = pos_ckpts[i].table_index
+            ops.push(arteria.cdc.KvCas {
+                key: states[idx].checkpoint_key.clone(),
+                expected: clone_raw_option(states[idx].checkpoint_raw),
+                value: std.bytes.of_str(std.json.encode(pos_ckpts[i].target)),
+                ttl_ms: 0,
+            })
+        }
+        let verified = cas_checkpoint_many_verified(ops.view_of(), deadline_ms, lease_active, signals)?
+        for i in 0..pos_ckpts.len() {
+            if !verified[i] {
+                fail RunError.Checkpoint("checkpoint CAS conflict for ${source_id}")
+            }
+            let idx = pos_ckpts[i].table_index
+            let target = pos_ckpts[i].target.clone()
+            states[idx].from = target.clone()
+            states[idx].checkpoint_raw = .Some(ops[i].value.clone())
+            match state_to_source[idx] {
+                .Some(source_idx) => arteria.cdc.sqlserver.SqlServerMultiSource.acknowledge(mut src, source_idx, target),
+                .None => (),
+            }
+            log.record(LogEvent.info(EVENT_CHECKPOINT_COMMITTED, "checkpoint committed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.table", states[idx].descriptor.table.clone()),
+                ("arteria.cdc.records", "0"),
+            ]))
+        }
+    }
+    (summary, lease_at)
+}
+
+priv fn run_sql_multi_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher, log: Logger) -> RunSummary
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    fails { RunError }
+{
     let source_id = cfg.source_id.clone()
     let pipe_cfg = pipeline_args(cfg)
+    let topics = topic_settings_of(cfg)
+    let policy = source_error_policy(cfg)
+    let descs = sql_table_descriptors(cfg)
     let max_events = cfg.max_events
     let max_bytes = cfg.max_bytes
     let poll_wait_ms = cfg.poll_wait_ms
     let lease_ttl_ms = cfg.lease_ttl_ms
-    acquire_lease(source_id, owner, lease_ttl_ms)?
-    defer release_lease(source_id, owner)
-    let initial_raw = read_checkpoint_raw(source_id)?
+    let summary = RunSummary {}
+    let acquired: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+    let lease_started_ms = match acquired {
+        .Ok(v) => v,
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    defer release_lease(source_id, owner, log)
+    let states = init_sql_table_states(cfg, descs)
+    let loaded: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_started_ms, signals)
+    match loaded {
+        .Ok(_) => (),
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    let source_opt: Option<arteria.cdc.sqlserver.SqlServerMultiSource> = .None
+    defer {
+        match move source_opt {
+            .Some(s) => arteria.cdc.sqlserver.SqlServerMultiSource.close(move s),
+            .None => (),
+        }
+    }
+    let declared_topics = Set.new<str>()
+    let source_to_state = Vec.new<u64>()
+    let state_to_source = Vec.with_capacity<Option<u64>>(states.len())
+    let enc_scratch = arteria.cdc.CodecScratch.new()
+    for i in 0..states.len() {
+        state_to_source.push(.None)
+    }
+    let cap_deficit: i64 = std.num.max(max_events.to_i64() * 2, 1)
+    loop (lease_at_ms: u64 = lease_started_ms, source_retry: u64 = 0, round_cursor: u64 = 0) {
+        if signal_pending(signals) { break }
+        let lease_now = lease_at_ms
+        if source_opt is .None {
+            let active_states = Vec.new<u64>()
+            let active_tables = Vec.new<arteria.cdc.sqlserver.TableDescriptor>()
+            for i in 0..states.len() {
+                if !states[i].health.quarantined {
+                    active_states.push(i)
+                    active_tables.push(states[i].descriptor.clone())
+                }
+            }
+            if active_tables.len() > 0 {
+                let opened: Result<(arteria.cdc.sqlserver.SqlServerMultiSource, u64), RunError> = try open_sql_multi_supervised(
+                    cfg, active_tables, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+                match move opened {
+                    .Ok(pair) => {
+                        let (src, lease_after_open) = pair
+                        let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerMultiSource>>(mut source_opt, .Some(src))
+                        match old {
+                            .Some(stale) => arteria.cdc.sqlserver.SqlServerMultiSource.close(move stale),
+                            .None => (),
+                        }
+                        lease_now = lease_after_open
+                        source_to_state.clear()
+                        for ai in 0..active_states.len() {
+                            source_to_state.push(active_states[ai])
+                        }
+                        for i in 0..state_to_source.len() { state_to_source[i] = .None }
+                        for si in 0..source_to_state.len() {
+                            state_to_source[source_to_state[si]] = .Some(si)
+                        }
+                        log.record(LogEvent.info(EVENT_SOURCE_OPENED, "source opened", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.source.kind", "sqlserver"),
+                            ("arteria.cdc.tables", "${active_tables.len()}"),
+                        ]))
+                        log.record(LogEvent.info(EVENT_SOURCE_VALIDATED, "source validated", [
+                            ("arteria.cdc.source.id", source_id.clone()),
+                            ("arteria.cdc.source.kind", "sqlserver"),
+                        ]))
+                    },
+                    .Err(.Interrupted) => break,
+                    .Err(.LeaseFenced(_)) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        let lease_new = match re {
+                            .Ok(ms) => ms,
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                        match rl {
+                            .Ok(_) => (),
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        continue(lease_new, source_retry, round_cursor)
+                    },
+                    .Err(failure) => {
+                        let handled: bool = false
+                        if policy is .QuarantineTable && run_error_is_rejected(failure) {
+                            let probed: Result<Vec<arteria.cdc.sqlserver.TableCaptureStatus>, arteria.cdc.SourceError> = try probe_sql_capture_statuses(cfg, active_tables)
+                            match probed {
+                                .Ok(statuses) => {
+                                    let newly: u64 = 0
+                                    for ai in 0..statuses.len() {
+                                        let status = statuses[ai]
+                                        match capture_status_fault(status) {
+                                            .None => (),
+                                            .Some(pair) => {
+                                                let idx = active_states[ai]
+                                                if idx < states.len() {
+                                                    let (next_health, _, is_new) = table_health_after_fault(
+                                                        states[idx].health.clone(), .Rejected, policy, pair.1)
+                                                    states[idx].health = next_health
+                                                    if is_new {
+                                                        record_table_quarantine(
+                                                            move QuarantineRecord {
+                                                                source_id: source_id.clone(),
+                                                                table: states[idx].descriptor.table.clone(),
+                                                                fault_kind: pair.0.clone(),
+                                                                reason: pair.1.clone(),
+                                                            }, m, log)
+                                                        newly += 1
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    }
+                                    if newly > 0 {
+                                        handled = true
+                                        continue(lease_now, source_retry, round_cursor)
+                                    }
+                                },
+                                .Err(_) => (),
+                            }
+                        }
+                        let _ = handled
+                        match move failure {
+                            .Interrupted => break,
+                            .LeaseFenced(_) => {
+                                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                                let lease_new = match re {
+                                    .Ok(ms) => ms,
+                                    .Err(.Interrupted) => break,
+                                    .Err(e) => fail e,
+                                }
+                                let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                                match rl {
+                                    .Ok(_) => (),
+                                    .Err(.Interrupted) => break,
+                                    .Err(e) => fail e,
+                                }
+                                continue(lease_new, source_retry, round_cursor)
+                            },
+                            other => fail other,
+                        }
+                    },
+                }
+            }
+        }
+        let guarded: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_now, signals, log, false)
+        let lease_before = match guarded {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                let lease_new = match re {
+                    .Ok(ms) => ms,
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+                let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                match rl {
+                    .Ok(_) => (),
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+                continue(lease_new, source_retry, round_cursor)
+            },
+            .Err(e) => fail e,
+        }
+        let now = runtime_wall_ms()
+        let n = states.len()
+        let ready = Vec.with_capacity<bool>(n)
+        let deficits = Vec.with_capacity<i64>(n)
+        let mut_ready_count: u64 = 0
+        for i in 0..n {
+            let st = states[i]
+            let is_ready = !st.health.quarantined && now >= st.next_due_ms
+            ready.push(is_ready)
+            deficits.push(st.deficit)
+            if is_ready { mut_ready_count += 1 }
+        }
+        let ready_count = mut_ready_count
+        if ready_count == 0 {
+            let wait_ms: u64 = 0
+            let mut_found: bool = false
+            let wait_value = loop (i: u64 = 0, best: u64 = poll_wait_ms, found: bool = false) {
+                if i >= n { break best }
+                let st = states[i]
+                if !st.health.quarantined {
+                    let due = if st.next_due_ms > now { st.next_due_ms - now } else { 0 }
+                    if !found || due < best {
+                        continue(i + 1, due, true)
+                    }
+                }
+                continue(i + 1, best, found)
+            }
+            let wait_delay = std.num.max(wait_value, 1)
+            let _ = wait_ms
+            let _ = mut_found
+            if opts.once { break }
+            keepalive_client(mut client)
+            let slept: Result<u64, RunError> = try sleep_with_lease(
+                wait_delay, source_id, owner, lease_ttl_ms, lease_before, signals, log)
+            match slept {
+                .Ok(ms) => continue(ms, source_retry, round_cursor),
+                .Err(.Interrupted) => break,
+                .Err(.LeaseFenced(_)) => {
+                    let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                    let lease_new = match re {
+                        .Ok(ms) => ms,
+                        .Err(.Interrupted) => break,
+                        .Err(e) => fail e,
+                    }
+                    let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                    match rl {
+                        .Ok(_) => (),
+                        .Err(.Interrupted) => break,
+                        .Err(e) => fail e,
+                    }
+                    continue(lease_new, source_retry, round_cursor)
+                },
+                .Err(e) => fail e,
+            }
+        }
+        let held = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerMultiSource>>(mut source_opt, .None)
+        let .Some(src) = held else {
+            fail RunError.Config("SQL multi source handle missing before poll")
+        }
+        let poll_started_ns = runtime_wall_ns()
+        let cycle_res: Result<arteria.cdc.sqlserver.CycleInfo, arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerMultiSource.begin_cycle(mut src)
+        let cycle = match cycle_res {
+            .Ok(c) => c,
+            .Err(e) => {
+                let kind = table_fault_kind(e)
+                let action = table_fault_action(kind, policy)
+                let err_text = std.text.show(e)
+                arteria.cdc.sqlserver.SqlServerMultiSource.close(move src)
+                if action is .ReopenSource {
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "poll failed; reopening source", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", "sqlserver"),
+                        ("error.message", err_text),
+                    ]))
+                    let delay = jittered_backoff_ms(source_retry, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(
+                        delay, source_id, owner, lease_ttl_ms, lease_before, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(ms, source_retry + 1, round_cursor),
+                        .Err(.Interrupted) => break,
+                        .Err(.LeaseFenced(_)) => {
+                            let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                            let lease_new = match re {
+                                .Ok(ms) => ms,
+                                .Err(.Interrupted) => break,
+                                .Err(e) => fail e,
+                            }
+                            let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                            match rl {
+                                .Ok(_) => (),
+                                .Err(.Interrupted) => break,
+                                .Err(e) => fail e,
+                            }
+                            continue(lease_new, source_retry + 1, round_cursor)
+                        },
+                        .Err(e) => fail e,
+                    }
+                } else {
+                    log.record(LogEvent.error(EVENT_POLL_FAILED, "poll failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", "sqlserver"),
+                        ("error.message", err_text),
+                    ]))
+                    fail RunError.Source(e)
+                }
+            },
+        }
+        let metadata_fatal: Option<arteria.cdc.SourceError> = .None
+        if cycle.metadata_refreshed {
+            for mi in 0..cycle.metadata.len() {
+                let status = cycle.metadata[mi]
+                match capture_status_fault(status) {
+                    .None => (),
+                    .Some(pair) => {
+                        let fault_code = pair.0
+                        let reason = pair.1
+                        let idx = if status.table_index < source_to_state.len() {
+                            source_to_state[status.table_index]
+                        } else {
+                            mi
+                        }
+                        if idx < states.len() {
+                            let action = table_fault_action(.Rejected, policy)
+                            if action is .QuarantineTable {
+                                let (next_health, _, newly) = table_health_after_fault(
+                                    states[idx].health.clone(), .Rejected, policy, reason)
+                                states[idx].health = next_health
+                                if newly {
+                                    record_table_quarantine(
+                                        move QuarantineRecord {
+                                            source_id: source_id.clone(),
+                                            table: states[idx].descriptor.table.clone(),
+                                            fault_kind: fault_code.clone(),
+                                            reason: reason.clone(),
+                                        }, m, log)
+                                }
+                            } else {
+                                metadata_fatal = .Some(arteria.cdc.SourceError.Rejected(reason))
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        if metadata_fatal is .Some(_) {
+            arteria.cdc.sqlserver.SqlServerMultiSource.close(move src)
+            let fatal_e = match metadata_fatal { .Some(e) => e, .None => fail RunError.Config("missing metadata fault") }
+            let err_text = std.text.show(fatal_e)
+            log.record(LogEvent.error(EVENT_POLL_FAILED, "poll failed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.source.kind", "sqlserver"),
+                ("error.message", err_text),
+            ]))
+            fail RunError.Source(fatal_e)
+        }
+        let quantum = scheduler_quantum(max_events, ready_count)
+        let plan = plan_scheduler_tick(
+            ready.view_of(), deficits.view_of(), round_cursor, max_events, quantum, cap_deficit)
+        round_cursor = plan.next_cursor
+        for i in 0..n {
+            states[i].deficit = plan.deficits[i]
+        }
+        let polled = Vec.new<PolledTableBatch>()
+        let now_poll = runtime_wall_ms()
+        let broken: Option<arteria.cdc.SourceError> = .None
+        for gi in 0..plan.grants.len() {
+            let g = plan.grants[gi]
+            let idx = g.table_index
+            if states[idx].health.quarantined { continue }
+            let source_index = match state_to_source[idx] {
+                .Some(si) => si,
+                .None => continue,
+            }
+            let from = clone_position(states[idx].from)
+            let poll_res: Result<arteria.cdc.Batch, arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerMultiSource.poll_table(
+                mut src, source_index, from, g.max_events, max_bytes)
+            match poll_res {
+                .Ok(batch) => {
+                    let rec_count = batch.records.len()
+                    let has_next = batch.next_position is .Some(_)
+                    // Grants and `poll_table` budget are in raw CT rows, so refund unused budget
+                    // in CT rows too (updates consume two `(3, 4)` rows for one record).
+                    let consumed_rows = if batch.source_rows > 0 { batch.source_rows } else { rec_count }
+                    states[idx].deficit = scheduler_refund_deficit(
+                        states[idx].deficit, g.max_events, consumed_rows, cap_deficit)
+                    let had_work = rec_count > 0 || has_next || batch.has_more
+                    let schedule = table_poll_schedule_after(
+                        had_work, states[idx].idle_delay_ms, poll_wait_ms, now_poll)
+                    states[idx].idle_delay_ms = schedule.0
+                    states[idx].next_due_ms = schedule.1
+                    if rec_count > 0 || has_next {
+                        polled.push(PolledTableBatch {
+                            table_index: idx,
+                            records: batch.records,
+                            next_position: batch.next_position,
+                        })
+                    }
+                },
+                .Err(e) => {
+                    let kind = table_fault_kind(e)
+                    let action = table_fault_action(kind, policy)
+                    let err_text = std.text.show(e)
+                    if action is .QuarantineTable {
+                        let (next_health, _, newly) = table_health_after_fault(
+                            states[idx].health.clone(), kind, policy, err_text)
+                        states[idx].health = next_health
+                        states[idx].idle_delay_ms = poll_wait_ms
+                        if newly {
+                            record_table_quarantine(
+                                move QuarantineRecord {
+                                    source_id: source_id.clone(),
+                                    table: states[idx].descriptor.table.clone(),
+                                    fault_kind: table_fault_name(kind),
+                                    reason: err_text.clone(),
+                                }, m, log)
+                        }
+                    } else {
+                        broken = .Some(e)
+                        break
+                    }
+                },
+            }
+        }
+        if broken is .Some(_) {
+            arteria.cdc.sqlserver.SqlServerMultiSource.close(move src)
+            let err_e = match broken { .Some(e) => e, .None => fail RunError.Config("missing poll fault") }
+            let kind = table_fault_kind(err_e)
+            let action = table_fault_action(kind, policy)
+            let err_text = std.text.show(err_e)
+            if action is .ReopenSource {
+                log.record(LogEvent.warn(EVENT_POLL_FAILED, "poll failed; reopening source", [
+                    ("arteria.cdc.source.id", source_id.clone()),
+                    ("arteria.cdc.source.kind", "sqlserver"),
+                    ("error.message", err_text),
+                ]))
+                let delay = jittered_backoff_ms(source_retry, 100, 5_000, retry_sample())
+                let slept: Result<u64, RunError> = try sleep_with_lease(
+                    delay, source_id, owner, lease_ttl_ms, lease_before, signals, log)
+                match slept {
+                    .Ok(ms) => continue(ms, source_retry + 1, round_cursor),
+                    .Err(.Interrupted) => break,
+                    .Err(.LeaseFenced(_)) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        let lease_new = match re {
+                            .Ok(ms) => ms,
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                        match rl {
+                            .Ok(_) => (),
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        continue(lease_new, source_retry + 1, round_cursor)
+                    },
+                    .Err(e) => fail e,
+                }
+            } else {
+                log.record(LogEvent.error(EVENT_POLL_FAILED, "poll failed", [
+                    ("arteria.cdc.source.id", source_id.clone()),
+                    ("arteria.cdc.source.kind", "sqlserver"),
+                    ("error.message", err_text),
+                ]))
+                fail RunError.Source(err_e)
+            }
+        }
+        m.record_poll_seconds(elapsed_ns_since(poll_started_ns))
+        if polled.len() == 0 {
+            let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerMultiSource>>(mut source_opt, .Some(src))
+            match old {
+                .Some(stale) => arteria.cdc.sqlserver.SqlServerMultiSource.close(move stale),
+                .None => (),
+            }
+            if opts.once { break }
+            continue(lease_before, 0, round_cursor)
+        }
+        let applied: Result<(RunSummary, u64), RunError> = try apply_sql_multi_tick(
+            cfg, pipe_cfg, topics, mut client, opts, owner, m, mut declared_topics, policy,
+            mut states, state_to_source.view_of(), move polled, mut src, lease_before, signals, mut summary, mut enc_scratch, log)
+        match move applied {
+            .Ok(pair) => {
+                let (next_summary, lease_after) = pair
+                summary = next_summary
+                let old = std.mem.replace<Option<arteria.cdc.sqlserver.SqlServerMultiSource>>(mut source_opt, .Some(src))
+                match old {
+                    .Some(stale) => arteria.cdc.sqlserver.SqlServerMultiSource.close(move stale),
+                    .None => (),
+                }
+                if opts.once { break }
+                continue(lease_after, 0, round_cursor)
+            },
+            .Err(failure) => {
+                arteria.cdc.sqlserver.SqlServerMultiSource.close(move src)
+                match move failure {
+                    .Interrupted => break,
+                    .LeaseFenced(_) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        let lease_new = match re {
+                            .Ok(ms) => ms,
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        let rl: Result<(), RunError> = try reload_sql_multi_checkpoints(cfg, mut states, lease_new, signals)
+                        match rl {
+                            .Ok(_) => (),
+                            .Err(.Interrupted) => break,
+                            .Err(e) => fail e,
+                        }
+                        continue(lease_new, source_retry, round_cursor)
+                    },
+                    other => fail other,
+                }
+            },
+        }
+    }
+    summary
+}
+
+pub fn run_mongo(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher, log: Logger) -> Result<RunSummary, RunError>
+    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+{
+    try run_mongo_impl(cfg, opts, owner, mut client, m, signals, log)
+}
+
+priv fn run_mongo_impl(cfg: EngineConfig, opts: Options, owner: str, mut client: arteria.client.Client, m: EngineMetrics, signals: std.sys.SignalWatcher, log: Logger) -> RunSummary
+    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    fails { RunError }
+{
+    let source_id = cfg.source_id.clone()
+    let pipe_cfg = pipeline_args(cfg)
+    let policy = source_error_policy(cfg)
+    let quarantined = Vec.new<QuarantinedTable>()
+    let max_events = cfg.max_events
+    let max_bytes = cfg.max_bytes
+    let poll_wait_ms = cfg.poll_wait_ms
+    let lease_ttl_ms = cfg.lease_ttl_ms
+    let summary = RunSummary {}
+    let acquired: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+    let lease_started_ms = match acquired {
+        .Ok(v) => v,
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    defer release_lease(source_id, owner, log)
+    let source_opt: Option<arteria.cdc.mongodb.MongoSource> = .None
+    defer {
+        match move source_opt {
+            .Some(s) => arteria.cdc.mongodb.MongoSource.close(move s),
+            .None => (),
+        }
+    }
+    let initial_raw = read_checkpoint_raw_retry(source_id, lease_started_ms, lease_ttl_ms, signals)?
     let initial_from = decode_checkpoint(initial_raw, cfg.source_kind)?
     let declared_topics = Set.new<str>()
-    let lease_started_ms = runtime_wall_ms()
-    let summary = RunSummary {}
-    loop (from: arteria.cdc.Position = initial_from, lease_at_ms: u64 = lease_started_ms) {
-        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break }
-        let lease_at_after: u64 = if runtime_wall_ms().saturating_sub(lease_at_ms) >= lease_renew_interval_ms(lease_ttl_ms) {
-            renew_lease(source_id, owner, lease_ttl_ms)?
-            runtime_wall_ms()
-        } else {
-            lease_at_ms
+    let enc_scratch = arteria.cdc.CodecScratch.new()
+    loop (from: arteria.cdc.Position = initial_from, lease_at_ms: u64 = lease_started_ms, source_retry: u64 = 0) {
+        if signal_pending(signals) { break }
+        let lease_now: u64 = lease_at_ms
+        if source_opt is .None {
+            let opened: Result<(arteria.cdc.mongodb.MongoSource, u64), RunError> = try open_mongo_supervised(
+                cfg, source_id, owner, lease_ttl_ms, lease_now, signals, log)
+            match move opened {
+                .Ok(pair) => {
+                    let (src, lease_after_open) = pair
+                    let old = std.mem.replace<Option<arteria.cdc.mongodb.MongoSource>>(mut source_opt, .Some(src))
+                    match old {
+                        .Some(stale) => arteria.cdc.mongodb.MongoSource.close(move stale),
+                        .None => (),
+                    }
+                    lease_now = lease_after_open
+                    log.record(LogEvent.info(EVENT_SOURCE_OPENED, "source opened", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                    ]))
+                    log.record(LogEvent.info(EVENT_SOURCE_VALIDATED, "source validated", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                    ]))
+                },
+                .Err(.Interrupted) => break,
+                .Err(.LeaseFenced(_)) => {
+                    let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                    match re {
+                        .Ok(ms) => continue(clone_position(from), ms, source_retry),
+                        .Err(.Interrupted) => break,
+                        .Err(e) => fail e,
+                    }
+                },
+                .Err(e) => fail e,
+            }
         }
-        let batch = poll_mongo(mut source, from, max_events, max_bytes, poll_wait_ms)?
+        let guarded: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_now, signals, log, false)
+        let lease_before_poll = match guarded {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(clone_position(from), ms, source_retry),
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        let held = std.mem.replace<Option<arteria.cdc.mongodb.MongoSource>>(mut source_opt, .None)
+        let .Some(src) = held else {
+            fail RunError.Config("Mongo source handle missing before poll")
+        }
+        let poll_started_ns = runtime_wall_ns()
+        let polled: Result<arteria.cdc.Batch, RunError> = try poll_mongo(mut src, clone_position(from), max_events, max_bytes, poll_wait_ms)
+        m.record_poll_seconds(elapsed_ns_since(poll_started_ns))
+        let batch = match move polled {
+            .Ok(b) => {
+                let old = std.mem.replace<Option<arteria.cdc.mongodb.MongoSource>>(mut source_opt, .Some(src))
+                match old {
+                    .Some(stale) => arteria.cdc.mongodb.MongoSource.close(move stale),
+                    .None => (),
+                }
+                b
+            },
+            .Err(failure) => {
+                let recoverable = run_error_recoverable(failure)
+                let error_text = std.text.show(failure)
+                arteria.cdc.mongodb.MongoSource.close(move src)
+                if recoverable {
+                    log.record(LogEvent.warn(EVENT_POLL_FAILED, "poll failed; reopening source", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                        ("error.message", error_text),
+                    ]))
+                    let delay = jittered_backoff_ms(source_retry, 100, 5_000, retry_sample())
+                    let slept: Result<u64, RunError> = try sleep_with_lease(
+                        delay, source_id, owner, lease_ttl_ms, lease_before_poll, signals, log)
+                    match slept {
+                        .Ok(ms) => continue(clone_position(from), ms, source_retry + 1),
+                        .Err(.Interrupted) => break,
+                        .Err(.LeaseFenced(_)) => {
+                            let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                            match re {
+                                .Ok(ms) => continue(clone_position(from), ms, source_retry + 1),
+                                .Err(.Interrupted) => break,
+                                .Err(e) => fail e,
+                            }
+                        },
+                        .Err(e) => fail e,
+                    }
+                } else {
+                    log.record(LogEvent.error(EVENT_POLL_FAILED, "poll failed", [
+                        ("arteria.cdc.source.id", source_id.clone()),
+                        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+                        ("error.message", error_text),
+                    ]))
+                    fail failure
+                }
+            },
+        }
         let arteria.cdc.Batch { records, next_position, .. } = batch
-        let (target_opt, record_count, next_summary) = apply_polled_batch(
-            source_id, pipe_cfg, opts, move records, move next_position, mut client, owner,
-            m, mut declared_topics, lease_ttl_ms, summary)?
+        let (visible_records, dropped_quarantined) = filter_quarantined_records(move records, quarantined.view_of())
+        if dropped_quarantined > 0 {
+            log.record(LogEvent.warn(EVENT_TABLE_QUARANTINED, "skipped records for quarantined tables", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.dropped", "${dropped_quarantined}"),
+            ]))
+        }
+        let _ = policy
+        let applied: Result<(Option<arteria.cdc.Position>, u64, RunSummary, u64), RunError> = try apply_polled_batch(
+            source_id, pipe_cfg, topic_settings_of(cfg), opts, visible_records, move next_position, mut client, owner,
+            m, mut declared_topics, lease_ttl_ms, lease_before_poll, signals, summary, mut enc_scratch, log)
+        let (target_opt, record_count, next_summary, lease_after_apply) = match move applied {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(clone_position(from), ms, 0),
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
         summary = next_summary
         let .Some(target) = target_opt else {
             if opts.once { break }
-            continue(from, lease_at_after)
+            keepalive_client(mut client)
+            continue(clone_position(from), lease_after_apply, 0)
         }
         if record_count > 0 {
-            arteria.cdc.mongodb.MongoSource.acknowledge(mut source, target)
+            let current_held = std.mem.replace<Option<arteria.cdc.mongodb.MongoSource>>(mut source_opt, .None)
+            let .Some(live) = current_held else {
+                fail RunError.Config("Mongo source handle missing before acknowledge")
+            }
+            arteria.cdc.mongodb.MongoSource.acknowledge(mut live, target.clone())
+            let old = std.mem.replace<Option<arteria.cdc.mongodb.MongoSource>>(mut source_opt, .Some(live))
+            match old {
+                .Some(stale) => arteria.cdc.mongodb.MongoSource.close(move stale),
+                .None => (),
+            }
         }
         if opts.once { break }
-        continue(target, lease_at_after)
+        continue(clone_position(target), lease_after_apply, 0)
     }
     summary
 }
@@ -695,6 +3157,49 @@ priv fn persist_snapshot_state(
     .Some(encoded)
 }
 
+priv fn persist_snapshot_state_retry(
+    key: str,
+    current: Option<Vec<u8>>,
+    state: arteria.cdc.SnapshotState,
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+) -> Option<Vec<u8>>
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    let encoded = std.bytes.of_str(state.encode())
+    let swapped_res: Result<bool, KvRetryFailure> = try kv_cas_budget(key, current, encoded.view_of(), 0, deadline_ms, signals)
+    let swapped = match swapped_res {
+        .Ok(v) => v,
+        .Err(failure) => fail kv_failure_to_run(failure, fence_on_exhaust, "snapshot state CAS"),
+    }
+    if !swapped {
+        fail RunError.Checkpoint("snapshot state CAS conflict")
+    }
+    .Some(encoded)
+}
+
+priv fn decode_loaded_snapshot(move raw: Option<Vec<u8>>)
+    -> (Option<Vec<u8>>, Option<arteria.cdc.SnapshotState>)
+    fails { RunError }
+{
+    match move raw {
+        .None => (.None, .None),
+        .Some(bytes) => {
+            let text = match try std.bytes.to_str(bytes.view_of()) {
+                .Ok(t) => t,
+                .Err(_) => fail RunError.Checkpoint("snapshot state is not UTF-8"),
+            }
+            let decoded: Result<arteria.cdc.SnapshotState, std.json.Bad> = try arteria.cdc.decode_snapshot_state(text)
+            match move decoded {
+                .Ok(s) => (.Some(bytes), .Some(s)),
+                .Err(_) => fail RunError.Checkpoint("snapshot state is not valid JSON"),
+            }
+        },
+    }
+}
+
 priv fn load_snapshot_state(key: str)
     -> (Option<Vec<u8>>, Option<arteria.cdc.SnapshotState>)
     needs { KvBackend } fails { RunError }
@@ -704,27 +3209,106 @@ priv fn load_snapshot_state(key: str)
         .Ok(v) => v,
         .Err(e) => fail RunError.Kv(e),
     }
-    match raw {
-        .None => (.None, .None),
-        .Some(bytes) => {
-            let text = match try std.bytes.to_str(bytes.view_of()) {
-                .Ok(t) => t,
-                .Err(_) => fail RunError.Checkpoint("snapshot state is not UTF-8"),
-            }
-            let decoded: Result<arteria.cdc.SnapshotState, std.json.Bad> = try arteria.cdc.decode_snapshot_state(text)
-            match decoded {
-                .Ok(s) => (.Some(bytes), .Some(s)),
-                .Err(_) => fail RunError.Checkpoint("snapshot state is not valid JSON"),
-            }
-        },
+    decode_loaded_snapshot(move raw)?
+}
+
+priv fn load_snapshot_state_retry(
+    key: str,
+    deadline_ms: u64,
+    fence_on_exhaust: bool,
+    signals: std.sys.SignalWatcher,
+) -> (Option<Vec<u8>>, Option<arteria.cdc.SnapshotState>)
+    needs { KvBackend, std.sys.Clock, std.sys.Signals }
+    fails { RunError }
+{
+    let current: Result<Option<Vec<u8>>, KvRetryFailure> = try kv_get_budget(key, deadline_ms, signals)
+    let raw = match current {
+        .Ok(v) => v,
+        .Err(failure) => fail kv_failure_to_run(failure, fence_on_exhaust, "load snapshot state"),
+    }
+    decode_loaded_snapshot(move raw)?
+}
+
+priv fn snapshot_done_checkpoint(
+    cfg: EngineConfig,
+    state: arteria.cdc.SnapshotState,
+    owner: str,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
+    log: Logger,
+) -> u64
+    needs { KvBackend, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { RunError }
+{
+    let .Some(watermark) = state.high_watermark else { return lease_at_ms }
+    let lease_ttl_ms = cfg.lease_ttl_ms
+    let source_id = cfg.source_id.clone()
+    let lease_active = source_id.len() > 0 && lease_ttl_ms > 0
+    let lease_at = if lease_active {
+        guard_lease(source_id, owner, lease_ttl_ms, lease_at_ms, signals, log, true)?
+    } else {
+        lease_at_ms
+    }
+    let cp_key = checkpoint_key_for_cfg(cfg, source_id, state.table)
+    let current = read_checkpoint_key_retry(cp_key, source_id, lease_at, lease_ttl_ms, signals)?
+    if current is .None {
+        let lease_now = if lease_active {
+            guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, true)?
+        } else {
+            lease_at
+        }
+        let deadline_ms = kv_deadline_ms(source_id, lease_now, lease_ttl_ms)
+        commit_checkpoint_key_retry(
+            cp_key, source_id, current, watermark.position, deadline_ms, lease_active, signals)?
+        lease_now
+    } else {
+        lease_at
     }
 }
 
-priv fn snapshot_done_checkpoint(cfg: EngineConfig, state: arteria.cdc.SnapshotState) needs { KvBackend } fails { RunError } {
-    let .Some(watermark) = state.high_watermark else { return }
-    let current = read_checkpoint_raw(cfg.source_id)?
-    if current is .None {
-        commit_checkpoint(cfg.source_id, current, watermark.position)?
+priv fn clone_watermark(w: arteria.cdc.SnapshotWatermark) -> arteria.cdc.SnapshotWatermark {
+    arteria.cdc.SnapshotWatermark {
+        position: w.position.clone(),
+        captured_at_ms: w.captured_at_ms,
+    }
+}
+
+priv fn clone_snapshot_state(s: arteria.cdc.SnapshotState) -> arteria.cdc.SnapshotState {
+    let cursor: Option<Vec<u8>> = match s.cursor {
+        .Some(c) => .Some(c.clone()),
+        .None => .None,
+    }
+    let high: Option<arteria.cdc.SnapshotWatermark> = match s.high_watermark {
+        .Some(w) => .Some(clone_watermark(w)),
+        .None => .None,
+    }
+    let low: Option<arteria.cdc.SnapshotWatermark> = match s.low_watermark {
+        .Some(w) => .Some(clone_watermark(w)),
+        .None => .None,
+    }
+    arteria.cdc.SnapshotState {
+        source: s.source.clone(),
+        table: s.table.clone(),
+        mode: s.mode,
+        cursor: cursor,
+        high_watermark: high,
+        low_watermark: low,
+        rows_emitted: s.rows_emitted,
+        done: s.done,
+    }
+}
+
+priv fn clone_snapshot_option(s: Option<arteria.cdc.SnapshotState>) -> Option<arteria.cdc.SnapshotState> {
+    match s {
+        .Some(state) => .Some(clone_snapshot_state(state)),
+        .None => .None,
+    }
+}
+
+priv fn clone_raw_option(raw: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match raw {
+        .Some(bytes) => .Some(bytes.clone()),
+        .None => .None,
     }
 }
 
@@ -733,24 +3317,41 @@ priv fn apply_snapshot_batch(
     resolved_table: str,
     state_key: str,
     pipe_cfg: arteria.cdc.PipelineConfig,
+    topics: TopicSettings,
     move batch: arteria.cdc.SnapshotBatch,
-    move latest_state: Option<arteria.cdc.SnapshotState>,
-    move current_raw: Option<Vec<u8>>,
+    latest_state: Option<arteria.cdc.SnapshotState>,
+    current_raw: Option<Vec<u8>>,
     mut client: arteria.client.Client,
+    owner: str,
     m: EngineMetrics,
     mut declared_topics: Set<str>,
     lease_ttl_ms: u64,
+    lease_at_ms: u64,
+    signals: std.sys.SignalWatcher,
     summary: SnapshotSummary,
-) -> (Option<arteria.cdc.SnapshotState>, Option<Vec<u8>>, SnapshotSummary)
-    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    log: Logger,
+) -> (Option<arteria.cdc.SnapshotState>, Option<Vec<u8>>, SnapshotSummary, u64)
+    needs { KvBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { RunError }
 {
+    let lease_active = source_id.len() > 0 && lease_ttl_ms > 0
+    let lease_at = if lease_active {
+        guard_lease(source_id, owner, lease_ttl_ms, lease_at_ms, signals, log, false)?
+    } else {
+        lease_at_ms
+    }
     let arteria.cdc.SnapshotBatch { records, next_cursor, watermark } = batch
     let rows = records.len()
     if rows > 0 {
-        let _ = publish_records_retry(pipe_cfg, move records, mut client, "", "", 4, m, mut declared_topics, lease_ttl_ms)?
+        let enc_scratch = arteria.cdc.CodecScratch.new()
+        let publish_pair = publish_records_retry(
+            pipe_cfg, move records, mut client, topics, source_id, owner,
+            lease_ttl_ms, lease_at, 0, m, mut declared_topics, signals, mut enc_scratch, log)?
+        let (_, lease_after_publish) = publish_pair
+        lease_at = lease_after_publish
     }
-    let existing = match latest_state {
+    let latest_owned = clone_snapshot_option(latest_state)
+    let existing = match move latest_owned {
         .Some(s) => s,
         .None => {
             let .Some(wm) = watermark else {
@@ -764,46 +3365,151 @@ priv fn apply_snapshot_batch(
     }
     let done = next_cursor is .None
     existing.advance(rows, next_cursor, done)
-    let next_raw = persist_snapshot_state(state_key, current_raw, existing)?
+    if lease_active {
+        lease_at = guard_lease(source_id, owner, lease_ttl_ms, lease_at, signals, log, true)?
+    }
+    let deadline_ms = kv_deadline_ms(source_id, lease_at, lease_ttl_ms)
+    let current_owned = clone_raw_option(current_raw)
+    let next_raw = persist_snapshot_state_retry(
+        state_key, current_owned, existing, deadline_ms, lease_active, signals)?
     let next_summary = summary
     next_summary.pages += 1
     next_summary.rows += rows
     next_summary.done = done
-    (.Some(existing), next_raw, next_summary)
+    log.record(LogEvent.info(EVENT_SNAPSHOT_PAGE, "snapshot page", [
+        ("arteria.cdc.source.id", source_id.clone()),
+        ("arteria.cdc.table", resolved_table.clone()),
+        ("arteria.cdc.pages", "${next_summary.pages}"),
+        ("arteria.cdc.rows", "${rows}"),
+        ("arteria.cdc.rows_total", "${next_summary.rows}"),
+        ("arteria.cdc.done", if done { "true" } else { "false" }),
+    ]))
+    (.Some(existing), next_raw, next_summary, lease_at)
 }
 
-pub fn snapshot_sql(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics) -> Result<SnapshotSummary, RunError>
-    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+pub fn snapshot_sql(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics, log: Logger) -> Result<SnapshotSummary, RunError>
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
 {
-    try snapshot_sql_impl(cfg, opts, table, mut client, m)
+    try snapshot_sql_impl(cfg, opts, table, mut client, m, log)
 }
 
-priv fn snapshot_sql_impl(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics) -> SnapshotSummary
-    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+priv fn snapshot_sql_impl(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics, log: Logger) -> SnapshotSummary
+    needs { KvBackend, arteria.cdc.sqlserver.OdbcSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
     fails { RunError }
 {
+    let source_id = cfg.source_id.clone()
+    let opened_signals: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
+    let signals = match opened_signals {
+        .Ok(w) => w,
+        .Err(e) => fail RunError.Config("cannot watch snapshot signals: ${std.text.show(e)}"),
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let owner = make_owner(source_id)
+    let lease_ttl_ms = cfg.lease_ttl_ms
+    let summary = SnapshotSummary {}
+    let acquired: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+    let lease_started_ms = match acquired {
+        .Ok(v) => v,
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    defer release_lease(source_id, owner, log)
     let source = open_sql(cfg)?
     defer { arteria.cdc.sqlserver.SqlServerSource.close(move source) }
+    log.record(LogEvent.info(EVENT_SOURCE_OPENED, "source opened", [
+        ("arteria.cdc.source.id", source_id.clone()),
+        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+    ]))
     let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.sqlserver.SqlServerSource.validate(mut source)
     match valid {
-        .Ok(_) => (),
+        .Ok(_) => log.record(LogEvent.info(EVENT_SOURCE_VALIDATED, "source validated", [
+            ("arteria.cdc.source.id", source_id.clone()),
+            ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+        ])),
         .Err(e) => fail RunError.Source(e),
     }
-    let source_id = cfg.source_id.clone()
     let pipe_cfg = pipeline_args(cfg)
     let max_events = cfg.max_events
-    let resolved_table = if table.len() > 0 { table.clone() } else { cfg.source_table.clone() }
+    let resolved_table = if table.len() > 0 {
+        table.clone()
+    } else {
+        let descs = sql_table_descriptors(cfg)
+        if descs.len() > 0 { descs[0].table.clone() } else { cfg.source_table.clone() }
+    }
     let state_key = arteria.cdc.snapshot_key(source_id, resolved_table)
-    let (loaded_raw, current_state) = load_snapshot_state(state_key)?
+    let loaded_pair = loop (lease_at: u64 = lease_started_ms) {
+        let guard: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_at, signals, log, false)
+        let lease_now = match guard {
+            .Ok(v) => v,
+            .Err(.Interrupted) => return summary,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(ms),
+                    .Err(.Interrupted) => return summary,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        let deadline_ms = kv_deadline_ms(source_id, lease_now, lease_ttl_ms)
+        let loaded: Result<(Option<Vec<u8>>, Option<arteria.cdc.SnapshotState>), RunError> = try load_snapshot_state_retry(
+            state_key, deadline_ms, lease_ttl_ms > 0, signals)
+        match move loaded {
+            .Ok(v) => {
+                let loaded_raw_now = clone_raw_option(v.0)
+                let loaded_state_now = clone_snapshot_option(v.1)
+                break (loaded_raw_now, loaded_state_now, lease_now)
+            },
+            .Err(.Interrupted) => return summary,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(ms),
+                    .Err(.Interrupted) => return summary,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    let (loaded_raw_view, current_state_view, lease_loaded) = loaded_pair
+    let loaded_raw = clone_raw_option(loaded_raw_view)
+    let current_state = clone_snapshot_option(current_state_view)
     match current_state {
-        .Some(s) if s.done => return SnapshotSummary { pages: 0, rows: s.rows_emitted, done: true },
+        .Some(s) if s.done => {
+            log.record(LogEvent.info(EVENT_SNAPSHOT_COMPLETED, "snapshot completed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.table", resolved_table.clone()),
+                ("arteria.cdc.pages", "0"),
+                ("arteria.cdc.rows_total", "${s.rows_emitted}"),
+            ]))
+            return SnapshotSummary { pages: 0, rows: s.rows_emitted, done: true }
+        },
         _ => (),
     }
     let current_raw = loaded_raw
-    let latest_state: Option<arteria.cdc.SnapshotState> = current_state
+    let latest_state: Option<arteria.cdc.SnapshotState> = clone_snapshot_option(current_state)
     let declared_topics = Set.new<str>()
-    let summary = SnapshotSummary {}
+    let lease_at: u64 = lease_loaded
     loop {
+        if signal_pending(signals) { break }
+        let guarded: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_at, signals, log, false)
+        match guarded {
+            .Ok(v) => lease_at = v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => { lease_at = ms; continue },
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
         let cursor: Option<Vec<u8>> = match latest_state {
             .Some(s) => s.cursor.clone(),
             .None => Option<Vec<u8>>.None,
@@ -814,54 +3520,188 @@ priv fn snapshot_sql_impl(cfg: EngineConfig, opts: Options, table: str, mut clie
             .Ok(b) => b,
             .Err(e) => fail RunError.Source(e),
         }
-        let (next_state, next_raw, next_summary) = apply_snapshot_batch(
-            source_id, resolved_table, state_key, pipe_cfg, move batch, move latest_state, move current_raw,
-            mut client, m, mut declared_topics, cfg.lease_ttl_ms, summary)?
-        latest_state = next_state
-        current_raw = next_raw
+        let applied: Result<(Option<arteria.cdc.SnapshotState>, Option<Vec<u8>>, SnapshotSummary, u64), RunError> = try apply_snapshot_batch(
+            source_id, resolved_table, state_key, pipe_cfg, topic_settings_of(cfg), move batch, latest_state, current_raw,
+            mut client, owner, m, mut declared_topics, lease_ttl_ms, lease_at, signals, summary, log)
+        let (next_state, next_raw, next_summary, lease_after) = match move applied {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => {
+                        lease_at = ms
+                        continue
+                    },
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        latest_state = clone_snapshot_option(next_state)
+        current_raw = clone_raw_option(next_raw)
         summary = next_summary
+        lease_at = lease_after
         if summary.done { break }
         if opts.once { break }
     }
-    match latest_state {
-        .Some(s) => if s.done { snapshot_done_checkpoint(cfg, s)? },
+    match move latest_state {
+        .Some(s) => if s.done {
+            let committed: bool = loop (lease_commit: u64 = lease_at) {
+                let done_res: Result<u64, RunError> = try snapshot_done_checkpoint(
+                    cfg, s, owner, lease_commit, signals, log)
+                match done_res {
+                    .Ok(_) => break true,
+                    .Err(.Interrupted) => break false,
+                    .Err(.LeaseFenced(_)) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        match re {
+                            .Ok(ms) => continue(ms),
+                            .Err(.Interrupted) => break false,
+                            .Err(e) => fail e,
+                        }
+                    },
+                    .Err(e) => fail e,
+                }
+            }
+            if committed {
+                log.record(LogEvent.info(EVENT_SNAPSHOT_COMPLETED, "snapshot completed", [
+                    ("arteria.cdc.source.id", source_id.clone()),
+                    ("arteria.cdc.table", resolved_table.clone()),
+                    ("arteria.cdc.pages", "${summary.pages}"),
+                    ("arteria.cdc.rows_total", "${summary.rows}"),
+                ]))
+            }
+        },
         .None => (),
     }
     summary
 }
 
-pub fn snapshot_mongo(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics) -> Result<SnapshotSummary, RunError>
-    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+pub fn snapshot_mongo(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics, log: Logger) -> Result<SnapshotSummary, RunError>
+    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
 {
-    try snapshot_mongo_impl(cfg, opts, table, mut client, m)
+    try snapshot_mongo_impl(cfg, opts, table, mut client, m, log)
 }
 
-priv fn snapshot_mongo_impl(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics) -> SnapshotSummary
-    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+priv fn snapshot_mongo_impl(cfg: EngineConfig, opts: Options, table: str, mut client: arteria.client.Client, m: EngineMetrics, log: Logger) -> SnapshotSummary
+    needs { KvBackend, arteria.cdc.mongodb.MongoSys, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
     fails { RunError }
 {
+    let source_id = cfg.source_id.clone()
+    let opened_signals: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
+    let signals = match opened_signals {
+        .Ok(w) => w,
+        .Err(e) => fail RunError.Config("cannot watch snapshot signals: ${std.text.show(e)}"),
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let owner = make_owner(source_id)
+    let lease_ttl_ms = cfg.lease_ttl_ms
+    let summary = SnapshotSummary {}
+    let acquired: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+    let lease_started_ms = match acquired {
+        .Ok(v) => v,
+        .Err(.Interrupted) => return summary,
+        .Err(e) => fail e,
+    }
+    defer release_lease(source_id, owner, log)
     let source = open_mongo(cfg)?
     defer { arteria.cdc.mongodb.MongoSource.close(move source) }
+    log.record(LogEvent.info(EVENT_SOURCE_OPENED, "source opened", [
+        ("arteria.cdc.source.id", source_id.clone()),
+        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+    ]))
     let valid: Result<(), arteria.cdc.SourceError> = try arteria.cdc.mongodb.MongoSource.validate(mut source)
     match valid {
-        .Ok(_) => (),
+        .Ok(_) => log.record(LogEvent.info(EVENT_SOURCE_VALIDATED, "source validated", [
+            ("arteria.cdc.source.id", source_id.clone()),
+            ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+        ])),
         .Err(e) => fail RunError.Source(e),
     }
-    let source_id = cfg.source_id.clone()
     let pipe_cfg = pipeline_args(cfg)
     let max_events = cfg.max_events
-    let resolved_table = if table.len() > 0 { table.clone() } else { cfg.source_mongo_collection.clone() }
+    let resolved_table = if table.len() > 0 {
+        table.clone()
+    } else {
+        let cols = mongo_collections(cfg)
+        if cols.len() > 0 { cols[0].clone() } else { cfg.source_mongo_collection.clone() }
+    }
     let state_key = arteria.cdc.snapshot_key(source_id, resolved_table)
-    let (loaded_raw, current_state) = load_snapshot_state(state_key)?
+    let loaded_pair = loop (lease_at: u64 = lease_started_ms) {
+        let guard: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_at, signals, log, false)
+        let lease_now = match guard {
+            .Ok(v) => v,
+            .Err(.Interrupted) => return summary,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(ms),
+                    .Err(.Interrupted) => return summary,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        let deadline_ms = kv_deadline_ms(source_id, lease_now, lease_ttl_ms)
+        let loaded: Result<(Option<Vec<u8>>, Option<arteria.cdc.SnapshotState>), RunError> = try load_snapshot_state_retry(
+            state_key, deadline_ms, lease_ttl_ms > 0, signals)
+        match move loaded {
+            .Ok(v) => {
+                let loaded_raw_now = clone_raw_option(v.0)
+                let loaded_state_now = clone_snapshot_option(v.1)
+                break (loaded_raw_now, loaded_state_now, lease_now)
+            },
+            .Err(.Interrupted) => return summary,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => continue(ms),
+                    .Err(.Interrupted) => return summary,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+    }
+    let (loaded_raw_view, current_state_view, lease_loaded) = loaded_pair
+    let loaded_raw = clone_raw_option(loaded_raw_view)
+    let current_state = clone_snapshot_option(current_state_view)
     match current_state {
-        .Some(s) if s.done => return SnapshotSummary { pages: 0, rows: s.rows_emitted, done: true },
+        .Some(s) if s.done => {
+            log.record(LogEvent.info(EVENT_SNAPSHOT_COMPLETED, "snapshot completed", [
+                ("arteria.cdc.source.id", source_id.clone()),
+                ("arteria.cdc.table", resolved_table.clone()),
+                ("arteria.cdc.pages", "0"),
+                ("arteria.cdc.rows_total", "${s.rows_emitted}"),
+            ]))
+            return SnapshotSummary { pages: 0, rows: s.rows_emitted, done: true }
+        },
         _ => (),
     }
     let current_raw = loaded_raw
-    let latest_state: Option<arteria.cdc.SnapshotState> = current_state
+    let latest_state: Option<arteria.cdc.SnapshotState> = clone_snapshot_option(current_state)
     let declared_topics = Set.new<str>()
-    let summary = SnapshotSummary {}
+    let lease_at: u64 = lease_loaded
     loop {
+        if signal_pending(signals) { break }
+        let guarded: Result<u64, RunError> = try guard_lease(
+            source_id, owner, lease_ttl_ms, lease_at, signals, log, false)
+        match guarded {
+            .Ok(v) => lease_at = v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => { lease_at = ms; continue },
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
         let cursor: Option<Vec<u8>> = match latest_state {
             .Some(s) => s.cursor.clone(),
             .None => Option<Vec<u8>>.None,
@@ -872,17 +3712,60 @@ priv fn snapshot_mongo_impl(cfg: EngineConfig, opts: Options, table: str, mut cl
             .Ok(b) => b,
             .Err(e) => fail RunError.Source(e),
         }
-        let (next_state, next_raw, next_summary) = apply_snapshot_batch(
-            source_id, resolved_table, state_key, pipe_cfg, move batch, move latest_state, move current_raw,
-            mut client, m, mut declared_topics, cfg.lease_ttl_ms, summary)?
-        latest_state = next_state
-        current_raw = next_raw
+        let applied: Result<(Option<arteria.cdc.SnapshotState>, Option<Vec<u8>>, SnapshotSummary, u64), RunError> = try apply_snapshot_batch(
+            source_id, resolved_table, state_key, pipe_cfg, topic_settings_of(cfg), move batch, latest_state, current_raw,
+            mut client, owner, m, mut declared_topics, lease_ttl_ms, lease_at, signals, summary, log)
+        let (next_state, next_raw, next_summary, lease_after) = match move applied {
+            .Ok(v) => v,
+            .Err(.Interrupted) => break,
+            .Err(.LeaseFenced(_)) => {
+                let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                match re {
+                    .Ok(ms) => {
+                        lease_at = ms
+                        continue
+                    },
+                    .Err(.Interrupted) => break,
+                    .Err(e) => fail e,
+                }
+            },
+            .Err(e) => fail e,
+        }
+        latest_state = clone_snapshot_option(next_state)
+        current_raw = clone_raw_option(next_raw)
         summary = next_summary
+        lease_at = lease_after
         if summary.done { break }
         if opts.once { break }
     }
-    match latest_state {
-        .Some(s) => if s.done { snapshot_done_checkpoint(cfg, s)? },
+    match move latest_state {
+        .Some(s) => if s.done {
+            let committed: bool = loop (lease_commit: u64 = lease_at) {
+                let done_res: Result<u64, RunError> = try snapshot_done_checkpoint(
+                    cfg, s, owner, lease_commit, signals, log)
+                match done_res {
+                    .Ok(_) => break true,
+                    .Err(.Interrupted) => break false,
+                    .Err(.LeaseFenced(_)) => {
+                        let re: Result<u64, RunError> = try acquire_lease(source_id, owner, lease_ttl_ms, signals, log)
+                        match re {
+                            .Ok(ms) => continue(ms),
+                            .Err(.Interrupted) => break false,
+                            .Err(e) => fail e,
+                        }
+                    },
+                    .Err(e) => fail e,
+                }
+            }
+            if committed {
+                log.record(LogEvent.info(EVENT_SNAPSHOT_COMPLETED, "snapshot completed", [
+                    ("arteria.cdc.source.id", source_id.clone()),
+                    ("arteria.cdc.table", resolved_table.clone()),
+                    ("arteria.cdc.pages", "${summary.pages}"),
+                    ("arteria.cdc.rows_total", "${summary.rows}"),
+                ]))
+            }
+        },
         .None => (),
     }
     summary

@@ -62,10 +62,16 @@ pub fn needs_followup_before(rows: Vec<CtRow>) -> bool {
     rows[rows.len() - 1].operation == 3
 }
 
-priv fn load_layout(conn: std.ffi.MutPtr<u8>, c: Config, mut scratch: std.bytes.Bytes) -> TableLayout needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let cols_rs = query_result_into(conn, capture_columns_sql(c.capture_instance)?, 10_000, mut scratch)?
-    let pk_rs = query_result_into(conn, primary_key_sql(c.capture_instance)?, 10_000, mut scratch)?
-    layout_from_metadata(c.source_id, c.table, c.capture_instance, cols_rs, pk_rs)?
+priv fn load_layout(
+    conn: std.ffi.MutPtr<u8>,
+    source_id: str,
+    table: str,
+    capture_instance: str,
+    mut scratch: std.bytes.Bytes,
+) -> TableLayout needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let cols_rs = query_result_into(conn, capture_columns_sql(capture_instance)?, 10_000, mut scratch)?
+    let pk_rs = query_result_into(conn, primary_key_sql(capture_instance)?, 10_000, mut scratch)?
+    layout_from_metadata(source_id, table, capture_instance, cols_rs, pk_rs)?
 }
 
 priv fn read_max_lsn(conn: std.ffi.MutPtr<u8>, mut scratch: std.bytes.Bytes) -> Option<str> needs { OdbcSys } fails { arteria.cdc.SourceError } {
@@ -130,7 +136,12 @@ pub linear struct SqlServerSource {
     pub config: Config,
     pub layout: TableLayout,
     priv pending: Option<CtRow>,
+    /// Committed checkpoint position that the cached `pending` before-image extends.
+    priv pending_after: Option<CtCursor>,
+    /// Last acknowledged committed cursor; `from` remains authoritative on every poll.
     priv cursor: CtCursor,
+    /// True while a SNAPSHOT isolation transaction spans multi-page snapshot reads.
+    priv snapshot_tx: bool,
     priv scratch: std.bytes.Bytes,
 }
 
@@ -141,13 +152,15 @@ pub fn SqlServerSource.open(config: Config) -> SqlServerSource needs { OdbcSys }
     errdefer disconnect(conn)
     let scratch = std.bytes.Bytes.zeroed(65_536)
     verify_capture_instance(conn, config.table, config.capture_instance, mut scratch)?
-    let layout = load_layout(conn, config, mut scratch)?
+    let layout = load_layout(conn, config.source_id, config.table, config.capture_instance, mut scratch)?
     SqlServerSource {
         conn,
         config: config.clone(),
         layout,
         pending: .None,
+        pending_after: .None,
         cursor: CtCursor { lsn: "00000000000000000000", seqval: "00000000000000000000", operation: 0 },
+        snapshot_tx: false,
         scratch,
     }
 }
@@ -159,8 +172,118 @@ pub fn SqlServerSource.validate(mut s: SqlServerSource) -> () needs { OdbcSys } 
     verify_snapshot_isolation(s.conn, mut s.scratch)?
 }
 
+/// Decision for where a poll resumes. `from` (the committed engine checkpoint) is authoritative;
+/// a cached trailing before-image is only reused when it was captured directly after that same
+/// committed checkpoint. Any retry with an older/different checkpoint discards it so uncommitted
+/// rows are re-emitted rather than skipped.
+@derive(Eq, Show)
+pub struct PollResume {
+    pub cursor: CtCursor,
+    pub resume_pending: bool,
+}
+
+/// Pure resume resolution for `poll_batch` (exposed for deterministic tests).
+pub fn poll_resume(base: CtCursor, pending: Option<CtRow>, pending_after: Option<CtCursor>) -> PollResume {
+    if pending is .Some(row) && pending_after is .Some(after) {
+        if after.lsn == base.lsn && after.seqval == base.seqval {
+            return PollResume {
+                cursor: CtCursor {
+                    lsn: row.start_lsn.clone(),
+                    seqval: row.seqval.clone(),
+                    operation: row.operation,
+                },
+                resume_pending: true,
+            }
+        }
+    }
+    PollResume {
+        cursor: CtCursor { lsn: base.lsn.clone(), seqval: base.seqval.clone(), operation: base.operation },
+        resume_pending: false,
+    }
+}
+
+priv struct PollResult {
+    batch: arteria.cdc.Batch,
+    pending: Option<CtRow>,
+    pending_after: Option<CtCursor>,
+}
+
+priv fn poll_ct_rows(
+    conn: std.ffi.MutPtr<u8>,
+    mut scratch: std.bytes.Bytes,
+    layout: TableLayout,
+    capture_instance: str,
+    from: arteria.cdc.Position,
+    move pending: Option<CtRow>,
+    move pending_after: Option<CtCursor>,
+    min_opt: Option<str>,
+    max_lsn: str,
+    max_events: u64,
+    max_bytes: u64,
+) -> PollResult needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let base = CtCursor.from_position(from)?
+    let PollResume { cursor, resume_pending } = poll_resume(base, pending, pending_after)
+    let pending_in: Option<CtRow> = if resume_pending { pending } else { .None }
+    let effective = if is_zero_lsn(cursor.lsn) {
+        let .Some(min_lsn) = min_opt else {
+            return PollResult {
+                batch: arteria.cdc.Batch { records: [], next_position: .None, has_more: false },
+                pending: pending_in,
+                pending_after: .None,
+            }
+        }
+        CtCursor { lsn: min_lsn.clone(), seqval: "00000000000000000000", operation: 0 }
+    } else {
+        check_retention(cursor.lsn, min_opt)?
+        if resume_pending && !is_zero_lsn(base.lsn) {
+            check_retention(base.lsn, min_opt)?
+        }
+        cursor
+    }
+    let columns = layout_columns_sql_list(layout)
+    let sql_template = poll_changes_prepared_sql(capture_instance, columns.view_of())?
+    let rs = query_poll_prepared_into(
+        conn, capture_instance, sql_template, max_lsn, effective, max_events, mut scratch)?
+    let row_count = rs.rows.len()
+    let rows = rows_to_ct_rows_move(layout, move rs)?
+    if needs_followup_before(rows) {
+        let last = rows[rows.len() - 1]
+        let after = CtCursor { lsn: last.start_lsn.clone(), seqval: last.seqval.clone(), operation: last.operation }
+        let follow_rs = query_poll_prepared_into(
+            conn, capture_instance, sql_template, max_lsn, after, 1, mut scratch)?
+        let extra = rows_to_ct_rows_move(layout, move follow_rs)?
+        for row in move extra {
+            rows.push(row)
+        }
+    }
+    let fetched_rows = rows.len()
+    let limited = fit_ct_rows_bytes(rows, max_bytes)
+    let limited_rows = limited.len()
+    let trimmed = limited_rows < fetched_rows
+    let paired = pair_ct_rows(layout, limited, pending_in)?
+    let PairOutput { records, pending: next_pending, last_cursor: _, last_completed } = paired
+    let next_pending_after: Option<CtCursor> = if next_pending is .Some(_) {
+        match last_completed {
+            .Some(pos) => .Some(CtCursor.from_position(pos)?),
+            .None => .Some(base.clone()),
+        }
+    } else {
+        .None
+    }
+    PollResult {
+        batch: arteria.cdc.Batch {
+            records,
+            next_position: last_completed,
+            has_more: row_count >= max_events || trimmed,
+            source_rows: limited_rows,
+        },
+        pending: next_pending,
+        pending_after: next_pending_after,
+    }
+}
+
 /// Polls bounded ordered CT rows, pairing `(3, 4)` updates and carrying a trailing before-image
-/// across batch boundaries. SQL Server `acknowledge` is a retention-based no-op.
+/// across batch boundaries. `from` is authoritative: uncommitted rows are re-read on retry.
 pub fn SqlServerSource.poll_batch(
     mut s: SqlServerSource,
     from: arteria.cdc.Position,
@@ -174,75 +297,92 @@ pub fn SqlServerSource.poll_batch(
     if max_events == 0 {
         return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
     }
-    let base = CtCursor.from_position(from)?
-    let cursor = if cursor_after(s.cursor, base) { s.cursor.clone() } else { base }
+    let pending = std.mem.replace<Option<CtRow>>(mut s.pending, .None)
+    let pending_after = std.mem.replace<Option<CtCursor>>(mut s.pending_after, .None)
+    let min_opt = read_min_lsn(s.conn, s.config.capture_instance, mut s.scratch)?
     let .Some(max_lsn) = read_max_lsn(s.conn, mut s.scratch)? else {
         fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
     }
-    let min_opt = read_min_lsn(s.conn, s.config.capture_instance, mut s.scratch)?
-    let effective = if is_zero_lsn(cursor.lsn) {
-        let .Some(min_lsn) = min_opt else {
-            return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
-        }
-        CtCursor { lsn: min_lsn, seqval: "00000000000000000000", operation: 0 }
-    } else {
-        check_retention(cursor.lsn, min_opt)?
-        cursor
-    }
-    let columns = layout_columns_sql_list(s.layout)
-    let sql = poll_changes_sql(s.config.capture_instance, columns.view_of(), effective, max_lsn, max_events)?
-    let rs = query_result_into(s.conn, sql, max_events, mut s.scratch)?
-    let row_count = rs.rows.len()
-    let rows = rows_to_ct_rows(s.layout, rs)?
-    if needs_followup_before(rows) {
-        let last = rows[rows.len() - 1]
-        let after = CtCursor { lsn: last.start_lsn.clone(), seqval: last.seqval.clone(), operation: last.operation }
-        let follow_sql = poll_changes_sql(s.config.capture_instance, columns.view_of(), after, max_lsn, 1)?
-        let follow_rs = query_result_into(s.conn, follow_sql, 1, mut s.scratch)?
-        let extra = rows_to_ct_rows(s.layout, follow_rs)?
-        for row in extra {
-            rows.push(row.clone())
-        }
-    }
-    let fetched_rows = rows.len()
-    let limited = fit_ct_rows_bytes(rows, max_bytes)
-    let trimmed = limited.len() < fetched_rows
-    let pending = std.mem.replace<Option<CtRow>>(mut s.pending, .None)
-    let paired = pair_ct_rows(s.layout, limited, pending)?
-    s.pending = paired.pending
-    match paired.last_cursor {
-        .Some(cur) => s.cursor = cur,
-        .None => s.cursor = effective,
-    }
-    arteria.cdc.Batch {
-        records: paired.records,
-        next_position: paired.last_completed,
-        has_more: row_count >= max_events || trimmed,
-    }
+    let result = poll_ct_rows(
+        s.conn,
+        mut s.scratch,
+        s.layout,
+        s.config.capture_instance,
+        from,
+        move pending,
+        move pending_after,
+        min_opt,
+        max_lsn,
+        max_events,
+        max_bytes,
+    )?
+    s.pending = result.pending
+    s.pending_after = result.pending_after
+    result.batch
 }
 
-/// SQL Server has no source-side acknowledgement; retention handles replay windows.
+/// Advances the committed cursor after the engine durably commits `pos` (and invalidates a
+/// cached before-image that no longer extends that checkpoint).
 pub fn SqlServerSource.acknowledge(mut s: SqlServerSource, pos: arteria.cdc.Position) {
-    let _ = s
-    let _ = pos
+    let parsed: Result<CtCursor, arteria.cdc.SourceError> = try CtCursor.from_position(pos)
+    match parsed {
+        .Ok(committed) => {
+            if cursor_after(s.cursor, committed) {
+                s.pending = .None
+                s.pending_after = .None
+                return
+            }
+            s.cursor = committed
+            let clear_pending = match s.pending_after {
+                .Some(after) => after.lsn != s.cursor.lsn || after.seqval != s.cursor.seqval,
+                .None => false,
+            }
+            if clear_pending {
+                s.pending = .None
+                s.pending_after = .None
+            }
+        },
+        .Err(_) => (),
+    }
 }
 
-/// Reads one keyset-paginated consistent snapshot page (`op = r`) with a captured high watermark.
-pub fn SqlServerSource.snapshot(
-    mut s: SqlServerSource,
+priv fn begin_snapshot_tx(conn: std.ffi.MutPtr<u8>) -> () needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    execute(conn, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT")?
+    execute(conn, "BEGIN TRANSACTION")?
+}
+
+priv fn reset_snapshot_isolation(conn: std.ffi.MutPtr<u8>) needs { OdbcSys } {
+    match try execute(conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED") {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn commit_snapshot_tx(conn: std.ffi.MutPtr<u8>) -> () needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    execute(conn, "COMMIT TRANSACTION")?
+    reset_snapshot_isolation(conn)
+}
+
+priv fn rollback_snapshot_tx(conn: std.ffi.MutPtr<u8>) needs { OdbcSys } {
+    match try execute(conn, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION") {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    reset_snapshot_isolation(conn)
+}
+
+priv fn snapshot_page_impl(
+    conn: std.ffi.MutPtr<u8>,
+    mut scratch: std.bytes.Bytes,
+    source_id: str,
     table: str,
+    layout: TableLayout,
     cursor: Option<Vec<u8>>,
     max_rows: u64,
 ) -> arteria.cdc.SnapshotBatch needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    if max_rows == 0 {
-        fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
-    }
-    if table.len() > 0 && table != s.config.table {
-        fail arteria.cdc.SourceError.Unsupported("snapshot table does not match configured source table")
-    }
     let state: SnapshotCursor = match cursor {
         .None => {
-            let .Some(max_lsn) = read_max_lsn(s.conn, mut s.scratch)? else {
+            let .Some(max_lsn) = read_max_lsn(conn, mut scratch)? else {
                 fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
             }
             SnapshotCursor { high_lsn: max_lsn, after_raw: [] }
@@ -258,10 +398,17 @@ pub fn SqlServerSource.snapshot(
             SnapshotCursor { high_lsn: high, after_raw: decoded.after_raw }
         },
     }
-    let columns = layout_columns_sql_list(s.layout)
-    let pk_columns = layout_pk_columns(s.layout)
+    let columns = layout_columns_sql_list(layout)
+    let pk_columns = layout_pk_columns(layout)
     if pk_columns.len() == 0 {
         fail arteria.cdc.SourceError.Unsupported("snapshot table has no primary key")
+    }
+    let pk_types = Vec.with_capacity<ColumnType>(pk_columns.len())
+    let pk_type_names = Vec.with_capacity<str>(pk_columns.len())
+    for i in 0..pk_columns.len() {
+        let idx = find_column_index(layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot primary key absent from layout")
+        pk_types.push(layout.type_at(idx))
+        pk_type_names.push(layout.columns[idx].type_name.clone())
     }
     let after_values = Vec.with_capacity<arteria.cdc.Value>(pk_columns.len())
     if state.after_raw.len() > 0 {
@@ -269,31 +416,39 @@ pub fn SqlServerSource.snapshot(
             fail arteria.cdc.SourceError.Protocol("snapshot cursor primary key width mismatch")
         }
         for i in 0..pk_columns.len() {
-            let col_index = find_column_index(s.layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot cursor column missing from layout")
-            after_values.push(parse_value_as(s.layout.type_at(col_index), state.after_raw[i].clone())?)
+            let col_index = find_column_index(layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot cursor column missing from layout")
+            after_values.push(parse_value_as(layout.type_at(col_index), state.after_raw[i].clone())?)
         }
     }
-    let sql = snapshot_page_sql(s.config.table, columns.view_of(), pk_columns.view_of(), after_values.view_of(), max_rows)?
-    let rs = query_result_into(s.conn, sql, max_rows, mut s.scratch)?
+    let sql = snapshot_page_sql_typed(
+        table,
+        columns.view_of(),
+        pk_columns.view_of(),
+        pk_types.view_of(),
+        pk_type_names.view_of(),
+        after_values.view_of(),
+        max_rows,
+    )?
+    let rs = query_result_into(conn, sql, max_rows, mut scratch)?
     let row_count = rs.rows.len()
     let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(row_count)
     let high_pos = arteria.cdc.Position.SqlServer { lsn: state.high_lsn.clone(), seqval: "00000000000000000000" }
     let last_raw: Vec<Option<str>> = []
     for r in 0..row_count {
         let row = rs.rows[r]
-        let values = Vec.with_capacity<arteria.cdc.Value>(s.layout.columns.len())
-        for c in 0..s.layout.columns.len() {
+        let values = Vec.with_capacity<arteria.cdc.Value>(layout.columns.len())
+        for c in 0..layout.columns.len() {
             let cell = row[c].clone()
-            values.push(parse_value_as(s.layout.type_at(c), cell)?)
+            values.push(parse_value_as(layout.type_at(c), cell)?)
         }
-        let key = s.layout.key_for(values.view_of())?
-        let schema = Vec.with_capacity<arteria.cdc.ColumnSchema>(s.layout.columns.len())
-        for c in 0..s.layout.columns.len() {
-            schema.push(s.layout.columns[c].clone())
+        let key = layout.key_for(values.view_of())?
+        let schema = Vec.with_capacity<arteria.cdc.ColumnSchema>(layout.columns.len())
+        for c in 0..layout.columns.len() {
+            schema.push(layout.columns[c].clone())
         }
         records.push(arteria.cdc.ChangeRecord {
-            source: s.config.source_id.clone(),
-            table: s.config.table.clone(),
+            source: source_id.clone(),
+            table: table.clone(),
             op: .Snapshot,
             key,
             position: high_pos.clone(),
@@ -309,7 +464,7 @@ pub fn SqlServerSource.snapshot(
     } else if row_count > 0 {
         let last = rs.rows[row_count - 1]
         for i in 0..pk_columns.len() {
-            let idx = find_column_index(s.layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot primary key absent from layout")
+            let idx = find_column_index(layout, pk_columns[i]) ?? fail arteria.cdc.SourceError.Protocol("snapshot primary key absent from layout")
             last_raw.push(last[idx].clone())
         }
         let next = SnapshotCursor { high_lsn: state.high_lsn.clone(), after_raw: last_raw }
@@ -324,9 +479,70 @@ pub fn SqlServerSource.snapshot(
     }
 }
 
-/// Closes the ODBC connection.
+/// Reads one keyset-paginated consistent snapshot page (`op = r`) with a captured high watermark.
+/// All pages of a scan share one SNAPSHOT isolation transaction when called on the same source
+/// handle; a fresh handle resuming a persisted cursor starts a new SNAPSHOT transaction for the
+/// remaining pages (the persisted high watermark still bounds CDC replay).
+pub fn SqlServerSource.snapshot(
+    mut s: SqlServerSource,
+    table: str,
+    cursor: Option<Vec<u8>>,
+    max_rows: u64,
+) -> arteria.cdc.SnapshotBatch needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    if max_rows == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
+    }
+    if table.len() > 0 && table != s.config.table {
+        fail arteria.cdc.SourceError.Unsupported("snapshot table does not match configured source table")
+    }
+    if !s.snapshot_tx {
+        let begin_res: Result<(), arteria.cdc.SourceError> = try begin_snapshot_tx(s.conn)
+        match begin_res {
+            .Ok(_) => { s.snapshot_tx = true },
+            .Err(e) => {
+                rollback_snapshot_tx(s.conn)
+                s.snapshot_tx = false
+                fail e
+            },
+        }
+    }
+    let page_res: Result<arteria.cdc.SnapshotBatch, arteria.cdc.SourceError> = try snapshot_page_impl(
+        s.conn,
+        mut s.scratch,
+        s.config.source_id,
+        s.config.table,
+        s.layout,
+        cursor,
+        max_rows,
+    )
+    let batch = match page_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            rollback_snapshot_tx(s.conn)
+            s.snapshot_tx = false
+            fail e
+        },
+    }
+    if batch.next_cursor is .None {
+        let commit_res: Result<(), arteria.cdc.SourceError> = try commit_snapshot_tx(s.conn)
+        match commit_res {
+            .Ok(_) => { s.snapshot_tx = false },
+            .Err(e) => {
+                rollback_snapshot_tx(s.conn)
+                s.snapshot_tx = false
+                fail e
+            },
+        }
+    }
+    batch
+}
+
+/// Closes the ODBC connection, rolling back any still-open snapshot transaction first.
 pub fn SqlServerSource.close(move s: SqlServerSource) needs { OdbcSys } {
-    let SqlServerSource { conn, scratch, config: _, layout: _, pending: _, cursor: _ } = move s
+    let SqlServerSource { conn, scratch, config: _, layout: _, pending: _, pending_after: _, cursor: _, snapshot_tx } = move s
+    if snapshot_tx {
+        rollback_snapshot_tx(conn)
+    }
     let _ = std.bytes.Bytes.into_vec(move scratch)
     disconnect(conn)
 }

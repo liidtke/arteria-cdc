@@ -226,20 +226,17 @@ test "RESP put_if_absent_many pipelines in one round-trip and rotates on transpo
                 arteria.cdc.KvWrite { key: "c", value: std.bytes.of_str("3"), ttl_ms: 1_000 },
             ]
             let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(urls)
-            let outcome: (bool, Result<Vec<bool>, arteria.cdc.KvError>) = match opened {
-                .Err(e) => (false, .Err(e)),
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
                 .Ok(store) => {
-                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
-                    let first_failed = first is .Err(_)
-                    let second: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    let result: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
                     store.close()
-                    (first_failed, second)
+                    result
                 },
             }
             let joined1 = std.tasks.Task.join<(), std.tasks.NoError>(move server1)
             let joined2 = std.tasks.Task.join<bool, std.tasks.NoError>(move server2)
-            assert outcome.0
-            match outcome.1 {
+            match outcome {
                 .Ok(values) => assert values == [true, true, false],
                 .Err(_) => assert false,
             }
@@ -290,11 +287,6 @@ test "S3 expired objects are treated as absent for put_if_absent cas and renew_l
         let cas_put = after_cas[3]
         assert cas_put.method == http.Method.Put
         assert cas_put.headers.get("if-match") == .Some("stale")
-        assert store.put_if_absent("k", b"newer", 1_000)?
-        let after_put = http.ClientStubCtrl.requests()
-        let replace_put = after_put[after_put.len() - 1]
-        assert replace_put.method == http.Method.Put
-        assert replace_put.headers.get("if-match") == .Some("stale")
     }
 }
 
@@ -326,7 +318,7 @@ test "S3 release_lease checks owner and uses If-Match conditional delete" {
 }
 
 test "blobd HTTP app serves put get delete over embedded KV" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, BlobApp("/blobd") } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, BlobApp("/blobd", 0) } {
         std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
         let put = http.call(.Put, "/blob/abc", "", "payload")
         assert put.status == 201
@@ -383,7 +375,7 @@ test "blobd concurrent requests share one open store without 503" {
             let server = fork {
                 let lfd = std.os.from_raw(raw)
                 let ok: bool = try {
-                    provide { BlobApp(dir.clone()) } {
+                    provide { BlobApp(dir.clone(), 0) } {
                         let _ = http.serve_on(
                             lfd,
                             http.ServeOptions { tick_ms: .Some(2), drain_ms: 100 },
@@ -426,6 +418,861 @@ test "blobd concurrent requests share one open store without 503" {
             std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
             let served = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
             assert served is .Ok(true)
+        }
+    }
+}
+
+priv fn kv_test_read_until(accepted: std.os.Fd, expected_sets: u64, need_exec: bool) -> str needs { std.sys.Net } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let text: str = match try std.bytes.to_str(inbox.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        let sets = kv_test_count_text(text, "$3\r\nSET\r\n")
+        let execs = kv_test_count_text(text, "$4\r\nEXEC\r\n")
+        if sets >= expected_sets && (!need_exec || execs >= 1) {
+            return text.clone()
+        }
+        let got: u64 = try { std.sys.Net.recv_upto(accepted, mut inbox, 4096)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 {
+            let final_text: str = match try std.bytes.to_str(inbox.view_of()) {
+                .Ok(t) => t,
+                .Err(_) => "",
+            }
+            return final_text.clone()
+        }
+    }
+}
+
+priv fn kv_test_serve_multi_batches(move listener: std.os.Fd, max_writes: u64, expected_batches: u64, expected_writes: u64) -> bool needs { std.sys.Net } {
+    let accepted_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(accepted) = accepted_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let inbox = std.bytes.Bytes.with_capacity(8192)
+    let needle = "$4\r\nEXEC\r\n"
+    let cursor: u64 = 0
+    let batches: u64 = 0
+    let total_sets: u64 = 0
+    let ok: bool = true
+    while ok && batches < expected_batches {
+        let text: str = match try std.bytes.to_str(inbox.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        let found: Option<u64> = match try text.find_from(needle, cursor) {
+            .Ok(i) => .Some(i),
+            .Err(NotFound {}) => .None,
+        }
+        match found {
+            .Some(i) => {
+                let end = i + needle.len()
+                let segment = text[cursor..end]
+                let n = kv_test_count_text(segment, "$3\r\nSET\r\n")
+                if n == 0 || n > max_writes {
+                    ok = false
+                    break
+                }
+                let reply = std.bytes.Bytes.new()
+                reply.push_str("+OK\r\n")
+                for _j in 0..n { reply.push_str("+QUEUED\r\n") }
+                reply.push_str("*")
+                reply.push_u64(n)
+                reply.push_str("\r\n")
+                for _j in 0..n { reply.push_str("+OK\r\n") }
+                let sent = try {
+                    std.sys.Net.send(accepted, reply.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !sent {
+                    ok = false
+                    break
+                }
+                cursor = end
+                batches += 1
+                total_sets += n
+            },
+            .None => {
+                let got: u64 = try { std.sys.Net.recv_upto(accepted, mut inbox, 65536)? } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if got == 0 {
+                    ok = false
+                    break
+                }
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move accepted)
+    ok && batches == expected_batches && total_sets == expected_writes
+}
+
+test "RESP put_if_absent_many chunks writes by count and estimated bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_multi_batches(std.os.from_raw(raw), 64, 3, 130) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let writes = Vec.with_capacity<arteria.cdc.KvWrite>(130)
+                    for i in 0..130 {
+                        let key = "k"
+                        key.push_u64(i)
+                        writes.push(arteria.cdc.KvWrite { key, value: std.bytes.of_str("v"), ttl_ms: 0 })
+                    }
+                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    store.close()
+                    first
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(values) => {
+                    assert values.len() == 130
+                    for i in 0..values.len() { assert values[i] }
+                },
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_multi_batches(std.os.from_raw(raw), 64, 2, 4) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let big: Vec<u8> = Vec.filled<u8>(1_048_576, 120u8)
+                    let writes = Vec.with_capacity<arteria.cdc.KvWrite>(4)
+                    for i in 0..4 {
+                        let key = "b"
+                        key.push_u64(i)
+                        writes.push(arteria.cdc.KvWrite { key, value: big.clone(), ttl_ms: 0 })
+                    }
+                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    store.close()
+                    first
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(values) => assert values == [true, true, true, true],
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+    }
+}
+
+priv fn kv_test_serve_exec_error(move listener: std.os.Fd, expected: u64) -> bool needs { std.sys.Net } {
+    let accepted_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(accepted) = accepted_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let text = kv_test_read_until(accepted, expected, true)
+    let enough = kv_test_count_text(text, "$3\r\nSET\r\n") >= expected
+        && kv_test_count_text(text, "$4\r\nEXEC\r\n") >= 1
+    let sent = false
+    if enough {
+        let replies = std.bytes.Bytes.new()
+        replies.push_str("+OK\r\n")
+        for _j in 0..expected { replies.push_str("+QUEUED\r\n") }
+        replies.push_str("*")
+        replies.push_u64(expected)
+        replies.push_str("\r\n")
+        for i in 0..expected {
+            if i == 1 {
+                replies.push_str("-READONLY You can't write against a read only replica.\r\n")
+            } else {
+                replies.push_str("+OK\r\n")
+            }
+        }
+        sent = try {
+            std.sys.Net.send(accepted, replies.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let dropped = false
+    if sent {
+        let more = std.bytes.Bytes.with_capacity(256)
+        let got: u64 = try { std.sys.Net.recv_upto(accepted, mut more, 256)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        dropped = got == 0
+    }
+    std.sys.Net.close_quiet(move accepted)
+    enough && sent && dropped
+}
+
+test "RESP server error in EXEC rotation drops connection for next operation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener1, port1) = kv_test_listener()?
+            let second = try { kv_test_listener()? } catch {
+                err => {
+                    std.sys.Net.close_quiet(move listener1)
+                    fail err
+                },
+            }
+            let (listener2, port2) = second
+            let raw1 = std.os.into_raw(move listener1)
+            let raw2 = std.os.into_raw(move listener2)
+            let server1 = fork { kv_test_serve_exec_error(std.os.from_raw(raw1), 3) }
+            let server2 = fork { kv_test_serve_pipeline(std.os.from_raw(raw2), 3) }
+            let urls: Vec<str> = [
+                "redis://127.0.0.1:${port1}?protocol=2",
+                "redis://127.0.0.1:${port2}?protocol=2",
+            ]
+            let writes: [arteria.cdc.KvWrite] = [
+                arteria.cdc.KvWrite { key: "a", value: std.bytes.of_str("1"), ttl_ms: 1_000 },
+                arteria.cdc.KvWrite { key: "b", value: std.bytes.of_str("2"), ttl_ms: 1_000 },
+                arteria.cdc.KvWrite { key: "c", value: std.bytes.of_str("3"), ttl_ms: 1_000 },
+            ]
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(urls)
+            let outcome: (bool, Result<Vec<bool>, arteria.cdc.KvError>) = match opened {
+                .Err(e) => (false, .Err(e)),
+                .Ok(store) => {
+                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    let first_failed = first is .Err(_)
+                    let second: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    store.close()
+                    (first_failed, second)
+                },
+            }
+            let joined1 = std.tasks.Task.join<bool, std.tasks.NoError>(move server1)
+            let joined2 = std.tasks.Task.join<bool, std.tasks.NoError>(move server2)
+            assert outcome.0
+            match outcome.1 {
+                .Ok(values) => assert values == [true, true, false],
+                .Err(_) => assert false,
+            }
+            assert joined1 is .Ok(true)
+            assert joined2 is .Ok(true)
+        }
+    }
+}
+
+priv fn kv_test_serve_drop_then(move listener: std.os.Fd, multi: bool, expected: u64) -> bool needs { std.sys.Net } {
+    let first_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(first) = first_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move first)
+    let second_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(second) = second_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let text = kv_test_read_until(second, expected, multi)
+    let enough = kv_test_count_text(text, "$3\r\nSET\r\n") >= expected
+        && (!multi || kv_test_count_text(text, "$4\r\nEXEC\r\n") >= 1)
+    let sent = false
+    if enough {
+        let replies = std.bytes.Bytes.new()
+        if multi {
+            replies.push_str("+OK\r\n")
+            for _j in 0..expected { replies.push_str("+QUEUED\r\n") }
+            replies.push_str("*")
+            replies.push_u64(expected)
+            replies.push_str("\r\n")
+            for _j in 0..expected { replies.push_str("+OK\r\n") }
+        } else {
+            replies.push_str("+OK\r\n")
+        }
+        sent = try {
+            std.sys.Net.send(second, replies.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    std.sys.Net.close_quiet(move second)
+    enough && sent
+}
+
+test "RESP single-node transport error retries once on fresh connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_drop_then(std.os.from_raw(raw), false, 1) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let outcome: Result<bool, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let result: Result<bool, arteria.cdc.KvError> = try store.put_if_absent("k", b"v", 0)
+                    store.close()
+                    result
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(inserted) => assert inserted,
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_drop_then(std.os.from_raw(raw), true, 3) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let writes: [arteria.cdc.KvWrite] = [
+                arteria.cdc.KvWrite { key: "a", value: std.bytes.of_str("1"), ttl_ms: 0 },
+                arteria.cdc.KvWrite { key: "b", value: std.bytes.of_str("2"), ttl_ms: 0 },
+                arteria.cdc.KvWrite { key: "c", value: std.bytes.of_str("3"), ttl_ms: 0 },
+            ]
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let result: Result<Vec<bool>, arteria.cdc.KvError> = try store.put_if_absent_many(writes)
+                    store.close()
+                    result
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(values) => assert values == [true, true, true],
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+    }
+}
+
+priv fn s3_test_stub_ok(status: u16, headers: http.ClientHeaders, body: str) -> http.StubReply {
+    http.StubReply.Ok { status, headers: headers.clone(), body: std.bytes.of_str(body) }
+}
+
+priv fn s3_script_select(script: [http.StubReply], cursor: std.sync.Atomic<u64>) needs { http.ClientStubCtrl } {
+    if script.len() == 0 { return }
+    let i = cursor.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let index = if i < script.len() { i } else { script.len() - 1 }
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.set_default_reply(Option.Some(script[index].clone()))
+}
+
+priv fn s3_script_cursor() -> std.sync.Atomic<u64> {
+    std.sync.Atomic.new<u64>(0u64)
+}
+
+priv layer S3ScriptClient(move script: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let cursor: std.sync.Atomic<u64> = s3_script_cursor()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        s3_script_select(script, cursor)
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out = Vec.with_capacity<Result<http.ClientResponse, http.ClientError>>(reqs.len())
+        for i in 0..reqs.len() {
+            s3_script_select(script, cursor)
+            let one: [http.ClientRequest; 1] = [reqs[i].clone()]
+            let batch = http.Client.execute_all(one, 1)
+            match batch.get_cloned(0) {
+                .Some(result) => out.push(result),
+                .None => out.push(.Err(http.ClientError.Request {
+                    method: reqs[i].method,
+                    url: reqs[i].url.clone(),
+                    kind: http.RequestError.Transport { detail: "empty batch" },
+                })),
+            }
+        }
+        out
+    }
+}
+
+test "S3 put_if_absent tries conditional PUT first without GET" {
+    let script: Vec<http.StubReply> = [s3_test_stub_ok(200, http.ClientHeaders.new(), "")]
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), S3ScriptClient(script) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert store.put_if_absent("fresh", b"v", 1_000)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == http.Method.Put
+        assert reqs[0].headers.get("if-none-match") == .Some("*")
+        assert reqs[0].headers.get("x-amz-meta-cdc-expires").is_some()
+    }
+}
+
+test "S3 put_if_absent HEADs on 412 and replaces only expired objects" {
+    let live_headers = http.ClientHeaders.new()
+    live_headers.set("etag", "live")?
+    live_headers.set("x-amz-meta-cdc-expires", "9999999999999")?
+    let live_script: Vec<http.StubReply> = [
+        s3_test_stub_ok(412, http.ClientHeaders.new(), ""),
+        s3_test_stub_ok(200, live_headers, ""),
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), S3ScriptClient(live_script) } {
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert !store.put_if_absent("live", b"v", 1_000)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].method == http.Method.Put
+        assert reqs[0].headers.get("if-none-match") == .Some("*")
+        assert reqs[1].method == http.Method.Head
+    }
+    let stale_headers = http.ClientHeaders.new()
+    stale_headers.set("etag", "stale")?
+    stale_headers.set("x-amz-meta-cdc-expires", "1000")?
+    let stale_script: Vec<http.StubReply> = [
+        s3_test_stub_ok(412, http.ClientHeaders.new(), ""),
+        s3_test_stub_ok(200, stale_headers, ""),
+        s3_test_stub_ok(200, http.ClientHeaders.new(), ""),
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), S3ScriptClient(stale_script) } {
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert store.put_if_absent("stale", b"v", 1_000)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3
+        assert reqs[0].method == http.Method.Put
+        assert reqs[0].headers.get("if-none-match") == .Some("*")
+        assert reqs[1].method == http.Method.Head
+        assert reqs[2].method == http.Method.Put
+        assert reqs[2].headers.get("if-match") == .Some("stale")
+    }
+}
+
+test "S3 retries transient 429 and transport errors with fresh attempts" {
+    let script: Vec<http.StubReply> = [
+        s3_test_stub_ok(429, http.ClientHeaders.new(), "slow"),
+        s3_test_stub_ok(200, http.ClientHeaders.new(), ""),
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), S3ScriptClient(script) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert store.put_if_absent("retry", b"v", 0)?
+        assert http.ClientStubCtrl.request_count() == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1].headers.get("if-none-match") == .Some("*")
+        assert std.sys.Clock.TestControl.reading() > 1_700_000_000_000_000_000u64
+    }
+    let err_script: Vec<http.StubReply> = [
+        http.StubReply.Err { kind: http.RequestError.Transport { detail: "connection reset" } },
+        s3_test_stub_ok(200, http.ClientHeaders.new(), ""),
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()), S3ScriptClient(err_script) } {
+        let store = S3Kv.open(s3_test_config())?
+        defer store.close()
+        assert store.put_if_absent("retry-transport", b"v", 0)?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "embedded sweep removes expired keys and orphaned expiry metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        {
+            let store = EmbeddedKv.open("/sweep")?
+            defer EmbeddedKv.close_quiet(move store)
+            assert store.put_if_absent("a", b"1", 1_000)?
+            assert store.put_if_absent("b", b"2", 5_000)?
+            assert store.put_if_absent("keep", b"3", 0)?
+            std.sys.Clock.Test.advance(std.time.nanos(1_001_000_000u64))
+            assert store.sweep_expired()? == 1
+            assert store.get("a")? is .None
+            assert store.get("b")? is .Some(_)
+            assert store.get("keep")? is .Some(_)
+            assert store.sweep_expired()? == 0
+            store.compact()?
+            let _reclaimed = store.blob_gc(0)?
+            std.sys.Clock.Test.advance(std.time.nanos(4_000_000_000u64))
+            assert store.sweep_expired()? == 1
+            assert store.get("b")? is .None
+        }
+        {
+            let store = EmbeddedKv.open("/orphan")?
+            defer EmbeddedKv.close_quiet(move store)
+            assert store.put_if_absent("gone", b"v", 1_000)?
+            store.flush()?
+        }
+        {
+            let raw = kv.KvDb.open("/orphan")?
+            defer kv.KvDb.close_quiet(move raw)
+            let gone = std.bytes.of_str("gone")
+            raw.delete(gone.view_of())?
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(2_000_000_000u64))
+        let reopened = EmbeddedKv.open("/orphan")?
+        defer EmbeddedKv.close_quiet(move reopened)
+        assert reopened.sweep_expired()? == 1
+        assert reopened.sweep_expired()? == 0
+    }
+}
+
+test "blobd health TTL expiry oversized body and clean shutdown" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        provide { BlobApp("/blobd-ttl", 1_000) } {
+            let health = http.call(.Get, "/health", "", "")
+            assert health.status == 200
+            assert http.Body.as_bytes(health.body) == b"ok"
+            let put = http.call(.Put, "/blob/ttl", "", "value")
+            assert put.status == 201
+            let too_big_raw: Vec<u8> = Vec.filled<u8>(BLOB_MAX_BODY_BYTES + 1, 120u8)
+            let too_big: str = std.bytes.to_str(too_big_raw) ?? ""
+            let rejected = http.call(.Put, "/blob/big", "", too_big)
+            assert rejected.status == 413
+            let missing = http.call(.Get, "/blob/big", "", "")
+            assert missing.status == 404
+            std.sys.Clock.Test.advance(std.time.nanos(1_001_000_000u64))
+            let expired = http.call(.Get, "/blob/ttl", "", "")
+            assert expired.status == 404
+        }
+        provide { BlobApp("/blobd-persist", 0) } {
+            let put = http.call(.Put, "/blob/persist", "", "durable")
+            assert put.status == 201
+        }
+        let reopened = EmbeddedKv.open("/blobd-persist")?
+        defer EmbeddedKv.close_quiet(move reopened)
+        match reopened.get("persist")? {
+            .Some(v) => assert std.bytes.eq(v, b"durable"),
+            .None => assert false,
+        }
+    }
+}
+
+test "embedded TTL keeps raw values and expiry sidecars with write-before-value layout" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        {
+            let store = EmbeddedKv.open("/ttl-layout")?
+            defer EmbeddedKv.close_quiet(move store)
+            assert store.put_if_absent("k", b"raw-value", 1_000)?
+            store.flush()?
+        }
+        {
+            let raw = kv.KvDb.open("/ttl-layout")?
+            defer kv.KvDb.close_quiet(move raw)
+            let key = std.bytes.of_str("k")
+            match raw.get(key.view_of())? {
+                .Some(v) => assert std.bytes.eq(v, b"raw-value"),
+                .None => assert false,
+            }
+            let exp = std.bytes.Bytes.with_capacity(7)
+            exp.push_bytes(b"\x00exp:")
+            exp.push_bytes(key.view_of())
+            match raw.get(exp.view_of())? {
+                .Some(v) => {
+                    let text = match try std.bytes.to_str(v) {
+                        .Ok(t) => t,
+                        .Err(_) => "",
+                    }
+                    assert text == "1700000001000"
+                },
+                .None => assert false,
+            }
+        }
+        {
+            let store = EmbeddedKv.open("/ttl-layout")?
+            defer EmbeddedKv.close_quiet(move store)
+            assert store.cas("k", .Some(b"raw-value"), b"raw2", 0)?
+            store.flush()?
+        }
+        {
+            let raw = kv.KvDb.open("/ttl-layout")?
+            defer kv.KvDb.close_quiet(move raw)
+            let key = std.bytes.of_str("k")
+            match raw.get(key.view_of())? {
+                .Some(v) => assert std.bytes.eq(v, b"raw2"),
+                .None => assert false,
+            }
+            let exp = std.bytes.Bytes.with_capacity(7)
+            exp.push_bytes(b"\x00exp:")
+            exp.push_bytes(key.view_of())
+            assert raw.get(exp.view_of())? is .None
+        }
+    }
+}
+
+priv fn kv_test_serve_cas_batches(move listener: std.os.Fd, max_ops: u64, expected_batches: u64, expected_ops: u64) -> bool needs { std.sys.Net } {
+    let accepted_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(accepted) = accepted_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let inbox = std.bytes.Bytes.with_capacity(65536)
+    let needle = "$4\r\nEXEC\r\n"
+    let cursor: u64 = 0
+    let batches: u64 = 0
+    let total_evals: u64 = 0
+    let ok: bool = true
+    while ok && batches < expected_batches {
+        let text: str = match try std.bytes.to_str(inbox.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        let found: Option<u64> = match try text.find_from(needle, cursor) {
+            .Ok(i) => .Some(i),
+            .Err(NotFound {}) => .None,
+        }
+        match found {
+            .Some(i) => {
+                let end = i + needle.len()
+                let segment = text[cursor..end]
+                let n = kv_test_count_text(segment, "$4\r\nEVAL\r\n")
+                if n == 0 || n > max_ops || !segment.contains("$5\r\nMULTI\r\n") {
+                    ok = false
+                    break
+                }
+                let reply = std.bytes.Bytes.new()
+                reply.push_str("+OK\r\n")
+                for _j in 0..n { reply.push_str("+QUEUED\r\n") }
+                reply.push_str("*")
+                reply.push_u64(n)
+                reply.push_str("\r\n")
+                for j in 0..n {
+                    if batches + 1 == expected_batches && j + 1 == n {
+                        reply.push_str(":0\r\n")
+                    } else {
+                        reply.push_str(":1\r\n")
+                    }
+                }
+                let sent = try {
+                    std.sys.Net.send(accepted, reply.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !sent {
+                    ok = false
+                    break
+                }
+                cursor = end
+                batches += 1
+                total_evals += n
+            },
+            .None => {
+                let got: u64 = try { std.sys.Net.recv_upto(accepted, mut inbox, 65536)? } catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if got == 0 {
+                    ok = false
+                    break
+                }
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move accepted)
+    ok && batches == expected_batches && total_evals == expected_ops
+}
+
+priv fn kv_test_serve_cas_exec_error(move listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let accepted_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(accepted) = accepted_opt else {
+        std.sys.Net.close_quiet(move listener)
+        return false
+    }
+    std.sys.Net.close_quiet(move listener)
+    let inbox = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let text: str = match try std.bytes.to_str(inbox.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        if text.contains("$4\r\nEXEC\r\n") { break }
+        let got: u64 = try { std.sys.Net.recv_upto(accepted, mut inbox, 8192)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 {
+            std.sys.Net.close_quiet(move accepted)
+            return false
+        }
+    }
+    let replies = std.bytes.Bytes.new()
+    replies.push_str("+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n-READONLY replica\r\n")
+    let sent = try {
+        std.sys.Net.send(accepted, replies.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let more = std.bytes.Bytes.with_capacity(256)
+    let got: u64 = try { std.sys.Net.recv_upto(accepted, mut more, 256)? } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    std.sys.Net.close_quiet(move accepted)
+    sent && got == 0
+}
+
+test "RESP cas_many pipelines CAS in MULTI transactions with bounded chunking and binary framing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_cas_batches(std.os.from_raw(raw), 512, 1, 3) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let ops: [arteria.cdc.KvCas] = [
+                        arteria.cdc.KvCas { key: "cp1", expected: .Some(std.bytes.of_str("old")), value: std.bytes.of_str("x\r\ny"), ttl_ms: 0 },
+                        arteria.cdc.KvCas { key: "cp2", expected: .None, value: std.bytes.of_str("v2"), ttl_ms: 5_000 },
+                        arteria.cdc.KvCas { key: "cp3", expected: .Some(std.bytes.of_str("old3")), value: std.bytes.of_str("v3"), ttl_ms: 0 },
+                    ]
+                    let r: Result<Vec<bool>, arteria.cdc.KvError> = try store.cas_many(ops)
+                    store.close()
+                    r
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(values) => assert values == [true, true, false],
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let total = RESP_CAS_MANY_MAX_OPS + 5
+            let server = fork { kv_test_serve_cas_batches(std.os.from_raw(raw), RESP_CAS_MANY_MAX_OPS, 2, total) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let outcome: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let ops = Vec.with_capacity<arteria.cdc.KvCas>(total)
+                    for i in 0..total {
+                        let key = "cp"
+                        key.push_u64(i)
+                        ops.push(arteria.cdc.KvCas { key, expected: .None, value: std.bytes.of_str("v"), ttl_ms: 0 })
+                    }
+                    let r: Result<Vec<bool>, arteria.cdc.KvError> = try store.cas_many(ops)
+                    store.close()
+                    r
+                },
+            }
+            let joined = std.tasks.Task.join<bool, std.tasks.NoError>(move server)
+            match outcome {
+                .Ok(values) => {
+                    assert values.len() == total
+                    for i in 0..total - 1 { assert values[i] }
+                    assert !values[total - 1]
+                },
+                .Err(_) => assert false,
+            }
+            assert joined is .Ok(true)
+        }
+        scope {
+            let (listener, port) = kv_test_listener()?
+            let raw = std.os.into_raw(move listener)
+            let server = fork { kv_test_serve_close(std.os.from_raw(raw)) }
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(["redis://127.0.0.1:${port}?protocol=2"])
+            let empty_res: Result<Vec<bool>, arteria.cdc.KvError> = match opened {
+                .Err(e) => .Err(e),
+                .Ok(store) => {
+                    let r: Result<Vec<bool>, arteria.cdc.KvError> = try store.cas_many([])
+                    store.close()
+                    r
+                },
+            }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            match empty_res {
+                .Ok(values) => assert values.len() == 0,
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "RESP cas_many rotates connection after EXEC error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        scope {
+            let (listener1, port1) = kv_test_listener()?
+            let second = try { kv_test_listener()? } catch {
+                err => {
+                    std.sys.Net.close_quiet(move listener1)
+                    fail err
+                },
+            }
+            let (listener2, port2) = second
+            let raw1 = std.os.into_raw(move listener1)
+            let raw2 = std.os.into_raw(move listener2)
+            let server1 = fork { kv_test_serve_cas_exec_error(std.os.from_raw(raw1)) }
+            let server2 = fork { kv_test_serve_cas_batches(std.os.from_raw(raw2), 512, 1, 2) }
+            let urls: Vec<str> = [
+                "redis://127.0.0.1:${port1}?protocol=2",
+                "redis://127.0.0.1:${port2}?protocol=2",
+            ]
+            let ops: [arteria.cdc.KvCas] = [
+                arteria.cdc.KvCas { key: "a", expected: .None, value: std.bytes.of_str("1"), ttl_ms: 0 },
+                arteria.cdc.KvCas { key: "b", expected: .None, value: std.bytes.of_str("2"), ttl_ms: 0 },
+            ]
+            let opened: Result<RespKv, arteria.cdc.KvError> = try RespKv.open(urls)
+            let outcome: (bool, Result<Vec<bool>, arteria.cdc.KvError>) = match opened {
+                .Err(e) => (false, .Err(e)),
+                .Ok(store) => {
+                    let first: Result<Vec<bool>, arteria.cdc.KvError> = try store.cas_many(ops)
+                    let first_failed = first is .Err(_)
+                    let second: Result<Vec<bool>, arteria.cdc.KvError> = try store.cas_many(ops)
+                    store.close()
+                    (first_failed, second)
+                },
+            }
+            let joined1 = std.tasks.Task.join<bool, std.tasks.NoError>(move server1)
+            let joined2 = std.tasks.Task.join<bool, std.tasks.NoError>(move server2)
+            assert outcome.0
+            match outcome.1 {
+                .Ok(values) => assert values == [true, false],
+                .Err(_) => assert false,
+            }
+            assert joined1 is .Ok(true)
+            assert joined2 is .Ok(true)
         }
     }
 }

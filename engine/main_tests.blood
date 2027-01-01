@@ -1,0 +1,196 @@
+namespace arteria.cdc.main
+
+priv fn quiet_test_logger() -> Logger {
+    Logger.new(LogSettings { level: LogLevel.Error })
+}
+
+test "rewind positions encode SQL Server and MongoDB checkpoints" {
+    let sql = rewind_position_sql("0000002a0000012c0003")
+    assert sql == arteria.cdc.Position.SqlServer {
+        lsn: "0000002a0000012c0003",
+        seqval: "00000000000000000000",
+    }
+    let sql_json = std.json.encode(sql)
+    let sql_back: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(sql_json)?
+    assert sql_back == sql
+    assert sql_json.contains("0000002a0000012c0003")
+    assert sql_json.contains("00000000000000000000")
+
+    let mongo = rewind_position_mongo(1_700_000_000_123)
+    assert mongo == arteria.cdc.Position.MongoDb {
+        resume_token: "",
+        operation_time_ms: 1_700_000_000_123,
+        operation_time_inc: 0,
+    }
+    let mongo_json = std.json.encode(mongo)
+    let mongo_back: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(mongo_json)?
+    assert mongo_back == mongo
+    assert mongo_json.contains("\"resume_token\":\"\"")
+    assert mongo_json.contains("1700000000123")
+}
+
+test "rewind mongo from-ms rewrites checkpoint, clears snapshot and audits previous checkpoint" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-main-rewind-ms-${std.perf.now_ns()}") } {
+        let cfg = from_toml_text("[source]\nid = \"mongo-it\"\nkind = \"mongodb\"\n")?
+        let source = "mongo-it"
+        let cp_key = arteria.cdc.checkpoint_key(source)
+        let snap_key = arteria.cdc.snapshot_key(source, cfg.source_mongo_collection)
+        let old = std.json.encode(arteria.cdc.Position.MongoDb {
+            resume_token: "old-token",
+            operation_time_ms: 1,
+            operation_time_inc: 2,
+        })
+        assert KvBackend.put_if_absent(cp_key, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(snap_key, std.bytes.of_str("snapshot-state"), 0)?
+        let log = quiet_test_logger()
+        defer log.close()
+        let code = rewind_with_kv(cfg, Options { source: source.clone(), from_ms: .Some(1_700_000_000_000) }, log)
+        assert code == 0
+        let raw = KvBackend.get(cp_key)?
+        let .Some(bytes) = raw else {
+            assert false
+            return
+        }
+        let text = std.bytes.to_str(bytes.view_of())?
+        let pos: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(text)?
+        assert pos == rewind_position_mongo(1_700_000_000_000)
+        assert KvBackend.get(snap_key)? is .None
+        let audit_raw = KvBackend.get("cdc:v1:rewind:${source}")?
+        let .Some(audit_bytes) = audit_raw else {
+            assert false
+            return
+        }
+        let audit_text = std.bytes.to_str(audit_bytes.view_of())?
+        let audit: RewindAudit = std.json.decode<RewindAudit>(audit_text)?
+        assert audit.mode == "from_ms"
+        assert audit.from_ms == .Some(1_700_000_000_000)
+        assert audit.previous_checkpoint == .Some(old)
+    }
+}
+
+test "rewind earliest removes stale checkpoint and snapshot state" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-main-rewind-earliest-${std.perf.now_ns()}") } {
+        let cfg = from_toml_text("[source]\nid = \"mongo-it\"\nkind = \"mongodb\"\n")?
+        let source = "mongo-it"
+        let cp_key = arteria.cdc.checkpoint_key(source)
+        let snap_key = arteria.cdc.snapshot_key(source, cfg.source_mongo_collection)
+        let old = "{\"kind\":\"mongo_db\",\"resume_token\":\"old\",\"operation_time_ms\":1,\"operation_time_inc\":0}"
+        assert KvBackend.put_if_absent(cp_key, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(snap_key, std.bytes.of_str("snapshot-state"), 0)?
+        let log = quiet_test_logger()
+        defer log.close()
+        let code = rewind_with_kv(cfg, Options { source: source.clone(), earliest: true }, log)
+        assert code == 0
+        assert KvBackend.get(cp_key)? is .None
+        assert KvBackend.get(snap_key)? is .None
+        let audit_raw = KvBackend.get("cdc:v1:rewind:${source}")?
+        let .Some(audit_bytes) = audit_raw else {
+            assert false
+            return
+        }
+        let audit_text = std.bytes.to_str(audit_bytes.view_of())?
+        let audit: RewindAudit = std.json.decode<RewindAudit>(audit_text)?
+        assert audit.mode == "earliest"
+        assert audit.from_ms is .None
+        assert audit.previous_checkpoint == .Some(old)
+    }
+}
+
+test "rewind rejects missing or conflicting modes and invalid source kind without mutation" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-main-rewind-invalid-${std.perf.now_ns()}") } {
+        let source = "siscred"
+        let cp_key = arteria.cdc.checkpoint_key(source)
+        let snap_key = arteria.cdc.snapshot_key(source, "dbo.Orders")
+        let old = "{\"kind\":\"sql_server\",\"lsn\":\"00000000000000000001\",\"seqval\":\"00000000000000000000\"}"
+        assert KvBackend.put_if_absent(cp_key, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(snap_key, std.bytes.of_str("snapshot-state"), 0)?
+        let log = quiet_test_logger()
+        defer log.close()
+        let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n")?
+        assert rewind_with_kv(cfg, Options {}, log) == 2
+        assert rewind_with_kv(cfg, Options { from_ms: .Some(1_700_000_000_000), earliest: true }, log) == 2
+        let bad_cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"mysql\"\n")?
+        assert rewind_with_kv(bad_cfg, Options { earliest: true }, log) == 1
+        assert KvBackend.get(cp_key)? is .Some(_)
+        assert KvBackend.get(snap_key)? is .Some(_)
+    }
+}
+
+test "listen address parser binds requested host and rejects malformed addresses" {
+    let def = parse_listen_addr("127.0.0.1:8080", "--listen")?
+    assert def.host == "127.0.0.1"
+    assert def.port == 8080
+    assert def.addr == 0x7f00_0001
+
+    let any = parse_listen_addr("0.0.0.0:9100", "--listen")?
+    assert any.host == "0.0.0.0"
+    assert any.port == 9100
+    assert any.addr == 0
+
+    let local = parse_listen_addr(" localhost:8081 ", "metrics.listen")?
+    assert local.host == "127.0.0.1"
+    assert local.port == 8081
+    assert local.addr == 0x7f00_0001
+
+    let missing_colon: Result<ListenAddress, CliError> = try parse_listen_addr("127.0.0.1", "--listen")
+    assert missing_colon is .Err(.Usage(_))
+    let empty_host: Result<ListenAddress, CliError> = try parse_listen_addr(":8080", "--listen")
+    assert empty_host is .Err(.Usage(_))
+    let bad_host: Result<ListenAddress, CliError> = try parse_listen_addr("256.0.0.1:8080", "--listen")
+    assert bad_host is .Err(.Usage(_))
+    let hostname: Result<ListenAddress, CliError> = try parse_listen_addr("example.com:8080", "metrics.listen")
+    assert hostname is .Err(.Usage(_))
+    let bad_port: Result<ListenAddress, CliError> = try parse_listen_addr("127.0.0.1:http", "--listen")
+    assert bad_port is .Err(.Usage(_))
+    let zero_port: Result<ListenAddress, CliError> = try parse_listen_addr("127.0.0.1:0", "--listen")
+    assert zero_port is .Err(.Usage(_))
+    let large_port: Result<ListenAddress, CliError> = try parse_listen_addr("127.0.0.1:65536", "--listen")
+    assert large_port is .Err(.Usage(_))
+}
+
+test "rewind multi-table SQL clears every per-table checkpoint and snapshot state" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-main-multi-rewind-${std.perf.now_ns()}") } {
+        let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n[[source.tables]]\ntable = \"dbo.Orders\"\ncapture_instance = \"dbo_Orders\"\n[[source.tables]]\ntable = \"dbo.Customers\"\ncapture_instance = \"dbo_Customers\"\n")?
+        let source = "siscred"
+        let key_orders = "cdc:v1:checkpoint:siscred:dbo.Orders"
+        let key_customers = "cdc:v1:checkpoint:siscred:dbo.Customers"
+        let old = "{\"kind\":\"sql_server\",\"lsn\":\"00000000000000000001\",\"seqval\":\"00000000000000000000\"}"
+        assert KvBackend.put_if_absent(key_orders, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(key_customers, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(arteria.cdc.snapshot_key(source, "dbo.Orders"), std.bytes.of_str("s1"), 0)?
+        assert KvBackend.put_if_absent(arteria.cdc.snapshot_key(source, "dbo.Customers"), std.bytes.of_str("s2"), 0)?
+        let log = quiet_test_logger()
+        defer log.close()
+        assert rewind_with_kv_resolved(cfg, Options { source: source.clone(), earliest: true }, log, .None) == 0
+        assert KvBackend.get(key_orders)? is .None
+        assert KvBackend.get(key_customers)? is .None
+        assert KvBackend.get(arteria.cdc.snapshot_key(source, "dbo.Orders"))? is .None
+        assert KvBackend.get(arteria.cdc.snapshot_key(source, "dbo.Customers"))? is .None
+        assert KvBackend.get("cdc:v1:rewind:${source}")? is .Some(_)
+    }
+}
+
+test "rewind multi-table SQL --from-ms writes the same target to every per-table checkpoint" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-main-multi-rewind-ms-${std.perf.now_ns()}") } {
+        let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n[[source.tables]]\ntable = \"dbo.Orders\"\ncapture_instance = \"dbo_Orders\"\n[[source.tables]]\ntable = \"dbo.Customers\"\ncapture_instance = \"dbo_Customers\"\n")?
+        let source = "siscred"
+        let key_orders = "cdc:v1:checkpoint:siscred:dbo.Orders"
+        let key_customers = "cdc:v1:checkpoint:siscred:dbo.Customers"
+        let old = "{\"kind\":\"sql_server\",\"lsn\":\"00000000000000000009\",\"seqval\":\"00000000000000000000\"}"
+        assert KvBackend.put_if_absent(key_orders, std.bytes.of_str(old), 0)?
+        assert KvBackend.put_if_absent(key_customers, std.bytes.of_str(old), 0)?
+        let log = quiet_test_logger()
+        defer log.close()
+        let lsn = "0000002a0000012c0003"
+        assert rewind_with_kv_resolved(cfg, Options { source: source, from_ms: .Some(1_700_000_000_000) }, log, .Some(lsn)) == 0
+        for key in [key_orders, key_customers] {
+            let .Some(raw) = KvBackend.get(key)? else {
+                assert false
+                continue
+            }
+            let text = std.bytes.to_str(raw.view_of())?
+            let pos: arteria.cdc.Position = std.json.decode<arteria.cdc.Position>(text)?
+            assert pos == rewind_position_sql("0000002a0000012c0003")
+        }
+    }
+}

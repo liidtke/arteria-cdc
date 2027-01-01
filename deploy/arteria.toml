@@ -10,7 +10,10 @@ backup_dir = "backups"
 sync = "group"
 
 [limits]
-max_inflight = 256
+# Unconfirmed messages per publisher connection. 256 forces a sliding publisher window to stop
+# after one frame and wait for a group fsync per ~256 messages; 16384 keeps dozens of frames in
+# flight so group commit overlaps publishing with flushing across multi-table coalesced batches.
+max_inflight = 16384
 max_credit = 1024
 max_frame = 1114112
 

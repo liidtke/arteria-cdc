@@ -94,7 +94,7 @@ priv fn is_unreserved(b: u8) -> bool {
 priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
 
 /// Percent-encodes every byte outside RFC 3986 unreserved characters with uppercase hex.
-priv fn push_component(mut out: std.bytes.Bytes, s: str) {
+pub fn push_canonical_component(mut out: std.bytes.Bytes, s: str) {
     let bs: [u8] = s
     for b in bs {
         if is_unreserved(b) {
@@ -109,10 +109,11 @@ priv fn push_component(mut out: std.bytes.Bytes, s: str) {
 
 priv fn push_tagged_str(mut out: std.bytes.Bytes, tag: str, s: str) {
     out.push_str(tag)
-    push_component(mut out, s)
+    push_canonical_component(mut out, s)
 }
 
-priv fn push_value(mut out: std.bytes.Bytes, v: Value) {
+/// Appends one tagged canonical value to `out` (used by `canonical_key` and direct PK encoders).
+pub fn push_canonical_value(mut out: std.bytes.Bytes, v: Value) {
     match v {
         .Null => out.push_str("n"),
         .Bool(b) => out.push_str(if b { "b:1" } else { "b:0" }),
@@ -142,7 +143,7 @@ priv fn push_value(mut out: std.bytes.Bytes, v: Value) {
 /// `json:`, `n`, `unchanged`).
 pub fn canonical_value(v: Value) -> str {
     let out = std.bytes.Bytes.new()
-    push_value(mut out, v)
+    push_canonical_value(mut out, v)
     out.to_str() ?? ""
 }
 
@@ -157,9 +158,9 @@ pub fn canonical_key(parts: [KeyPart]) -> str {
     for part in parts {
         if !first { out.push_str("&") }
         first = false
-        push_component(mut out, part.name)
+        push_canonical_component(mut out, part.name)
         out.push_str("=")
-        push_value(mut out, part.value)
+        push_canonical_value(mut out, part.value)
     }
     out.to_str() ?? ""
 }

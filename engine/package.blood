@@ -6,8 +6,8 @@ Package {
     entry: "arteria.cdc.main.main"
     deps: [
         Dep { name: "arteria.cdc.core", source: .Path { path: "../core" }, caps: [] },
-        Dep { name: "arteria.client", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "2049250b0b7e8f8576df006d3ae751552632644b", path: "client/blood" }, caps: [.Clock, .Net, .Random] },
-        Dep { name: "arteria.wire", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "2049250b0b7e8f8576df006d3ae751552632644b", path: "wire" }, caps: [] },
+        Dep { name: "arteria.client", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "30fce3960f5a789e97959948f521ee23ca1b3cf9", path: "client/blood" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "arteria.wire", source: .Git { url: "https://github.com/liidtke/arteria.git", rev: "30fce3960f5a789e97959948f521ee23ca1b3cf9", path: "wire" }, caps: [] },
         Dep { name: "arteria.cdc.kv", source: .Path { path: "../kv" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "arteria.cdc.sqlserver", source: .Path { path: "../plugins/sqlserver" }, caps: [], allow_ffi: true },
         Dep { name: "arteria.cdc.mongodb", source: .Path { path: "../plugins/mongodb" }, caps: [.Clock], allow_ffi: true },

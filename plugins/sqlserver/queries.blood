@@ -54,9 +54,34 @@ pub fn min_lsn_sql(capture_instance: str) -> str fails { arteria.cdc.SourceError
     "SELECT CONVERT(varchar(42), sys.fn_cdc_get_min_lsn(N'${capture_instance}'), 1)"
 }
 
+/// Maps a Unix epoch millisecond timestamp to the latest CDC LSN at or before it as a
+/// 0x-prefixed hex string (or SQL NULL when the timestamp predates retained CDC history).
+/// The datetime literal is an ISO-8601 `datetime2(3)` interpreted with style 126 so it never
+/// depends on `SET DATEFORMAT`/language, and epoch seconds/milliseconds are added with `DATEADD`.
+pub fn lsn_for_time_ms_sql(from_ms: u64) -> str fails { arteria.cdc.SourceError } {
+    let seconds = from_ms / 1000
+    let millis = from_ms % 1000
+    if seconds > 2_147_483_647 {
+        fail arteria.cdc.SourceError.Unsupported("--from-ms is outside the SQL Server DATETIME range")
+    }
+    let out = "SELECT CONVERT(varchar(42), sys.fn_cdc_map_time_to_lsn('largest less than or equal', DATEADD(millisecond, "
+    out.push_u64(millis)
+    out.push(", DATEADD(second, ")
+    out.push_u64(seconds)
+    out.push(", CONVERT(datetime2(3), '1970-01-01T00:00:00', 126)))), 1)")
+    out
+}
+
 /// Lists capture instances and their source tables (`capture_instance`, `start_lsn`, `table`).
 pub fn change_tables_sql() -> str {
     "SELECT ct.capture_instance, CONVERT(varchar(42), ct.start_lsn, 1) AS start_lsn, OBJECT_SCHEMA_NAME(ct.source_object_id) + N'.' + OBJECT_NAME(ct.source_object_id) AS source_table FROM cdc.change_tables AS ct ORDER BY ct.start_lsn, ct.capture_instance"
+}
+
+/// Batched capture-instance metadata for all tables: `capture_instance`, `start_lsn`,
+/// `source_table` and the current retention floor `min_lsn` from `sys.fn_cdc_get_min_lsn`.
+/// One statement supplies rotation and retention metadata for every configured table.
+pub fn change_tables_metadata_sql() -> str {
+    "SELECT ct.capture_instance, CONVERT(varchar(42), ct.start_lsn, 1) AS start_lsn, OBJECT_SCHEMA_NAME(ct.source_object_id) + N'.' + OBJECT_NAME(ct.source_object_id) AS source_table, CONVERT(varchar(42), sys.fn_cdc_get_min_lsn(ct.capture_instance), 1) AS min_lsn FROM cdc.change_tables AS ct ORDER BY ct.start_lsn, ct.capture_instance"
 }
 
 /// Lists captured user columns (name, type name) from the change table in ordinal order.
@@ -134,7 +159,39 @@ pub fn poll_changes_sql(
         out.push_u64(from.operation.to_u64())
         out.push(")")
     }
-    out.push(") ORDER BY __$$start_lsn, __$$seqval, __$$operation")
+    // Match the `_CT` clustered index key order `(start_lsn, command_id, seqval, operation)` so
+    // SQL Server serves the poll from an ordered clustered-index range scan instead of sorting all
+    // remaining backlog rows on every poll. Paired `3`/`4` rows share `(start_lsn, command_id, seqval)`
+    // (with `operation` 3 < 4), so emitted `(start_lsn, seqval, operation)` order and `(3, 4)`
+    // adjacency are identical to ordering by `(start_lsn, seqval, operation)`.
+    out.push(") ORDER BY __$$start_lsn, __$$command_id, __$$seqval, __$$operation")
+    out
+}
+
+/// Parameterized counterpart to `poll_changes_sql` prepared once per capture instance by the
+/// ODBC shim and re-executed with bound binary LSN/seqval parameters. Handles any `from.operation`
+/// via the bound `? > 0 AND operation > ?` branch (`op = 0` disables the same-tuple branch exactly
+/// like omitting it in `poll_changes_sql`). Binds 9 parameters in order: `TOP`, `max_lsn`,
+/// `from_lsn`, `from_lsn`, `from_seq`, `from_lsn`, `from_seq`, `op`, `op`.
+pub fn poll_changes_prepared_sql(
+    capture_instance: str,
+    columns: [str],
+) -> str fails { arteria.cdc.SourceError } {
+    if !validate_identifier(capture_instance) {
+        fail arteria.cdc.SourceError.Unsupported("unsafe capture instance name")
+    }
+    if columns.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("poll requires captured columns")
+    }
+    let out = "SELECT TOP (?) CONVERT(varchar(42), __$$start_lsn, 1), CONVERT(varchar(42), __$$seqval, 1), __$$operation"
+    for i in 0..columns.len() {
+        out.push_byte(',')
+        out.push(quote_identifier(columns[i])?)
+    }
+    out.push(" FROM cdc.")
+    out.push(quote_identifier("${capture_instance}_CT")?)
+    out.push(" WHERE __$$start_lsn <= ? AND (__$$start_lsn > ? OR (__$$start_lsn = ? AND __$$seqval > ?) OR (__$$start_lsn = ? AND __$$seqval = ? AND ? > 0 AND __$$operation > ?))")
+    out.push(" ORDER BY __$$start_lsn, __$$command_id, __$$seqval, __$$operation")
     out
 }
 
@@ -169,6 +226,159 @@ priv fn valid_hex_text(s: str) -> bool {
     true
 }
 
+priv fn validated_type_name(raw: str, fallback: str) -> str fails { arteria.cdc.SourceError } {
+    let trimmed = raw.trim()
+    let t: str = if trimmed.len() == 0 { fallback.clone() } else { trimmed.clone() }
+    let bs: [u8] = t
+    let depth: i64 = 0
+    let has_letter = false
+    for b in bs {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        let ok = letter || digit || b == '_' || b == '(' || b == ')' || b == ',' || b == ' ' || b == '.'
+        if !ok {
+            fail arteria.cdc.SourceError.Unsupported("unsafe SQL type name in snapshot literal")
+        }
+        if b == '(' { depth += 1 }
+        else if b == ')' {
+            depth -= 1
+            if depth < 0 {
+                fail arteria.cdc.SourceError.Unsupported("unbalanced SQL type name in snapshot literal")
+            }
+        }
+        if letter { has_letter = true }
+    }
+    if depth != 0 || !has_letter {
+        fail arteria.cdc.SourceError.Unsupported("invalid SQL type name in snapshot literal")
+    }
+    t
+}
+
+priv fn type_base_name(t: str) -> str {
+    let trimmed = t.trim()
+    let bs: [u8] = trimmed
+    let end: u64 = 0
+    while end < bs.len {
+        let b = bs[end]
+        if b == '(' || b == ' ' { break }
+        end += 1
+    }
+    let base = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = bs[i]
+        let lowered: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        base.push_byte(lowered)
+    }
+    base.to_str() ?? ""
+}
+
+/// Normalizes a timestamp-ish text value to an unambiguous ISO-8601 spelling (replacing the
+/// date/time separator space with `T` and dropping padding spaces around offsets).
+priv fn normalize_timestamp_text(s: str) -> str fails { arteria.cdc.SourceError } {
+    let t = s.trim()
+    if t.len() == 0 {
+        fail arteria.cdc.SourceError.Protocol("empty timestamp literal")
+    }
+    let bs: [u8] = t
+    let out = std.bytes.Bytes.with_capacity(t.len() + 2)
+    let seen_t = false
+    let has_digit = false
+    for b in bs {
+        if b >= '0' && b <= '9' {
+            out.push_byte(b)
+            has_digit = true
+        } else if b == '-' || b == ':' || b == '.' || b == '+' {
+            out.push_byte(b)
+        } else if b == 'Z' || b == 'z' {
+            out.push_byte('Z')
+        } else if b == 'T' || b == 't' {
+            out.push_byte('T')
+            seen_t = true
+        } else if b == ' ' {
+            if !seen_t {
+                out.push_byte('T')
+                seen_t = true
+            }
+        } else {
+            fail arteria.cdc.SourceError.Protocol("invalid timestamp literal")
+        }
+    }
+    if !has_digit {
+        fail arteria.cdc.SourceError.Protocol("invalid timestamp literal")
+    }
+    out.to_str() ?? fail arteria.cdc.SourceError.Protocol("invalid timestamp literal")
+}
+
+/// Renders a timestamp value with a typed `CONVERT` literal so comparisons do not depend on
+/// the session's `SET DATEFORMAT`/language settings.
+priv fn timestamp_sql_literal(s: str, type_name: str) -> str fails { arteria.cdc.SourceError } {
+    let target = validated_type_name(type_name, "datetime2(7)")?
+    let base = type_base_name(target)
+    let iso = normalize_timestamp_text(s)?
+    let out = "CONVERT("
+    out.push(target)
+    out.push(", ")
+    if base == "date" {
+        let bs: [u8] = iso
+        let end: u64 = 0
+        while end < bs.len && bs[end] != 'T' { end += 1 }
+        out.push(quote_string(iso[0..end]))
+        out.push(", 23)")
+    } else if base == "time" {
+        let bs: [u8] = iso
+        let start: u64 = 0
+        let found_t = false
+        for i in 0..bs.len {
+            if bs[i] == 'T' {
+                start = i + 1
+                found_t = true
+            }
+        }
+        let part: str = if found_t { iso[start..].clone() } else { iso.clone() }
+        out.push(quote_string(part))
+        out.push(")")
+    } else if base == "datetimeoffset" {
+        out.push(quote_string(iso))
+        out.push(")")
+    } else {
+        out.push(quote_string(iso))
+        out.push(", 126)")
+    }
+    out
+}
+
+priv fn uuid_sql_literal(s: str) -> str fails { arteria.cdc.SourceError } {
+    let t = s.trim()
+    if t.len() == 0 {
+        fail arteria.cdc.SourceError.Protocol("empty uniqueidentifier literal")
+    }
+    let bs: [u8] = t
+    for b in bs {
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        let ok = hex || b == '-' || b == '{' || b == '}'
+        if !ok {
+            fail arteria.cdc.SourceError.Protocol("invalid uniqueidentifier literal")
+        }
+    }
+    let out = "CONVERT(uniqueidentifier, "
+    out.push(quote_string(t))
+    out.push(")")
+    out
+}
+
+priv fn binary_sql_literal(hex: str, type_name: str) -> str fails { arteria.cdc.SourceError } {
+    if !valid_hex_text(hex) { fail arteria.cdc.SourceError.Protocol("invalid binary hex literal") }
+    let target = validated_type_name(type_name, "varbinary(max)")?
+    let base = type_base_name(target)
+    let rendered_type: str = if base == "timestamp" || base == "rowversion" { "binary(8)" } else { target }
+    let out = "CONVERT("
+    out.push(rendered_type)
+    out.push(", 0x")
+    out.push(hex)
+    out.push(")")
+    out
+}
+
 /// Renders one model Value as a validated T-SQL literal for snapshot keyset predicates.
 pub fn sql_value_literal(v: arteria.cdc.Value) -> str fails { arteria.cdc.SourceError } {
     match v {
@@ -188,8 +398,8 @@ pub fn sql_value_literal(v: arteria.cdc.Value) -> str fails { arteria.cdc.Source
             if !valid_decimal_text(s) { fail arteria.cdc.SourceError.Protocol("invalid decimal literal") }
             s.clone()
         },
-        .Timestamp(s) => quote_string(s),
-        .Uuid(s) => quote_string(s),
+        .Timestamp(s) => timestamp_sql_literal(s, "datetime2(7)")?,
+        .Uuid(s) => uuid_sql_literal(s)?,
         .ObjectId(s) => quote_string(s),
         .Bytes(hex) => {
             if !valid_hex_text(hex) { fail arteria.cdc.SourceError.Protocol("invalid binary hex literal") }
@@ -201,12 +411,40 @@ pub fn sql_value_literal(v: arteria.cdc.Value) -> str fails { arteria.cdc.Source
     }
 }
 
-/// Builds a consistent-snapshot keyset page over `table`, ordered by primary key.
-pub fn snapshot_page_sql(
+/// Renders one model Value using the primary-key column's SQL Server type so date/time, uuid
+/// and binary keyset comparisons are deterministic and independent of `SET DATEFORMAT`.
+pub fn sql_value_literal_typed(
+    v: arteria.cdc.Value,
+    column_type: ColumnType,
+    type_name: str,
+) -> str fails { arteria.cdc.SourceError } {
+    match column_type {
+        .Timestamp => match v {
+            .Null => "NULL",
+            .Timestamp(s) => timestamp_sql_literal(s, type_name)?,
+            .Text(s) => timestamp_sql_literal(s, type_name)?,
+            _ => fail arteria.cdc.SourceError.Protocol("timestamp snapshot literal requires a timestamp value"),
+        },
+        .Uuid => match v {
+            .Null => "NULL",
+            .Uuid(s) => uuid_sql_literal(s)?,
+            .Text(s) => uuid_sql_literal(s)?,
+            _ => fail arteria.cdc.SourceError.Protocol("uuid snapshot literal requires a uuid value"),
+        },
+        .Bytes => match v {
+            .Null => "NULL",
+            .Bytes(hex) => binary_sql_literal(hex, type_name)?,
+            _ => fail arteria.cdc.SourceError.Protocol("binary snapshot literal requires a byte value"),
+        },
+        _ => sql_value_literal(v)?,
+    }
+}
+
+priv fn snapshot_page_sql_from_literals(
     table: str,
     columns: [str],
     pk_columns: [str],
-    after_values: [arteria.cdc.Value],
+    literals: [str],
     max_rows: u64,
 ) -> str fails { arteria.cdc.SourceError } {
     if columns.len() == 0 || pk_columns.len() == 0 {
@@ -215,7 +453,7 @@ pub fn snapshot_page_sql(
     if max_rows == 0 {
         fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
     }
-    if after_values.len() != 0 && after_values.len() != pk_columns.len() {
+    if literals.len() != 0 && literals.len() != pk_columns.len() {
         fail arteria.cdc.SourceError.Protocol("snapshot cursor width does not match primary key")
     }
     let out = "SELECT TOP ("
@@ -227,7 +465,7 @@ pub fn snapshot_page_sql(
     }
     out.push(" FROM ")
     out.push(quote_qualified(table)?)
-    if after_values.len() > 0 {
+    if literals.len() > 0 {
         out.push(" WHERE (")
         for i in 0..pk_columns.len() {
             if i > 0 { out.push(" OR ") }
@@ -236,12 +474,12 @@ pub fn snapshot_page_sql(
                 if j > 0 { out.push(" AND ") }
                 out.push(quote_identifier(pk_columns[j])?)
                 out.push(" = ")
-                out.push(sql_value_literal(after_values[j])?)
+                out.push(literals[j].clone())
             }
             if i > 0 { out.push(" AND ") }
             out.push(quote_identifier(pk_columns[i])?)
             out.push(" > ")
-            out.push(sql_value_literal(after_values[i])?)
+            out.push(literals[i].clone())
             out.push_byte(')')
         }
         out.push(")")
@@ -252,4 +490,46 @@ pub fn snapshot_page_sql(
         out.push(quote_identifier(pk_columns[i])?)
     }
     out
+}
+
+/// Builds a consistent-snapshot keyset page over `table`, ordered by primary key (untyped
+/// fallback literals; live SQL Server snapshots use `snapshot_page_sql_typed`).
+pub fn snapshot_page_sql(
+    table: str,
+    columns: [str],
+    pk_columns: [str],
+    after_values: [arteria.cdc.Value],
+    max_rows: u64,
+) -> str fails { arteria.cdc.SourceError } {
+    if after_values.len() != 0 && after_values.len() != pk_columns.len() {
+        fail arteria.cdc.SourceError.Protocol("snapshot cursor width does not match primary key")
+    }
+    let literals = Vec.with_capacity<str>(after_values.len())
+    for i in 0..after_values.len() {
+        literals.push(sql_value_literal(after_values[i])?)
+    }
+    snapshot_page_sql_from_literals(table, columns, pk_columns, literals.view_of(), max_rows)?
+}
+
+/// Builds a consistent-snapshot keyset page using primary-key column types for typed literals.
+pub fn snapshot_page_sql_typed(
+    table: str,
+    columns: [str],
+    pk_columns: [str],
+    pk_types: [ColumnType],
+    pk_type_names: [str],
+    after_values: [arteria.cdc.Value],
+    max_rows: u64,
+) -> str fails { arteria.cdc.SourceError } {
+    if pk_types.len() != pk_columns.len() || pk_type_names.len() != pk_columns.len() {
+        fail arteria.cdc.SourceError.Protocol("snapshot primary key type width mismatch")
+    }
+    if after_values.len() != 0 && after_values.len() != pk_columns.len() {
+        fail arteria.cdc.SourceError.Protocol("snapshot cursor width does not match primary key")
+    }
+    let literals = Vec.with_capacity<str>(after_values.len())
+    for i in 0..after_values.len() {
+        literals.push(sql_value_literal_typed(after_values[i], pk_types[i], pk_type_names[i])?)
+    }
+    snapshot_page_sql_from_literals(table, columns, pk_columns, literals.view_of(), max_rows)?
 }

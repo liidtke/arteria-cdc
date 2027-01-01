@@ -2,7 +2,7 @@
 namespace arteria.cdc.main
 
 /// Usage text shared by `--help` and usage errors.
-pub const USAGE: str = "usage: arteria-cdc <check|snapshot|run|status|rewind|blobd|cost> [options]\n  --config PATH     config file (default: arteria-cdc.toml)\n  --table NAME      table or collection (snapshot)\n  --source ID       source id (rewind/status)\n  --from-ms TS      unsupported for rewind (use --earliest)\n  --earliest        rewind to earliest retained position (rewind)\n  --listen ADDR     blob server listen address (blobd)\n  --once            run one poll/snapshot cycle then exit\n  --help            show this help\n"
+pub const USAGE: str = "usage: arteria-cdc <check|snapshot|run|status|rewind|blobd|cost> [options]\n  --config PATH     config file (default: arteria-cdc.toml)\n  --table NAME      table or collection (snapshot)\n  --source ID       source id (rewind/status)\n  --from-ms TS      rewind to a Unix-ms timestamp (rewind)\n  --earliest        rewind to earliest retained position (rewind; exclusive with --from-ms)\n  --listen ADDR     blob server listen address (blobd)\n  --once            run one poll/snapshot cycle then exit\n  --help            show this help\n"
 
 /// CLI argument errors.
 @derive(Eq, Show)
@@ -144,7 +144,55 @@ priv fn load_cli_config(path: str) -> Result<EngineConfig, u8>
     }
 }
 
-priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn make_log_instance_id() -> str needs { std.sys.Random, std.sys.Stdio } {
+    let drawn: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("arteria-cdc: no random source for the log instance id: ${std.text.show(err)}")
+            []
+        },
+    }
+    if drawn.len() == 0 { "arteria-cdc" } else { "arteria-cdc-${std.enc.hex_str(drawn)}" }
+}
+
+priv fn resolve_command_log(cfg: EngineConfig) -> Result<LogSettings, str> needs { std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    resolve_engine_log_settings(cfg, make_log_instance_id())
+}
+
+priv fn check_with_logger(cfg: EngineConfig, log: Logger) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if !kv_kind_valid(cfg.kv_kind.trim()) {
+        let msg = "unsupported kv.kind '${cfg.kv_kind}' (use resp|embedded|s3)"
+        log.record(LogEvent.error(EVENT_ENGINE_FAILED, "config check failed", [("arteria.cdc.command", "check"), ("error.message", msg.clone())]))
+        std.sys.Stdio.eprintln("arteria-cdc: $msg")
+        return 1
+    }
+    if !source_kind_valid(cfg.source_kind.trim()) {
+        let msg = "unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)"
+        log.record(LogEvent.error(EVENT_ENGINE_FAILED, "config check failed", [("arteria.cdc.command", "check"), ("error.message", msg.clone())]))
+        std.sys.Stdio.eprintln("arteria-cdc: $msg")
+        return 1
+    }
+    log.record(LogEvent.info(EVENT_ENGINE_STARTED, "engine started", [
+        ("arteria.cdc.command", "check"),
+        ("arteria.cdc.source.id", cfg.source_id.clone()),
+        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+    ]))
+    emit_line("source=${cfg.source_id} kind=${cfg.source_kind}")
+    emit_line("kv=${cfg.kv_kind}@${cfg.kv_endpoint} arteria=${cfg.arteria_nodes}")
+    emit_line("inline_max_bytes=${cfg.inline_max_bytes} chunk_size=${cfg.chunk_size} blob_ttl_ms=${cfg.blob_ttl_ms}")
+    emit_line("backup_interval_ms=${cfg.backup_interval_ms} backup_s3_uri=${cfg.backup_s3_uri}")
+    emit_line("error_policy=${source_error_policy_name(source_error_policy(cfg))} tables=${configured_source_tables(cfg).len()} topic_partitions=${cfg.topic_partitions} topic_min_age_ms=${cfg.topic_min_age_ms}")
+    emit_line("ok: arteria-cdc config valid")
+    log.record(LogEvent.info(EVENT_CONFIG_CHECKED, "config checked", [
+        ("arteria.cdc.source.id", cfg.source_id.clone()),
+        ("arteria.cdc.kv.kind", cfg.kv_kind.trim().clone()),
+    ]))
+    log.record(LogEvent.info(EVENT_ENGINE_STOPPED, "engine stopped", [("arteria.cdc.command", "check"), ("arteria.cdc.exit_code", "0")]))
+    0
+}
+
+priv fn cmd_check(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+{
     let opts = match parse_cli_options(args) {
         .Ok(o) => o,
         .Err(code) => return code,
@@ -153,20 +201,35 @@ priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
         .Ok(c) => c,
         .Err(code) => return code,
     }
-    if !kv_kind_valid(cfg.kv_kind.trim()) {
-        std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${cfg.kv_kind}' (use resp|embedded|s3)")
-        return 1
+    let settings = match resolve_command_log(cfg) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arteria-cdc: $msg")
+            return 1
+        },
     }
-    if !source_kind_valid(cfg.source_kind.trim()) {
-        std.sys.Stdio.eprintln("arteria-cdc: unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)")
-        return 1
+    if settings.otlp_endpoint.is_empty() {
+        let log = Logger.new(settings)
+        let code = check_with_logger(cfg, log)
+        log.close()
+        return code
     }
-    emit_line("source=${cfg.source_id} kind=${cfg.source_kind}")
-    emit_line("kv=${cfg.kv_kind}@${cfg.kv_endpoint} arteria=${cfg.arteria_nodes}")
-    emit_line("inline_max_bytes=${cfg.inline_max_bytes} chunk_size=${cfg.chunk_size} blob_ttl_ms=${cfg.blob_ttl_ms}")
-    emit_line("backup_interval_ms=${cfg.backup_interval_ms} backup_s3_uri=${cfg.backup_s3_uri}")
-    emit_line("ok: arteria-cdc config valid")
-    0
+    scope {
+        let export_queue = LogExportQueue.new(settings.otlp_queue)
+        let export_sink = export_queue.sink()
+        let export_closer = export_queue.sink()
+        let export_config = settings.clone()
+        let export_worker = fork { log_export_worker(export_queue, export_config) }
+        defer {
+            export_closer.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
+            export_queue.close()
+        }
+        let log = Logger.with_sink(settings, .Some(export_sink))
+        let code = check_with_logger(cfg, log)
+        log.close()
+        code
+    }
 }
 
 priv fn wall_ms() -> u64 needs { std.sys.Clock } {
@@ -187,23 +250,48 @@ priv fn s3_config_from(cfg: EngineConfig) -> arteria.cdc.kv.S3Config {
 
 priv fn status_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend, std.sys.Stdio } {
     let source = if opts.source.len() > 0 { opts.source.clone() } else { cfg.source_id.clone() }
-    let cp_key = arteria.cdc.checkpoint_key(source)
-    let cp = match try KvBackend.get(cp_key) {
-        .Ok(v) => v,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc status: ${std.text.show(e)}")
-            return 1
-        },
-    }
-    match cp {
-        .Some(raw) => {
-            let text = match try std.bytes.to_str(raw) {
-                .Ok(t) => t,
-                .Err(_) => "<non-utf8 checkpoint>",
+    if is_multi_table_sql(cfg) {
+        let entries = configured_checkpoint_entries(cfg, source)
+        for i in 0..entries.len() {
+            let table = entries[i].0.clone()
+            let cp_key = entries[i].1.clone()
+            let cp = match try KvBackend.get(cp_key) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("arteria-cdc status: ${std.text.show(e)}")
+                    return 1
+                },
             }
-            emit_line("source=${source} checkpoint=${text}")
-        },
-        .None => emit_line("source=${source} checkpoint=none"),
+            match cp {
+                .Some(raw) => {
+                    let text = match try std.bytes.to_str(raw) {
+                        .Ok(t) => t,
+                        .Err(_) => "<non-utf8 checkpoint>",
+                    }
+                    emit_line("source=${source} table=${table} checkpoint=${text}")
+                },
+                .None => emit_line("source=${source} table=${table} checkpoint=none"),
+            }
+        }
+    } else {
+        let cp_key = arteria.cdc.checkpoint_key(source)
+        let cp = match try KvBackend.get(cp_key) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("arteria-cdc status: ${std.text.show(e)}")
+                return 1
+            },
+        }
+        match cp {
+            .Some(raw) => {
+                let text = match try std.bytes.to_str(raw) {
+                    .Ok(t) => t,
+                    .Err(_) => "<non-utf8 checkpoint>",
+                }
+                emit_line("source=${source} checkpoint=${text}")
+            },
+            .None => emit_line("source=${source} checkpoint=none"),
+        }
     }
     let lease_key = arteria.cdc.lease_key(source)
     match try KvBackend.get(lease_key) {
@@ -220,58 +308,170 @@ priv fn status_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend
     0
 }
 
-priv fn rewind_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend, std.sys.Stdio, std.sys.Clock } {
-    if opts.from_ms is .Some(_) {
-        std.sys.Stdio.eprintln("arteria-cdc rewind: --from-ms is not supported; use --earliest")
+priv fn rewind_failed(log: Logger, source: str, msg: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    log.record(LogEvent.error(EVENT_REWIND_FAILED, "rewind failed", [
+        ("arteria.cdc.source.id", source.clone()),
+        ("error.message", msg.clone()),
+    ]))
+    std.sys.Stdio.eprintln("arteria-cdc rewind: $msg")
+    1
+}
+
+priv fn rewind_position_sql(lsn: str) -> arteria.cdc.Position {
+    arteria.cdc.Position.SqlServer {
+        lsn: lsn.clone(),
+        seqval: "00000000000000000000",
+    }
+}
+
+priv fn rewind_position_mongo(from_ms: u64) -> arteria.cdc.Position {
+    arteria.cdc.Position.MongoDb {
+        resume_token: "",
+        operation_time_ms: from_ms,
+        operation_time_inc: 0,
+    }
+}
+
+priv fn map_sql_lsn_for_time_ms(cfg: EngineConfig, from_ms: u64) -> Result<str, str>
+    needs { arteria.cdc.sqlserver.OdbcSys }
+{
+    let sql = match try arteria.cdc.sqlserver.lsn_for_time_ms_sql(from_ms) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(std.text.show(e)),
+    }
+    let conn = match try arteria.cdc.sqlserver.connect(cfg.source_connection) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("SQL Server connect failed while mapping --from-ms: ${std.text.show(e)}"),
+    }
+    defer arteria.cdc.sqlserver.disconnect(conn)
+    let rs = match try arteria.cdc.sqlserver.query_result(conn, sql, 1) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("SQL Server LSN mapping query failed: ${std.text.show(e)}"),
+    }
+    let raw = match arteria.cdc.sqlserver.optional_scalar(rs) {
+        .None => return .Err("no CDC LSN maps to or before --from-ms ${from_ms}; timestamp predates retained CDC history"),
+        .Some(v) => v,
+    }
+    let lsn = match try arteria.cdc.sqlserver.normalize_lsn(raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("SQL Server returned an invalid LSN for --from-ms: ${std.text.show(e)}"),
+    }
+    if arteria.cdc.sqlserver.is_zero_lsn(lsn) {
+        return .Err("no CDC LSN maps to or before --from-ms ${from_ms}; timestamp predates retained CDC history")
+    }
+    .Ok(lsn)
+}
+
+priv fn rewind_with_kv(cfg: EngineConfig, opts: Options, log: Logger) -> u8
+    needs { KvBackend, std.sys.Stdio, std.sys.Clock }
+{
+    rewind_with_kv_resolved(cfg, opts, log, .None)
+}
+
+priv fn rewind_with_kv_resolved(
+    cfg: EngineConfig,
+    opts: Options,
+    log: Logger,
+    sql_lsn: Option<str>,
+) -> u8 needs { KvBackend, std.sys.Stdio, std.sys.Clock }
+{
+    let has_from_ms = opts.from_ms is .Some(_)
+    if has_from_ms && opts.earliest {
+        std.sys.Stdio.eprintln("arteria-cdc rewind: pass exactly one of --from-ms or --earliest")
         return 2
     }
-    if !opts.earliest {
-        std.sys.Stdio.eprintln("arteria-cdc rewind: pass --earliest")
+    if !has_from_ms && !opts.earliest {
+        std.sys.Stdio.eprintln("arteria-cdc rewind: pass --from-ms or --earliest")
         return 2
     }
     let source = if opts.source.len() > 0 { opts.source.clone() } else { cfg.source_id.clone() }
-    let cp_key = arteria.cdc.checkpoint_key(source)
-    let previous: Option<str> = match try KvBackend.get(cp_key) {
-        .Ok(.Some(raw)) => match try std.bytes.to_str(raw) {
+    let kind = cfg.source_kind.trim()
+    if kind != "mongodb" && kind != "sqlserver" {
+        return rewind_failed(log, source, "unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)")
+    }
+    // Resolve the full target position (including SQL Server LSN mapping) before mutating KV so
+    // an invalid source kind or unmappable timestamp leaves the checkpoint and snapshot untouched.
+    let target: Option<arteria.cdc.Position> = .None
+    let target_detail = ""
+    match opts.from_ms {
+        .None => (),
+        .Some(ms) => if kind == "mongodb" {
+            target = .Some(rewind_position_mongo(ms))
+            target_detail = "operation_time_ms=${ms}"
+        } else {
+            let .Some(lsn) = sql_lsn else {
+                return rewind_failed(log, source, "SQL Server --from-ms LSN mapping was not provided")
+            }
+            let _ = ms
+            target = .Some(rewind_position_sql(lsn))
+            target_detail = "lsn=${lsn}"
+        },
+    }
+    let cp_entries = configured_checkpoint_entries(cfg, source)
+    let cp_keys = Vec.new<str>()
+    for i in 0..cp_entries.len() {
+        cp_keys.push(cp_entries[i].1.clone())
+    }
+    if cp_keys.len() == 0 {
+        cp_keys.push(arteria.cdc.checkpoint_key(source))
+    }
+    let first_key = cp_keys[0].clone()
+    let first_raw: Option<Vec<u8>> = match try KvBackend.get(first_key) {
+        .Ok(v) => v,
+        .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+    }
+    let previous: Option<str> = match first_raw.clone() {
+        .Some(raw) => match try std.bytes.to_str(raw.view_of()) {
             .Ok(t) => Option.Some(t),
             .Err(_) => Option<str>.None,
         },
-        .Ok(.None) => Option<str>.None,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
-            return 1
-        },
+        .None => Option<str>.None,
     }
-    match try KvBackend.delete(cp_key) {
-        .Ok(_) => (),
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
-            return 1
-        },
-    }
-    let kind = cfg.source_kind.trim()
-    let table = if kind == "mongodb" {
-        cfg.source_mongo_collection.clone()
-    } else if kind == "sqlserver" {
-        cfg.source_table.clone()
-    } else {
-        std.sys.Stdio.eprintln("arteria-cdc rewind: unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)")
-        return 1
-    }
-    if table.len() > 0 {
-        let snap_key = arteria.cdc.snapshot_key(source, table)
-        match try KvBackend.delete(snap_key) {
-            .Ok(_) => (),
-            .Err(e) => {
-                std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
-                return 1
+    for ki in 0..cp_keys.len() {
+        let cp_key = cp_keys[ki].clone()
+        let current_raw: Option<Vec<u8>> = match try KvBackend.get(cp_key) {
+            .Ok(v) => v,
+            .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+        }
+        match target.clone() {
+            .Some(position) => {
+                let encoded = std.bytes.of_str(std.json.encode(position))
+                let swapped = match try KvBackend.cas(cp_key, current_raw, encoded.view_of(), 0) {
+                    .Ok(v) => v,
+                    .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+                }
+                if !swapped {
+                    return rewind_failed(log, source, "checkpoint CAS conflict")
+                }
+            },
+            .None => {
+                match try KvBackend.delete(cp_key) {
+                    .Ok(_) => (),
+                    .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+                }
             },
         }
     }
+    let snap_tables = configured_snapshot_tables(cfg)
+    for si in 0..snap_tables.len() {
+        let snap_key = arteria.cdc.snapshot_key(source, snap_tables[si])
+        match try KvBackend.delete(snap_key) {
+            .Ok(_) => (),
+            .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+        }
+    }
+    if opts.table.len() > 0 && !snap_tables.contains(opts.table.clone()) {
+        let snap_key = arteria.cdc.snapshot_key(source, opts.table)
+        match try KvBackend.delete(snap_key) {
+            .Ok(_) => (),
+            .Err(e) => return rewind_failed(log, source, std.text.show(e)),
+        }
+    }
+    let mode = if has_from_ms { "from_ms" } else { "earliest" }
     let audit = RewindAudit {
         source: source.clone(),
         at_ms: wall_ms(),
-        mode: if opts.earliest { "earliest" } else { "from_ms" },
+        mode: mode.clone(),
         from_ms: opts.from_ms,
         previous_checkpoint: previous,
     }
@@ -279,23 +479,29 @@ priv fn rewind_with_kv(cfg: EngineConfig, opts: Options) -> u8 needs { KvBackend
     let audit_bytes = std.bytes.of_str(std.json.encode(audit))
     let existing = match try KvBackend.get(audit_key) {
         .Ok(v) => v,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return rewind_failed(log, source, std.text.show(e)),
     }
     let written = match try KvBackend.cas(audit_key, existing, audit_bytes.view_of(), 0) {
         .Ok(v) => v,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc rewind: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return rewind_failed(log, source, std.text.show(e)),
     }
     if !written {
-        std.sys.Stdio.eprintln("arteria-cdc rewind: audit CAS conflict")
-        return 1
+        return rewind_failed(log, source, "audit CAS conflict")
     }
-    emit_line("rewound source=${source} mode=${if opts.earliest { "earliest" } else { "from_ms" }}; next poll starts at the source's earliest retained position")
+    let log_fields: Vec<(str, str)> = [
+        ("arteria.cdc.source.id", source.clone()),
+        ("arteria.cdc.rewind.mode", mode.clone()),
+    ]
+    if opts.from_ms is .Some(ms) {
+        log_fields.push(("arteria.cdc.rewind.from_ms", "${ms}"))
+        log_fields.push(("arteria.cdc.rewind.target", target_detail.clone()))
+    }
+    log.record(LogEvent.info(EVENT_REWIND_COMPLETED, "rewind completed", move log_fields))
+    if opts.earliest {
+        emit_line("rewound source=${source} mode=earliest; next poll starts at the source's earliest retained position")
+    } else {
+        emit_line("rewound source=${source} mode=from_ms ${target_detail}; next poll resumes from the rewritten checkpoint")
+    }
     0
 }
 
@@ -307,36 +513,102 @@ priv enum KvCommand {
     Snapshot
 }
 
-priv fn dispatch_kv_command(cfg: EngineConfig, opts: Options, cmd: KvCommand) -> u8
-    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
-        arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
-{
+priv fn kv_command_name(cmd: KvCommand) -> str {
     match cmd {
+        .Status => "status",
+        .Rewind => "rewind",
+        .Run => "run",
+        .Snapshot => "snapshot",
+    }
+}
+
+priv fn dispatch_kv_command(cfg: EngineConfig, opts: Options, cmd: KvCommand, log: Logger) -> u8
+    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
+{
+    let command = kv_command_name(cmd)
+    log.record(LogEvent.info(EVENT_ENGINE_STARTED, "engine started", [
+        ("arteria.cdc.command", command.clone()),
+        ("arteria.cdc.source.id", cfg.source_id.clone()),
+        ("arteria.cdc.source.kind", cfg.source_kind.trim().clone()),
+    ]))
+    let code = match cmd {
         .Status => status_with_kv(cfg, opts),
-        .Rewind => rewind_with_kv(cfg, opts),
-        .Run => run_with_kv(cfg, opts),
-        .Snapshot => snapshot_with_kv(cfg, opts),
+        .Rewind => if opts.from_ms is .Some(ms) && !opts.earliest && cfg.source_kind.trim() == "sqlserver" {
+            let source = if opts.source.len() > 0 { opts.source.clone() } else { cfg.source_id.clone() }
+            match map_sql_lsn_for_time_ms(cfg, ms) {
+                .Ok(lsn) => rewind_with_kv_resolved(cfg, opts, log, .Some(lsn)),
+                .Err(msg) => rewind_failed(log, source, msg),
+            }
+        } else {
+            rewind_with_kv(cfg, opts, log)
+        },
+        .Run => run_with_kv(cfg, opts, log),
+        .Snapshot => snapshot_with_kv(cfg, opts, log),
+    }
+    if code == 0 {
+        log.record(LogEvent.info(EVENT_ENGINE_STOPPED, "engine stopped", [
+            ("arteria.cdc.command", command.clone()),
+            ("arteria.cdc.exit_code", "0"),
+        ]))
+    } else {
+        log.record(LogEvent.error(EVENT_ENGINE_STOPPED, "engine stopped", [
+            ("arteria.cdc.command", command.clone()),
+            ("arteria.cdc.exit_code", "${code}"),
+        ]))
+    }
+    code
+}
+
+priv fn run_kv_provider(kind: str, cfg: EngineConfig, opts: Options, cmd: KvCommand, log: Logger) -> u8
+    needs { std.sys.Host, http.Client, std.sys.Stdio, tls.Tls, std.sys.Signals, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, std.sys.Fs }
+{
+    if kind == "resp" {
+        let urls = arteria.cdc.kv.parse_urls(cfg.kv_endpoint)
+        try { provide { Resp(urls) } { dispatch_kv_command(cfg, opts, cmd, log) } } catch { e => report_kv_error(e) }
+    } else if kind == "embedded" {
+        let dir = std.path.join(cfg.state_dir, "kv")
+        try { provide { Embedded(dir) } { dispatch_kv_command(cfg, opts, cmd, log) } } catch { e => report_kv_error(e) }
+    } else if kind == "s3" {
+        let s3cfg = s3_config_from(cfg)
+        try { provide { S3(s3cfg) } { dispatch_kv_command(cfg, opts, cmd, log) } } catch { e => report_kv_error(e) }
+    } else {
+        std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${kind}'")
+        1
     }
 }
 
 priv fn with_kv_command(cfg: EngineConfig, opts: Options, cmd: KvCommand) -> u8
-    needs { std.sys.Host, http.Client, std.sys.Stdio, tls.Tls, std.sys.Signals, std.tasks.Tasks,
-        arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
+    needs { std.sys.Host, http.Client, std.sys.Stdio, tls.Tls, std.sys.Signals, std.tasks.Tasks, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, std.sys.Fs }
 {
     let kind = cfg.kv_kind.trim()
-    if kind == "resp" {
-        let urls = arteria.cdc.kv.parse_urls(cfg.kv_endpoint)
-        try { provide { Resp(urls) } { dispatch_kv_command(cfg, opts, cmd) } } catch { e => report_kv_error(e) }
-    } else if kind == "embedded" {
-        let dir = std.path.join(cfg.state_dir, "kv")
-        try { provide { Embedded(dir) } { dispatch_kv_command(cfg, opts, cmd) } } catch { e => report_kv_error(e) }
-    } else if kind == "s3" {
-        let s3cfg = s3_config_from(cfg)
-        try { provide { S3(s3cfg) } { dispatch_kv_command(cfg, opts, cmd) } } catch { e => report_kv_error(e) }
-    } else {
-        std.sys.Stdio.eprintln("arteria-cdc: unsupported kv.kind '${kind}'")
-        1
+    let settings = match resolve_command_log(cfg) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arteria-cdc: $msg")
+            return 1
+        },
+    }
+    if settings.otlp_endpoint.is_empty() {
+        let log = Logger.new(settings)
+        let code = run_kv_provider(kind, cfg, opts, cmd, log)
+        log.close()
+        return code
+    }
+    scope {
+        let export_queue = LogExportQueue.new(settings.otlp_queue)
+        let export_sink = export_queue.sink()
+        let export_closer = export_queue.sink()
+        let export_config = settings.clone()
+        let export_worker = fork { log_export_worker(export_queue, export_config) }
+        defer {
+            export_closer.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
+            export_queue.close()
+        }
+        let log = Logger.with_sink(settings, .Some(export_sink))
+        let code = run_kv_provider(kind, cfg, opts, cmd, log)
+        log.close()
+        code
     }
 }
 
@@ -391,22 +663,175 @@ priv fn last_colon(addr: str) -> u64 {
     0xffff_ffff_ffff_ffff
 }
 
-priv fn parse_port_from_listen(addr: str) -> u16 fails { CliError } {
-    let last = last_colon(addr)
-    if last == 0xffff_ffff_ffff_ffff { fail CliError.Usage("--listen expects host:port") }
-    let port_text = addr[last + 1..addr.len()].trim()
+/// Parsed `host:port` listen address. `host` is canonical IPv4 text and `addr` is the
+/// host-order IPv4 u32 expected by `http.ServerConfig`/`ServeOptions`.
+@derive(Eq, Show)
+pub struct ListenAddress {
+    pub host: str
+    pub port: u16
+    pub addr: u32
+}
+
+priv fn parse_listen_addr(raw: str, label: str) -> ListenAddress fails { CliError } {
+    let text = raw.trim()
+    let last = last_colon(text)
+    if last == 0xffff_ffff_ffff_ffff { fail CliError.Usage("${label} expects host:port") }
+    let host_text = text[0..last].trim()
+    if host_text.len() == 0 { fail CliError.Usage("${label} expects host:port") }
+    let port_text = text[last + 1..text.len()].trim()
     let parsed: u64 = try { std.num.parse_u64(port_text)? } catch {
-        std.Malformed { .. } => fail CliError.Usage("--listen has an invalid port"),
-        std.Overflow {} => fail CliError.Usage("--listen has an invalid port"),
+        std.Malformed { .. } => fail CliError.Usage("${label} has an invalid port"),
+        std.Overflow {} => fail CliError.Usage("${label} has an invalid port"),
     }
     if parsed == 0 || parsed > 65535 {
-        fail CliError.Usage("--listen port is outside 1..65535")
+        fail CliError.Usage("${label} port is outside 1..65535")
     }
-    parsed.to_u16()
+    let ip: std.sys.Ipv4Addr = if host_text == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        let parsed_ip: Result<std.sys.Ipv4Addr, std.Malformed> = try std.sys.Ipv4Addr.parse(host_text)
+        match parsed_ip {
+            .Ok(v) => v,
+            .Err(_) => fail CliError.Usage("${label} has an invalid host"),
+        }
+    }
+    ListenAddress { host: ip.text(), port: parsed.to_u16(), addr: ip.bits() }
+}
+
+priv fn parse_port_from_listen(addr: str) -> u16 fails { CliError } {
+    let parsed = parse_listen_addr(addr, "--listen")?
+    parsed.port
+}
+
+priv fn serve_blob_from_channel(server_ch: std.sync.Channel<http.BoundServer>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
+{
+    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
+        .Ok(std.sync.Channel.recv<http.BoundServer>(server_ch)?)
+    } catch {
+        e => .Err(e),
+    }
+    match received {
+        .Ok(srv) => {
+            let ok: bool = try {
+                srv.run()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                http.RouteConflict.Duplicate { .. } |
+                http.RouteConflict.AmbiguousParam { .. } |
+                http.RouteConflict.AmbiguousAffix { .. } |
+                http.RouteConflict.DuplicateRouteId { .. } |
+                http.RouteConflict.InvalidPattern { .. } |
+                http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+            }
+            ok
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn blobd_with_log(cfg: EngineConfig, listen: ListenAddress, log: Logger) -> u8
+    needs { std.sys.Stdio, std.sys.Host, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Fs }
+{
+    let opened_signals: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
+    let signals = match opened_signals {
+        .Ok(w) => w,
+        .Err(e) => {
+            let msg = "cannot watch signals: ${std.text.show(e)}"
+            log.record(LogEvent.error(EVENT_BLOBD_FAILED, "blobd server failed", [
+                ("server.port", "${listen.port}"),
+                ("error.message", msg.clone()),
+            ]))
+            std.sys.Stdio.eprintln("arteria-cdc blobd: $msg")
+            return 1
+        },
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let dir = std.path.join(cfg.state_dir, "kv")
+    try {
+        provide {
+            arteria.cdc.kv.BlobApp(dir.clone(), cfg.blob_ttl_ms),
+            http.Exchange.FromApp,
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig {
+                addr: listen.addr,
+                port: listen.port,
+                drain_ms: 500,
+            })
+            let .Ok(pair) = move bound else {
+                log.record(LogEvent.error(EVENT_BLOBD_FAILED, "blobd server failed", [
+                    ("server.port", "${listen.port}"),
+                ]))
+                std.sys.Stdio.eprintln("arteria-cdc blobd: cannot bind ${listen.host}:${listen.port}")
+                return 1
+            }
+            let (server, handle) = pair
+            defer handle.release()
+            let bound_port = handle.port()
+            emit_line("arteria-cdc blobd: serving /blob/<key> on ${listen.host}:${bound_port} from ${dir}")
+            log.record(LogEvent.info(EVENT_BLOBD_LISTENING, "blobd listening", [
+                ("server.address", listen.host.clone()),
+                ("server.port", "${bound_port}"),
+                ("arteria.cdc.data_dir", dir.clone()),
+            ]))
+            scope {
+                let server_ch = std.sync.Channel.new<http.BoundServer>(1)
+                defer std.sync.Channel.close_drain<http.BoundServer>(move server_ch, { move s => http.BoundServer.close(move s) })
+                enqueue_metrics_server(server_ch, move server)
+                let server_task = fork { serve_blob_from_channel(server_ch) }
+                let wait_ok = true
+                while !handle.is_done() {
+                    let waited: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(signals, .Some(100_000_000))
+                    match waited {
+                        .Ok(.Some(_)) => {
+                            handle.shutdown()
+                            break
+                        },
+                        .Ok(.None) => (),
+                        .Err(e) => {
+                            wait_ok = false
+                            log.record(LogEvent.error(EVENT_BLOBD_FAILED, "blobd server failed", [
+                                ("server.port", "${bound_port}"),
+                                ("error.message", std.text.show(e)),
+                            ]))
+                            handle.shutdown()
+                            break
+                        },
+                    }
+                }
+                handle.shutdown()
+                let served = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                    .Ok(ok) => ok,
+                    .Err(_) => false,
+                }
+                if served && wait_ok {
+                    0
+                } else {
+                    if served {
+                        // wait failed already logged above
+                        1
+                    } else {
+                        log.record(LogEvent.error(EVENT_BLOBD_FAILED, "blobd server failed", [
+                            ("server.port", "${bound_port}"),
+                        ]))
+                        std.sys.Stdio.eprintln("arteria-cdc blobd: server failed")
+                        1
+                    }
+                }
+            }
+        }
+    } catch {
+        e => report_kv_error(e)
+    }
 }
 
 priv fn cmd_blobd(args: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Host, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.TlsRoots }
 {
     let opts = match parse_cli_options(args) {
         .Ok(o) => o,
@@ -416,76 +841,79 @@ priv fn cmd_blobd(args: [str]) -> u8
         .Ok(c) => c,
         .Err(code) => return code,
     }
-    let port = match try parse_port_from_listen(opts.listen) {
-        .Ok(p) => p,
+    let listen = match try parse_listen_addr(opts.listen, "--listen") {
+        .Ok(v) => v,
         .Err(e) => {
             std.sys.Stdio.eprintln("arteria-cdc: ${std.text.show(e)}")
             return 2
         },
     }
-    let dir = std.path.join(cfg.state_dir, "kv")
-    emit_line("arteria-cdc blobd: serving /blob/<key> on 0.0.0.0:${port} from ${dir}")
-    try {
-        provide { arteria.cdc.kv.BlobApp(dir) } {
-            let ok: bool = try {
-                let _ = http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-                http.RouteConflict.Duplicate { .. } => false,
-                http.RouteConflict.AmbiguousParam { .. } => false,
-                http.RouteConflict.AmbiguousAffix { .. } => false,
-                http.RouteConflict.DuplicateRouteId { .. } => false,
-                http.RouteConflict.InvalidPattern { .. } => false,
-                http.RouteConflict.BacktrackLimitExceeded { .. } => false,
-            }
-            if ok {
-                0
-            } else {
-                std.sys.Stdio.eprintln("arteria-cdc blobd: server failed")
-                1
-            }
+    let settings = match resolve_command_log(cfg) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("arteria-cdc: $msg")
+            return 1
+        },
+    }
+    if settings.otlp_endpoint.is_empty() {
+        let log = Logger.new(settings)
+        let code = blobd_with_log(cfg, listen.clone(), log)
+        log.close()
+        return code
+    }
+    scope {
+        let export_queue = LogExportQueue.new(settings.otlp_queue)
+        let export_sink = export_queue.sink()
+        let export_closer = export_queue.sink()
+        let export_config = settings.clone()
+        let export_worker = fork { log_export_worker(export_queue, export_config) }
+        defer {
+            export_closer.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
+            export_queue.close()
         }
-    } catch {
-        e => report_kv_error(e)
+        let log = Logger.with_sink(settings, .Some(export_sink))
+        let code = blobd_with_log(cfg, listen.clone(), log)
+        log.close()
+        code
     }
 }
 
-priv fn run_with_kv(cfg: EngineConfig, opts: Options) -> u8
-    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio,
-        std.sys.Signals, std.tasks.Tasks, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
+priv fn run_failed(log: Logger, cfg: EngineConfig, msg: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    log.record(LogEvent.error(EVENT_ENGINE_FAILED, "run failed", [
+        ("arteria.cdc.command", "run"),
+        ("arteria.cdc.source.id", cfg.source_id.clone()),
+        ("error.message", msg.clone()),
+    ]))
+    std.sys.Stdio.eprintln("arteria-cdc run: $msg")
+    1
+}
+
+priv fn run_with_kv(cfg: EngineConfig, opts: Options, log: Logger) -> u8
+    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
 {
     let opened_signals: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
     let signals = match opened_signals {
         .Ok(w) => w,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc run: cannot watch signals: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return run_failed(log, cfg, "cannot watch signals: ${std.text.show(e)}"),
     }
     defer std.sys.Signals.close(move signals) ?? ()
     let metrics_res: Result<EngineMetrics, metrics.Error> = try EngineMetrics.new()
     let metrics = match metrics_res {
         .Ok(m) => m,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc run: metrics init failed: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return run_failed(log, cfg, "metrics init failed: ${std.text.show(e)}"),
     }
     defer EngineMetrics.close(move metrics)
     let owner = make_owner(cfg.source_id)
     let client_res: Result<arteria.client.Client, RunError> = try open_live_client(cfg.clone())
     let client = match client_res {
         .Ok(c) => c,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc run: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return run_failed(log, cfg, std.text.show(e)),
     }
     let outcome: Result<RunSummary, RunError> = if cfg.metrics_listen.trim().len() > 0 {
-        run_with_metrics_server(cfg.clone(), opts, owner.clone(), mut client, metrics, signals)
+        run_with_metrics_server(cfg.clone(), opts, owner.clone(), mut client, metrics, signals, log)
     } else {
-        run_source(cfg.clone(), opts, owner, mut client, metrics, signals)
+        run_source(cfg.clone(), opts, owner, mut client, metrics, signals, log)
     }
     close_live_client(move client)
     match outcome {
@@ -493,10 +921,7 @@ priv fn run_with_kv(cfg: EngineConfig, opts: Options) -> u8
             emit_line("run source=${cfg.source_id} polls=${summary.polls} published=${summary.published} offloaded=${summary.offloaded} chunked=${summary.chunked}")
             0
         },
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc run: ${std.text.show(e)}")
-            1
-        },
+        .Err(e) => run_failed(log, cfg, std.text.show(e)),
     }
 }
 
@@ -507,23 +932,22 @@ priv fn run_source(
     mut client: arteria.client.Client,
     metrics: EngineMetrics,
     signals: std.sys.SignalWatcher,
+    log: Logger,
 ) -> Result<RunSummary, RunError>
-    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Signals, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
+    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Stdio, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
 {
     let kind = cfg.source_kind.trim()
     if kind == "mongodb" {
-        run_mongo(cfg, opts, owner, mut client, metrics, signals)
+        run_mongo(cfg, opts, owner, mut client, metrics, signals, log)
     } else if kind == "sqlserver" {
-        run_sql(cfg, opts, owner, mut client, metrics, signals)
+        run_sql(cfg, opts, owner, mut client, metrics, signals, log)
     } else {
         .Err(RunError.Config("unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)"))
     }
 }
 
 priv fn serve_metrics(move server: http.BoundServer) -> ()
-    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane,
-        std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, http.RouteConflict }
 {
     server.run()?
@@ -542,8 +966,7 @@ priv fn enqueue_metrics_server(
 }
 
 priv fn serve_metrics_from_channel(server_ch: std.sync.Channel<http.BoundServer>)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock,
-        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane }
 {
     // Blocking receive: even if the task is scheduled before the server is enqueued, it waits
     // for the BoundServer instead of exiting silently without serving /metrics.
@@ -584,31 +1007,41 @@ priv fn run_with_metrics_server(
     mut client: arteria.client.Client,
     metrics: EngineMetrics,
     signals: std.sys.SignalWatcher,
+    log: Logger,
 ) -> Result<RunSummary, RunError>
-    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Signals, std.tasks.Tasks, std.sys.Stdio,
-        arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
+    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
 {
-    let port = match try parse_port_from_listen(cfg.metrics_listen) {
-        .Ok(p) => p,
+    let listen = match try parse_listen_addr(cfg.metrics_listen, "metrics.listen") {
+        .Ok(v) => v,
         .Err(e) => {
+            log.record(LogEvent.error(EVENT_METRICS_FAILED, "invalid metrics listener", [
+                ("arteria.cdc.metrics.listen", cfg.metrics_listen.clone()),
+                ("error.message", std.text.show(e)),
+            ]))
             std.sys.Stdio.eprintln("arteria-cdc run: invalid metrics.listen: ${std.text.show(e)}")
             return .Err(RunError.Config("invalid metrics.listen"))
         },
     }
     let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig {
-        addr: http.ANY_ADDR,
-        port,
+        addr: listen.addr,
+        port: listen.port,
         drain_ms: 500,
     })
     let .Ok(pair) = move bound else {
-        std.sys.Stdio.eprintln("arteria-cdc run: cannot bind metrics.listener on port ${port}")
+        log.record(LogEvent.error(EVENT_METRICS_FAILED, "metrics listener bind failed", [
+            ("server.port", "${listen.port}"),
+        ]))
+        std.sys.Stdio.eprintln("arteria-cdc run: cannot bind metrics.listener on ${listen.host}:${listen.port}")
         return .Err(RunError.Config("cannot bind metrics listener"))
     }
     let (server, handle) = pair
     defer handle.release()
     let stop_handle = handle.share()
     defer stop_handle.release()
+    let bound_port = handle.port()
+    log.record(LogEvent.info(EVENT_METRICS_LISTENING, "metrics listening", [
+        ("arteria.cdc.metrics.listen", "${listen.host}:${bound_port}"),
+    ]))
     let app_metrics = metrics.share()
     let outcome = provide {
         MetricsApp(app_metrics),
@@ -625,7 +1058,7 @@ priv fn run_with_metrics_server(
             // without serving /metrics.
             enqueue_metrics_server(server_ch, move server)
             let server_task = fork { serve_metrics_from_channel(server_ch) }
-            let outcome = run_source(cfg, opts, owner, mut client, metrics, signals)
+            let outcome = run_source(cfg, opts, owner, mut client, metrics, signals, log)
             stop_handle.shutdown()
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server_task)
             outcome
@@ -647,45 +1080,102 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdi
     with_kv_command(cfg, opts, .Run)
 }
 
-priv fn snapshot_with_kv(cfg: EngineConfig, opts: Options) -> u8
-    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio,
-        arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys }
+priv fn snapshot_failed(log: Logger, cfg: EngineConfig, msg: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    log.record(LogEvent.error(EVENT_ENGINE_FAILED, "snapshot failed", [
+        ("arteria.cdc.command", "snapshot"),
+        ("arteria.cdc.source.id", cfg.source_id.clone()),
+        ("error.message", msg.clone()),
+    ]))
+    std.sys.Stdio.eprintln("arteria-cdc snapshot: $msg")
+    1
+}
+
+priv fn snapshot_with_kv(cfg: EngineConfig, opts: Options, log: Logger) -> u8
+    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Signals, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
 {
     let metrics_res: Result<EngineMetrics, metrics.Error> = try EngineMetrics.new()
     let metrics = match metrics_res {
         .Ok(m) => m,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc snapshot: metrics init failed: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return snapshot_failed(log, cfg, "metrics init failed: ${std.text.show(e)}"),
     }
     defer EngineMetrics.close(move metrics)
     let client_res: Result<arteria.client.Client, RunError> = try open_live_client(cfg.clone())
     let client = match client_res {
         .Ok(c) => c,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc snapshot: ${std.text.show(e)}")
-            return 1
-        },
+        .Err(e) => return snapshot_failed(log, cfg, std.text.show(e)),
     }
     let kind = cfg.source_kind.trim()
-    let outcome: Result<SnapshotSummary, RunError> = if kind == "mongodb" {
-        snapshot_mongo(cfg, opts, opts.table, mut client, metrics)
+    let multi_sql = kind == "sqlserver" && opts.table.len() == 0 && is_multi_table_sql(cfg)
+    let configured_mongo = configured_source_tables(cfg)
+    let multi_mongo = kind == "mongodb" && opts.table.len() == 0 && configured_mongo.len() > 1
+    let multi_count: u64 = if multi_sql {
+        sql_table_descriptors(cfg).len()
+    } else if multi_mongo {
+        configured_mongo.len()
+    } else {
+        1
+    }
+    let outcome: Result<SnapshotSummary, RunError> = if multi_sql || multi_mongo {
+        let aggregate = SnapshotSummary { done: true }
+        let failure: Option<RunError> = .None
+        if multi_sql {
+            let descs = sql_table_descriptors(cfg)
+            let i: u64 = 0
+            while i < descs.len() && failure is .None {
+                let per = cfg.clone()
+                per.source_table = descs[i].table.clone()
+                per.source_capture_instance = descs[i].capture_instance.clone()
+                let res: Result<SnapshotSummary, RunError> = snapshot_sql(per, opts, descs[i].table.clone(), mut client, metrics, log)
+                match move res {
+                    .Ok(s) => {
+                        aggregate.pages += s.pages
+                        aggregate.rows += s.rows
+                        if !s.done { aggregate.done = false }
+                    },
+                    .Err(e) => failure = .Some(e),
+                }
+                i += 1
+            }
+        } else {
+            let cols = mongo_collections(cfg)
+            let i: u64 = 0
+            while i < cols.len() && failure is .None {
+                let per = cfg.clone()
+                per.source_mongo_collection = cols[i].clone()
+                let res: Result<SnapshotSummary, RunError> = snapshot_mongo(per, opts, cols[i].clone(), mut client, metrics, log)
+                match move res {
+                    .Ok(s) => {
+                        aggregate.pages += s.pages
+                        aggregate.rows += s.rows
+                        if !s.done { aggregate.done = false }
+                    },
+                    .Err(e) => failure = .Some(e),
+                }
+                i += 1
+            }
+        }
+        match move failure {
+            .Some(e) => .Err(e),
+            .None => .Ok(aggregate),
+        }
+    } else if kind == "mongodb" {
+        snapshot_mongo(cfg, opts, opts.table, mut client, metrics, log)
     } else if kind == "sqlserver" {
-        snapshot_sql(cfg, opts, opts.table, mut client, metrics)
+        snapshot_sql(cfg, opts, opts.table, mut client, metrics, log)
     } else {
         .Err(RunError.Config("unsupported source.kind '${cfg.source_kind}' (use sqlserver|mongodb)"))
     }
     close_live_client(move client)
     match outcome {
         .Ok(summary) => {
-            emit_line("snapshot source=${cfg.source_id} table=${opts.table} pages=${summary.pages} rows=${summary.rows} done=${summary.done}")
+            if multi_sql || multi_mongo {
+                emit_line("snapshot source=${cfg.source_id} tables=${multi_count} pages=${summary.pages} rows=${summary.rows} done=${summary.done}")
+            } else {
+                emit_line("snapshot source=${cfg.source_id} table=${opts.table} pages=${summary.pages} rows=${summary.rows} done=${summary.done}")
+            }
             0
         },
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria-cdc snapshot: ${std.text.show(e)}")
-            1
-        },
+        .Err(e) => snapshot_failed(log, cfg, std.text.show(e)),
     }
 }
 

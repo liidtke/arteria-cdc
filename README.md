@@ -33,12 +33,27 @@ full roadmap lives in [`plan.md`](plan.md).
   plans the `arteria ctl snapshot` → S3 sync sidecar and rewind drill; `cost.blood` compares the
   hybrid stack against AWS MSK (see `docs/cost.md`). `run` and `snapshot` now drive the real
   SQL Server/MongoDB sources through the pinned `arteria.client` package (from `arteria`
-  commit `2049250`), core `prepare_batch`, KV writes, confirm checks, lease acquisition/renewal,
-  checkpoint CAS, and resumable snapshot state. Live runs were verified against local SQL Server
+  commit `30fce39`, with `max_frame` frame splitting and sliding-window publish), core `prepare_batch`,
+  KV writes, confirm checks, lease acquisition/renewal, checkpoint CAS, and resumable snapshot state.
+  Live runs were verified against local SQL Server
   2022 + FreeTDS/ODBC (`dbo.Orders`, diverse typed/Unicode `dbo.Special`, snapshot/run/rewind,
   rotation/retention errors), MongoDB 8.2 replica set (mixed `_id` types, insert/update/delete,
   resume tokens, chunked refs), Kvrocks, MinIO/S3 KV, and an Arteria broker; the MinIO
   snapshot→restore→rewind→replay drill is recorded in `docs/testing-readiness-plan.md`.
+  Structured logging mirrors the Arteria broker contract: logfmt or OTel-shaped JSON on stderr,
+  stable `arteria.cdc.*` event names and optional OTLP/HTTP JSON export for Datadog Agent/APM,
+  Elastic Agent/APM Server or an OpenTelemetry Collector ([`docs/logging.md`](docs/logging.md)).
+  Multi-table scale is supported in one process per source: `[[source.tables]]` (SQL Server
+  shared ODBC connection with fair/deficit per-table polling using cached prepared binary-LSN
+  CT statements on the `_CT` clustered-index order, periodic capture metadata refresh and
+  per-table checkpoints; MongoDB database watch with one cursor/resume token, fixed <=100 ms
+  `maxAwaitTimeMS` with no cadence-driven cursor recreation, `batchSize` hint and optional
+  collection allow-list), per-table adaptive backoff, coalesced multi-table blob writes,
+  pipelined batched checkpoint `cas_many` (`MULTI`/`EXEC` Lua CAS) and coalesced `publish_batch`,
+  `source.error_policy = "fail_fast" | "quarantine_table"` (with
+  `arteria_cdc_tables_quarantined_total`), and `pipeline.topic_partitions` /
+  `pipeline.topic_min_age_ms` for topic declarations. Sustained-throughput tuning notes and
+  measured results are in `docs/sustained-throughput.md`.
 - **Consumer hydration adapters (Stage 5, optional):** generic brokers/protocol clients live in
   [`../arteria/client/dotnet`](../arteria/client/dotnet) and [`../arteria/client/blood`](../arteria/client/blood);
   `arteria-cdc` only adds CDC-specific hydration adapters that plug into those clients:
@@ -103,4 +118,16 @@ services (`podman compose -f deploy/compose/docker-compose.yml up -d --wait`). E
 `ARTERIA_CDC_ARTERIA_TOKEN`, `ARTERIA_CDC_KV_ENDPOINT`, `ARTERIA_CDC_KV_KIND`,
 `ARTERIA_CDC_KV_S3_ENDPOINT`, `ARTERIA_CDC_KV_S3_BUCKET`, `ARTERIA_CDC_KV_S3_ACCESS_KEY`,
 `ARTERIA_CDC_KV_S3_SECRET_KEY`, `ARTERIA_CDC_STATE_DIR`, `ARTERIA_CDC_METRICS_LISTEN`, `ARTERIA_CDC_LEASE_TTL_MS`,
-`ARTERIA_CDC_INLINE_MAX_BYTES`, `ARTERIA_CDC_CHUNK_SIZE`.
+`ARTERIA_CDC_INLINE_MAX_BYTES`, `ARTERIA_CDC_CHUNK_SIZE`, `ARTERIA_CDC_LOG_FORMAT`, `ARTERIA_CDC_LOG_LEVEL`,
+plus standard `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION`.
+
+## Logging
+
+Every command writes structured records to stderr (`logfmt` by default, or one OTel-shaped JSON
+object per line with `[log] format = "json"`) with stable `arteria.cdc.*` events, severity mapping
+and canonical fields. Set `[log] otlp_endpoint = "http://127.0.0.1:4318"` (or standard
+`OTEL_EXPORTER_OTLP_*` env vars) to export logs as OTLP/HTTP JSON to a local OpenTelemetry
+Collector, Datadog Agent or Elastic Agent/APM Server; export runs on a bounded background queue and
+never blocks polling or publishing. See [`docs/logging.md`](docs/logging.md) for the event catalog,
+configuration/env overrides, and Datadog / Elastic recipes.

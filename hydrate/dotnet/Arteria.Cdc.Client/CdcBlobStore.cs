@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using StackExchange.Redis;
 
@@ -10,57 +11,35 @@ public interface ICdcBlobStore
     ValueTask<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys, CancellationToken ct = default);
 }
 
-/// <summary>
-/// Consumer-side Kvrocks/Redis adapter over <see cref="StackExchange.Redis"/>. It keeps one
-/// multiplexer per endpoint and rotates to the next endpoint when a command fails with a
-/// connection, timeout or transient server error. Point it at the Kvrocks replica; only GET/MGET
-/// are ever issued.
-/// </summary>
-public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
+/// <summary>Minimal read-only operation surface used by <see cref="RedisCdcBlobStore"/>.</summary>
+internal interface IRedisBlobConnection : IAsyncDisposable
 {
-    private readonly string[] _endpoints;
-    private readonly TimeSpan _connectTimeout;
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly ConnectionMultiplexer?[] _connections;
-    private int _cursor;
-    private bool _disposed;
+    bool IsConnected { get; }
+    Task<byte[]?> GetAsync(string key);
+    Task<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys);
+}
 
-    public RedisCdcBlobStore(string endpoint, TimeSpan? connectTimeout = null)
-        : this(new[] { endpoint }, connectTimeout)
+internal sealed class RedisMultiplexerBlobConnection : IRedisBlobConnection
+{
+    private readonly ConnectionMultiplexer _multiplexer;
+
+    public RedisMultiplexerBlobConnection(ConnectionMultiplexer multiplexer)
     {
+        _multiplexer = multiplexer;
     }
 
-    public RedisCdcBlobStore(IEnumerable<string> endpoints, TimeSpan? connectTimeout = null)
+    public bool IsConnected => _multiplexer.IsConnected;
+
+    public async Task<byte[]?> GetAsync(string key)
     {
-        _endpoints = endpoints.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()).ToArray();
-        if (_endpoints.Length == 0)
-        {
-            throw new ArgumentException("at least one KV endpoint is required", nameof(endpoints));
-        }
-        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(5);
-        _connections = new ConnectionMultiplexer?[_endpoints.Length];
+        var value = await _multiplexer.GetDatabase().StringGetAsync(key).ConfigureAwait(false);
+        return value.HasValue ? (byte[]?)value : null;
     }
 
-    public async ValueTask<byte[]?> GetAsync(string key, CancellationToken ct = default)
+    public async Task<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys)
     {
-        var value = await ExecuteAsync(async db =>
-        {
-            var v = await db.StringGetAsync(key).WaitAsync(ct);
-            return v.HasValue ? (byte[]?)v : null;
-        }, ct).ConfigureAwait(false);
-        return value;
-    }
-
-    public async ValueTask<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys, CancellationToken ct = default)
-    {
-        if (keys.Count == 0)
-        {
-            return Array.Empty<byte[]?>();
-        }
         var redisKeys = keys.Select(k => (RedisKey)k).ToArray();
-        RedisValue[] values = await ExecuteAsync(
-            db => db.StringGetAsync(redisKeys),
-            ct).ConfigureAwait(false);
+        RedisValue[] values = await _multiplexer.GetDatabase().StringGetAsync(redisKeys).ConfigureAwait(false);
         var result = new byte[]?[values.Length];
         for (var i = 0; i < values.Length; i++)
         {
@@ -69,94 +48,258 @@ public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
         return result;
     }
 
-    private async Task<T> ExecuteAsync<T>(Func<IDatabase, Task<T>> operation, CancellationToken ct)
+    public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        try { await _multiplexer.CloseAsync().ConfigureAwait(false); } catch { }
+        try { _multiplexer.Dispose(); } catch { }
+    }
+}
+
+/// <summary>
+/// Consumer-side Kvrocks/Redis adapter over <see cref="StackExchange.Redis"/>. It keeps one
+/// multiplexer per endpoint and rotates to the next endpoint when a command fails with a
+/// connection, timeout or transient server error. StackExchange.Redis reconnects the multiplexer
+/// natively (<c>AbortOnConnectFail = false</c>); a multiplexer is only retired after a sustained
+/// disconnected state and is never disposed while an operation is still using it. Point it at the
+/// Kvrocks replica; only GET/MGET are ever issued.
+/// </summary>
+public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
+{
+    private const int AttemptRounds = 2;
+    private static readonly TimeSpan DefaultSustainedDisconnectThreshold = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan DefaultRetryBackoff = TimeSpan.FromMilliseconds(100);
+
+    private readonly string[] _endpoints;
+    private readonly TimeSpan _connectTimeout;
+    private readonly TimeSpan _sustainedDisconnectThreshold;
+    private readonly TimeSpan _retryBackoff;
+    private readonly Func<ConfigurationOptions, CancellationToken, Task<IRedisBlobConnection>> _connectionFactory;
+    private readonly EndpointSlot[] _slots;
+    private readonly ConcurrentDictionary<Task, byte> _pendingDisposals = new();
+    private int _cursor;
+    private int _disposed;
+
+    public RedisCdcBlobStore(string endpoint, TimeSpan? connectTimeout = null)
+        : this(new[] { endpoint }, connectTimeout)
+    {
+    }
+
+    public RedisCdcBlobStore(IEnumerable<string> endpoints, TimeSpan? connectTimeout = null)
+        : this(endpoints, connectTimeout, DefaultConnectAsync, null, null)
+    {
+    }
+
+    internal RedisCdcBlobStore(
+        IEnumerable<string> endpoints,
+        TimeSpan? connectTimeout,
+        Func<ConfigurationOptions, CancellationToken, Task<IRedisBlobConnection>> connectionFactory,
+        TimeSpan? sustainedDisconnectThreshold = null,
+        TimeSpan? retryBackoff = null)
+    {
+        _endpoints = endpoints.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()).ToArray();
+        if (_endpoints.Length == 0)
+        {
+            throw new ArgumentException("at least one KV endpoint is required", nameof(endpoints));
+        }
+        _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(5);
+        _connectionFactory = connectionFactory ?? throw new ArgumentNullException(nameof(connectionFactory));
+        _sustainedDisconnectThreshold = sustainedDisconnectThreshold ?? DefaultSustainedDisconnectThreshold;
+        _retryBackoff = retryBackoff ?? DefaultRetryBackoff;
+        _slots = new EndpointSlot[_endpoints.Length];
+        for (var i = 0; i < _slots.Length; i++)
+        {
+            _slots[i] = new EndpointSlot();
+        }
+    }
+
+    public async ValueTask<byte[]?> GetAsync(string key, CancellationToken ct = default)
+    {
+        return await ExecuteAsync(connection => connection.GetAsync(key), ct).ConfigureAwait(false);
+    }
+
+    public async ValueTask<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys, CancellationToken ct = default)
+    {
+        if (keys.Count == 0)
+        {
+            return Array.Empty<byte[]?>();
+        }
+        return await ExecuteAsync(connection => connection.GetManyAsync(keys), ct).ConfigureAwait(false);
+    }
+
+    private async Task<T> ExecuteAsync<T>(
+        Func<IRedisBlobConnection, Task<T>> operation, CancellationToken ct)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
         {
             throw new ObjectDisposedException(nameof(RedisCdcBlobStore));
         }
         Exception? last = null;
         var count = _endpoints.Length;
-        var start = Volatile.Read(ref _cursor);
-        for (var attempt = 0; attempt < count; attempt++)
+        for (var round = 0; round < AttemptRounds; round++)
         {
-            ct.ThrowIfCancellationRequested();
-            var index = (start + attempt) % count;
-            try
+            if (round > 0)
             {
-                var connection = await GetConnectionAsync(index, ct).ConfigureAwait(false);
-                var db = connection.GetDatabase();
-                var result = await operation(db).ConfigureAwait(false);
-                Volatile.Write(ref _cursor, index);
-                return result;
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await Task.Delay(_retryBackoff, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            var start = Volatile.Read(ref _cursor);
+            for (var attempt = 0; attempt < count; attempt++)
             {
-                throw;
-            }
-            catch (Exception e) when (IsTransient(e))
-            {
-                last = e;
-                await DropConnectionAsync(index).ConfigureAwait(false);
-                Volatile.Write(ref _cursor, (index + 1) % count);
+                ct.ThrowIfCancellationRequested();
+                var index = (start + attempt) % count;
+                EndpointLease lease;
+                try
+                {
+                    lease = await AcquireAsync(index, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e) when (IsTransient(e))
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        throw new ObjectDisposedException(nameof(RedisCdcBlobStore));
+                    }
+                    last = e;
+                    Volatile.Write(ref _cursor, (index + 1) % count);
+                    continue;
+                }
+                try
+                {
+                    // WaitAsync(ct) also bounds operations that ignore cancellation internally.
+                    var result = await operation(lease.Connection).WaitAsync(ct).ConfigureAwait(false);
+                    Volatile.Write(ref _cursor, index);
+                    return result;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception e) when (IsTransient(e))
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        throw new ObjectDisposedException(nameof(RedisCdcBlobStore));
+                    }
+                    // Do not dispose the shared multiplexer on a transient error. StackExchange.Redis
+                    // reconnects it itself; only a sustained disconnect retires it in AcquireAsync.
+                    last = e;
+                    Volatile.Write(ref _cursor, (index + 1) % count);
+                }
+                finally
+                {
+                    lease.Dispose();
+                }
             }
         }
         throw new CdcTransientException(
             $"all {count} KV endpoint(s) failed: {last?.Message ?? "unknown error"}", last);
     }
 
-    private async Task<ConnectionMultiplexer> GetConnectionAsync(int index, CancellationToken ct)
+    private async Task<EndpointLease> AcquireAsync(int index, CancellationToken ct)
     {
-        var existing = _connections[index];
-        if (existing is not null && existing.IsConnected)
+        var slot = _slots[index];
+        var pooled = slot.TryAcquire(_sustainedDisconnectThreshold, DateTime.UtcNow.Ticks);
+        if (pooled is not null)
         {
-            return existing;
+            return new EndpointLease(pooled);
         }
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+
+        await slot.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            existing = _connections[index];
-            if (existing is not null && existing.IsConnected)
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                return existing;
+                throw new ObjectDisposedException(nameof(RedisCdcBlobStore));
             }
-            if (existing is not null)
+            pooled = slot.TryAcquire(_sustainedDisconnectThreshold, DateTime.UtcNow.Ticks);
+            if (pooled is not null)
             {
-                try { await existing.CloseAsync().ConfigureAwait(false); } catch { }
-                existing.Dispose();
-                _connections[index] = null;
+                return new EndpointLease(pooled);
             }
+
+            // Either no multiplexer exists yet or the existing one has been disconnected for a
+            // sustained period. Swap it out and retire it; retirement waits for in-flight leases
+            // to release before disposing the multiplexer.
+            var retired = slot.TakeForReplacement();
+            if (retired is not null)
+            {
+                TrackDisposal(retired.Retire());
+            }
+
             var options = ParseEndpoint(_endpoints[index]);
-            options.AbortOnConnectFail = true;
-            options.ConnectTimeout = checked((int)Math.Clamp(_connectTimeout.TotalMilliseconds, 100, int.MaxValue));
-            options.ConnectRetry = 1;
-            var created = await ConnectionMultiplexer.ConnectAsync(options).WaitAsync(ct).ConfigureAwait(false);
-            _connections[index] = created;
-            return created;
+            Configure(options);
+            var connection = await _connectionFactory(options, ct).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                try { await connection.DisposeAsync().ConfigureAwait(false); } catch { }
+                throw new ObjectDisposedException(nameof(RedisCdcBlobStore));
+            }
+            var fresh = slot.Install(connection);
+            return new EndpointLease(fresh);
         }
         finally
         {
-            _gate.Release();
+            slot.Gate.Release();
         }
     }
 
-    private async Task DropConnectionAsync(int index)
+    private void Configure(ConfigurationOptions options)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        // Let StackExchange.Redis keep the multiplexer alive and reconnect on its own instead of
+        // tearing it down (and racing in-flight operations) on the first timeout.
+        options.AbortOnConnectFail = false;
+        options.ConnectTimeout = checked((int)Math.Clamp(_connectTimeout.TotalMilliseconds, 100, int.MaxValue));
+        options.ConnectRetry = 1;
+    }
+
+    private static async Task<IRedisBlobConnection> DefaultConnectAsync(
+        ConfigurationOptions options, CancellationToken ct)
+    {
+        var connectTask = ConnectionMultiplexer.ConnectAsync(options);
         try
         {
-            var old = _connections[index];
-            _connections[index] = null;
-            if (old is not null)
-            {
-                try { await old.CloseAsync().ConfigureAwait(false); } catch { }
-                old.Dispose();
-            }
+            var multiplexer = await connectTask.WaitAsync(ct).ConfigureAwait(false);
+            return new RedisMultiplexerBlobConnection(multiplexer);
         }
-        finally
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _gate.Release();
+            _ = connectTask.ContinueWith(task =>
+            {
+                if (task.Status == TaskStatus.RanToCompletion)
+                {
+                    try { task.Result.Dispose(); } catch { }
+                }
+                else
+                {
+                    _ = task.Exception;
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
         }
+    }
+
+    private void TrackDisposal(Task disposal)
+    {
+        if (disposal.IsCompleted)
+        {
+            return;
+        }
+        _pendingDisposals.TryAdd(disposal, 0);
+        _ = disposal.ContinueWith(
+            completed => _pendingDisposals.TryRemove(completed, out _),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static ConfigurationOptions ParseEndpoint(string endpoint)
@@ -170,7 +313,7 @@ public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
                 Ssl = uri.Scheme.Equals("rediss", StringComparison.OrdinalIgnoreCase),
                 SslHost = uri.Host,
                 ConnectTimeout = 5000,
-                AbortOnConnectFail = true,
+                AbortOnConnectFail = false,
             };
             if (!string.IsNullOrEmpty(uri.UserInfo))
             {
@@ -187,7 +330,9 @@ public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
             }
             return options;
         }
-        return ConfigurationOptions.Parse(endpoint);
+        var parsed = ConfigurationOptions.Parse(endpoint);
+        parsed.AbortOnConnectFail = false;
+        return parsed;
     }
 
     private static bool IsTransient(Exception e)
@@ -200,7 +345,7 @@ public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
         {
             return true;
         }
-        if (e is TimeoutException or IOException or System.Net.Sockets.SocketException)
+        if (e is TimeoutException or IOException or System.Net.Sockets.SocketException or ObjectDisposedException)
         {
             return true;
         }
@@ -213,29 +358,194 @@ public sealed class RedisCdcBlobStore : ICdcBlobStore, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
-        _disposed = true;
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        foreach (var slot in _slots)
         {
-            for (var i = 0; i < _connections.Length; i++)
+            await slot.Gate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                var c = _connections[i];
-                _connections[i] = null;
-                if (c is not null)
+                var retired = slot.TakeForReplacement();
+                if (retired is not null)
                 {
-                    try { await c.CloseAsync().ConfigureAwait(false); } catch { }
-                    c.Dispose();
+                    TrackDisposal(retired.Retire());
                 }
             }
+            finally
+            {
+                slot.Gate.Release();
+            }
         }
-        finally
+        while (!_pendingDisposals.IsEmpty)
         {
-            _gate.Release();
-            _gate.Dispose();
+            var tasks = _pendingDisposals.Keys.ToArray();
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
         }
+    }
+
+    private sealed class EndpointSlot
+    {
+        public readonly SemaphoreSlim Gate = new(1, 1);
+        private readonly object _lock = new();
+        private PooledConnection? _pooled;
+        // 0 while connected/unknown; otherwise the UTC tick when a disconnect was first observed.
+        private long _disconnectedSinceTicks;
+
+        public PooledConnection? TryAcquire(TimeSpan sustainedThreshold, long nowTicks)
+        {
+            lock (_lock)
+            {
+                var pooled = _pooled;
+                if (pooled is null)
+                {
+                    return null;
+                }
+                if (pooled.Connection.IsConnected)
+                {
+                    _disconnectedSinceTicks = 0;
+                }
+                else
+                {
+                    if (_disconnectedSinceTicks == 0)
+                    {
+                        _disconnectedSinceTicks = nowTicks;
+                    }
+                    if (nowTicks - _disconnectedSinceTicks >= sustainedThreshold.Ticks)
+                    {
+                        // Sustained disconnect: the slow path under Gate swaps in a fresh multiplexer.
+                        return null;
+                    }
+                }
+                return pooled.TryAddRef() ? pooled : null;
+            }
+        }
+
+        public PooledConnection? TakeForReplacement()
+        {
+            lock (_lock)
+            {
+                var old = _pooled;
+                _pooled = null;
+                _disconnectedSinceTicks = 0;
+                return old;
+            }
+        }
+
+        public PooledConnection Install(IRedisBlobConnection connection)
+        {
+            var pooled = new PooledConnection(connection);
+            lock (_lock)
+            {
+                _pooled = pooled;
+                _disconnectedSinceTicks = 0;
+            }
+            if (!pooled.TryAddRef())
+            {
+                throw new InvalidOperationException("new KV connection was already retired");
+            }
+            return pooled;
+        }
+    }
+
+    private sealed class PooledConnection
+    {
+        private readonly object _lock = new();
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _refs;
+        private bool _retired;
+        private bool _disposeStarted;
+
+        public PooledConnection(IRedisBlobConnection connection)
+        {
+            Connection = connection;
+        }
+
+        public IRedisBlobConnection Connection { get; }
+
+        public bool TryAddRef()
+        {
+            lock (_lock)
+            {
+                if (_retired)
+                {
+                    return false;
+                }
+                _refs++;
+                return true;
+            }
+        }
+
+        public void Release()
+        {
+            bool startDispose;
+            lock (_lock)
+            {
+                _refs--;
+                startDispose = RetireIfIdleLocked();
+            }
+            if (startDispose)
+            {
+                _ = DisposeCoreAsync();
+            }
+        }
+
+        public Task Retire()
+        {
+            bool startDispose;
+            lock (_lock)
+            {
+                _retired = true;
+                startDispose = RetireIfIdleLocked();
+            }
+            if (startDispose)
+            {
+                _ = DisposeCoreAsync();
+            }
+            return _disposed.Task;
+        }
+
+        private bool RetireIfIdleLocked()
+        {
+            if (_retired && _refs == 0 && !_disposeStarted)
+            {
+                _disposeStarted = true;
+                return true;
+            }
+            return false;
+        }
+
+        private async Task DisposeCoreAsync()
+        {
+            try
+            {
+                await Connection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            _disposed.TrySetResult();
+        }
+    }
+
+    private readonly struct EndpointLease : IDisposable
+    {
+        private readonly PooledConnection _pooled;
+
+        public EndpointLease(PooledConnection pooled)
+        {
+            _pooled = pooled;
+        }
+
+        public IRedisBlobConnection Connection => _pooled.Connection;
+
+        public void Dispose() => _pooled.Release();
     }
 }

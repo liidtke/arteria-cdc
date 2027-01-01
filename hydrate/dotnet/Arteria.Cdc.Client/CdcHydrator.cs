@@ -9,6 +9,8 @@ namespace Arteria.Cdc;
 public sealed class CdcHydratorOptions
 {
     public long MaxUncompressedBytes { get; set; } = 268_435_456;
+    /// <summary>Maximum chunk count accepted on a chunked ref envelope before KV keys are built.</summary>
+    public int MaxChunkCount { get; set; } = ushort.MaxValue;
     public Func<CdcEnvelope, bool>? ShouldHydrate { get; set; }
     public Action<CdcBlobFailure>? OnAlert { get; set; }
     public bool DeadLetterOnMissingBlob { get; set; }
@@ -26,6 +28,16 @@ public sealed record CdcBlobFailure(
     CdcEnvelope? Envelope,
     string Message,
     Exception Exception);
+
+/// <summary>Per-envelope outcome from <see cref="CdcHydrator.HydrateBatchResultsAsync"/>.</summary>
+public sealed record CdcHydrationResult
+{
+    public HydratedChange? Change { get; init; }
+    public Exception? Error { get; init; }
+    /// <summary>True when the pre-hydration filter skipped this envelope.</summary>
+    public bool Skipped { get; init; }
+    public bool Succeeded => Change is not null && Error is null;
+}
 
 public static class CdcMetrics
 {
@@ -53,8 +65,7 @@ public sealed class CdcHydrator
     private const byte CodecZstd = 1;
     private const byte FlagChunked = 1;
     private const int BlobHeaderLen = 45;
-    private static readonly ThreadLocal<Decompressor> Decompressors =
-        new(() => new Decompressor());
+    private static readonly DecompressorPool Decompressors = new(64);
 
     private readonly ICdcBlobStore _store;
     private readonly CdcHydratorOptions _options;
@@ -85,14 +96,11 @@ public sealed class CdcHydrator
             return DecodeFinal(envelope, bytes, null);
         }
 
+        ValidateRefPayload(envelope);
         var key = envelope.Payload.Key ?? throw new CdcFormatException("ref payload has no key");
         if (envelope.Payload.Chunked)
         {
             var count = envelope.Payload.ChunkCount;
-            if (count <= 0)
-            {
-                throw new CdcFormatException("chunked ref payload has zero chunks");
-            }
             var keys = new string[1 + count];
             keys[0] = key;
             for (var i = 0; i < count; i++)
@@ -147,14 +155,11 @@ public sealed class CdcHydrator
                 plans[i] = new BatchPlan(null, -1, Array.Empty<int>());
                 continue;
             }
+            ValidateRefPayload(env);
             var key = env.Payload.Key ?? throw new CdcFormatException("ref payload has no key");
             if (env.Payload.Chunked)
             {
                 var count = env.Payload.ChunkCount;
-                if (count <= 0)
-                {
-                    throw new CdcFormatException("chunked ref payload has zero chunks");
-                }
                 var rootAt = keys.Count;
                 keys.Add(key);
                 var chunkAt = keys.Count;
@@ -187,37 +192,150 @@ public sealed class CdcHydrator
             {
                 continue;
             }
-            var env = envelopes[i];
-            if (env.Payload.Mode == CdcPayloadMode.Inline)
-            {
-                var bytes = DecodeHex(env.Payload.Blob, "payload.blob");
-                results.Add(DecodeFinal(env, bytes, null));
-                continue;
-            }
             var plan = plans[i]!;
-            if (plan.RootAt < 0)
+            if (envelopes[i].Payload.Mode != CdcPayloadMode.Inline && plan.RootAt < 0)
             {
                 continue;
             }
-            var root = values[plan.RootAt] ?? throw Missing(env, plan.Key!);
-            byte[][]? chunks = null;
-            if (plan.Chunks.Length > 0)
-            {
-                chunks = new byte[plan.Chunks.Length][];
-                for (var c = 0; c < chunks.Length; c++)
-                {
-                    chunks[c] = values[plan.Chunks[c]] ?? throw Missing(env, $"{plan.Key}:{c}");
-                }
-            }
-            results.Add(DecodeFinal(env, root, chunks));
+            results.Add(DecodePlanned(envelopes[i], plan, values));
         }
         return results;
+    }
+
+    /// <summary>
+    /// Hydrates a set of envelopes with at most one KV MGET round-trip and returns one result per
+    /// input envelope (including filtered-out entries marked <see cref="CdcHydrationResult.Skipped"/>).
+    /// Missing blobs, hash mismatches, and malformed blob payloads fail only their own item, so the
+    /// rest of the batch still hydrates.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<CdcHydrationResult>> HydrateBatchResultsAsync(
+        IReadOnlyList<CdcEnvelope> envelopes, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var keys = new List<string>();
+        var plans = new BatchPlan?[envelopes.Count];
+        var hydrate = new bool[envelopes.Count];
+        var results = new CdcHydrationResult?[envelopes.Count];
+
+        for (var i = 0; i < envelopes.Count; i++)
+        {
+            var env = envelopes[i];
+            hydrate[i] = ShouldHydrate(env);
+            if (!hydrate[i])
+            {
+                plans[i] = new BatchPlan(null, -1, Array.Empty<int>());
+                results[i] = new CdcHydrationResult { Skipped = true };
+                continue;
+            }
+            try
+            {
+                if (env.Payload.Mode == CdcPayloadMode.Inline)
+                {
+                    plans[i] = new BatchPlan(null, -1, Array.Empty<int>());
+                    continue;
+                }
+                ValidateRefPayload(env);
+                var key = env.Payload.Key ?? throw new CdcFormatException("ref payload has no key");
+                if (env.Payload.Chunked)
+                {
+                    var count = env.Payload.ChunkCount;
+                    var rootAt = keys.Count;
+                    keys.Add(key);
+                    var chunkAt = keys.Count;
+                    for (var c = 0; c < count; c++)
+                    {
+                        keys.Add($"{key}:{c}");
+                    }
+                    plans[i] = new BatchPlan(key, rootAt, Enumerable.Range(chunkAt, count).ToArray());
+                }
+                else
+                {
+                    var at = keys.Count;
+                    keys.Add(key);
+                    plans[i] = new BatchPlan(key, at, Array.Empty<int>());
+                }
+            }
+            catch (CdcFormatException e)
+            {
+                hydrate[i] = false;
+                results[i] = new CdcHydrationResult { Error = e };
+            }
+        }
+
+        IReadOnlyList<byte[]?> values = keys.Count == 0
+            ? Array.Empty<byte[]?>()
+            : await FetchManyAsync(keys, ct).ConfigureAwait(false);
+        if (values.Count != keys.Count)
+        {
+            throw new CdcTransientException($"KV MGET returned {values.Count} values for {keys.Count} keys");
+        }
+
+        for (var i = 0; i < envelopes.Count; i++)
+        {
+            if (results[i] is not null || !hydrate[i])
+            {
+                continue;
+            }
+            try
+            {
+                var change = DecodePlanned(envelopes[i], plans[i]!, values);
+                results[i] = new CdcHydrationResult { Change = change };
+            }
+            catch (Exception e) when (e is CdcBlobMissingException or CdcHashMismatchException or CdcFormatException)
+            {
+                results[i] = new CdcHydrationResult { Error = e };
+            }
+        }
+        return results.Select(r => r!).ToList();
+    }
+
+    private HydratedChange DecodePlanned(
+        CdcEnvelope env, BatchPlan plan, IReadOnlyList<byte[]?> values)
+    {
+        if (env.Payload.Mode == CdcPayloadMode.Inline)
+        {
+            var bytes = DecodeHex(env.Payload.Blob, "payload.blob");
+            return DecodeFinal(env, bytes, null);
+        }
+        var root = values[plan.RootAt] ?? throw Missing(env, plan.Key!);
+        byte[][]? chunks = null;
+        if (plan.Chunks.Length > 0)
+        {
+            chunks = new byte[plan.Chunks.Length][];
+            for (var c = 0; c < chunks.Length; c++)
+            {
+                chunks[c] = values[plan.Chunks[c]] ?? throw Missing(env, $"{plan.Key}:{c}");
+            }
+        }
+        return DecodeFinal(env, root, chunks);
     }
 
     /// <summary>Hydrates all envelopes that pass the pre-hydration filter.</summary>
     public ValueTask<IReadOnlyList<HydratedChange>> HydrateAsync(
         IReadOnlyList<CdcEnvelope> envelopes, CancellationToken ct = default) =>
         HydrateBatchAsync(envelopes, ct);
+
+    private void ValidateRefPayload(CdcEnvelope envelope)
+    {
+        if (envelope.Payload.UncompressedLen > (ulong)Math.Max(0, _options.MaxUncompressedBytes))
+        {
+            throw new CdcFormatException($"payload exceeds max uncompressed size ({_options.MaxUncompressedBytes})");
+        }
+        if (!envelope.Payload.Chunked)
+        {
+            return;
+        }
+        var count = envelope.Payload.ChunkCount;
+        if (count <= 0)
+        {
+            throw new CdcFormatException("chunked ref payload has zero chunks");
+        }
+        if (count > _options.MaxChunkCount)
+        {
+            throw new CdcFormatException(
+                $"chunked payload has {count} chunks, exceeding max chunk count ({_options.MaxChunkCount})");
+        }
+    }
 
     private async ValueTask<byte[]?> FetchAsync(string key, CancellationToken ct)
     {
@@ -271,9 +389,22 @@ public sealed class CdcHydrator
     {
         var e = new CdcBlobMissingException(key);
         CdcMetrics.RecordBlobMissing();
-        _options.OnAlert?.Invoke(new CdcBlobFailure(
+        NotifyAlert(new CdcBlobFailure(
             CdcBlobFailureKind.Missing, key, envelope, e.Message, e));
         return e;
+    }
+
+    private void NotifyAlert(CdcBlobFailure failure)
+    {
+        try
+        {
+            _options.OnAlert?.Invoke(failure);
+        }
+        catch
+        {
+            // Alert hooks are best-effort observability; they must never mask the blob failure
+            // or prevent the missing/corrupt metric increment above.
+        }
     }
 
     private HydratedChange DecodeFinal(CdcEnvelope envelope, byte[] root, byte[][]? chunks)
@@ -367,15 +498,19 @@ public sealed class CdcHydrator
         else if (header.Codec == CodecZstd)
         {
             var expected = checked((int)header.UncompressedLen);
+            var decompressor = Decompressors.Rent();
             try
             {
-                var decompressor = Decompressors.Value!;
                 var unwrapped = decompressor.Unwrap(compressed, expected);
                 raw = unwrapped.ToArray();
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 throw new CdcFormatException($"zstd decompression failed: {e.Message}", e);
+            }
+            finally
+            {
+                Decompressors.Return(decompressor);
             }
             if (raw.Length != expected)
             {
@@ -431,7 +566,7 @@ public sealed class CdcHydrator
     {
         var key = envelope.Payload.Key ?? envelope.EventId;
         CdcMetrics.RecordBlobMissing();
-        _options.OnAlert?.Invoke(new CdcBlobFailure(
+        NotifyAlert(new CdcBlobFailure(
             CdcBlobFailureKind.HashMismatch, key, envelope, message, exception));
     }
 
@@ -505,6 +640,48 @@ public sealed class CdcHydrator
             Chunked = chunked,
             Sha256 = span.Slice(13, 32).ToArray(),
         };
+    }
+
+    /// <summary>
+    /// Bounded pool of ZstdSharp decomposers. Unlike ThreadLocal, idle entries are reused across
+    /// thread-pool threads and excess entries are disposed on return instead of leaking native
+    /// ZSTD_DCtx handles when threads retire. Never disposes a rented instance.
+    /// </summary>
+    private sealed class DecompressorPool
+    {
+        private readonly object _lock = new();
+        private readonly Stack<Decompressor> _idle = new();
+        private readonly int _maxIdle;
+
+        public DecompressorPool(int maxIdle)
+        {
+            _maxIdle = Math.Max(1, maxIdle);
+        }
+
+        public Decompressor Rent()
+        {
+            lock (_lock)
+            {
+                if (_idle.Count > 0)
+                {
+                    return _idle.Pop();
+                }
+            }
+            return new Decompressor();
+        }
+
+        public void Return(Decompressor decompressor)
+        {
+            lock (_lock)
+            {
+                if (_idle.Count < _maxIdle)
+                {
+                    _idle.Push(decompressor);
+                    return;
+                }
+            }
+            try { decompressor.Dispose(); } catch { }
+        }
     }
 
     private sealed record BlobHeader

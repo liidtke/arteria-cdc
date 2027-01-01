@@ -36,3 +36,27 @@ pub trait KvStore {
     /// Close the KV connection and release its native resources.
     fn close(move s: Self);
 }
+
+/// One atomic compare-and-swap operation for batched checkpoint commits.
+@derive(Eq, Show)
+pub struct KvCas {
+    pub key: str
+    pub expected: Option<Vec<u8>>
+    pub value: Vec<u8>
+    pub ttl_ms: u64
+}
+
+/// KV key of the per-table producer checkpoint for `source` and `table`.
+pub fn table_checkpoint_key(source: str, table: str) -> str {
+    "cdc:v1:checkpoint:${source}:${table}"
+}
+
+/// Checkpoint key for `table`: legacy source-wide key when only one table is configured,
+/// otherwise the per-table key.
+pub fn checkpoint_key_for(source: str, table: str, single_table: bool) -> str {
+    if single_table {
+        checkpoint_key(source)
+    } else {
+        table_checkpoint_key(source, table)
+    }
+}

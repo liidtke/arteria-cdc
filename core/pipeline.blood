@@ -149,6 +149,18 @@ pub struct PreparedBatch {
 /// duplicate header/envelope/chunk construction: the engine applies `writes` through its KV
 /// service, publishes `messages`, and then commits the checkpoint.
 pub fn prepare_batch(cfg: PipelineConfig, move records: Vec<ChangeRecord>) -> PreparedBatch fails { PipelineError } {
+    let scratch = CodecScratch.new()
+    prepare_batch_with_scratch(cfg, move records, mut scratch)?
+}
+
+/// Like `prepare_batch` with a reusable compression workspace and a per-batch topic cache so
+/// multi-table batches do not allocate zstd match tables or rebuild sanitized topic strings on
+/// every record. Output messages, KV writes and ordering are identical to `prepare_batch`.
+pub fn prepare_batch_with_scratch(
+    cfg: PipelineConfig,
+    move records: Vec<ChangeRecord>,
+    mut scratch: CodecScratch,
+) -> PreparedBatch fails { PipelineError } {
     let n = records.len()
     let messages = Vec.with_capacity<PublishMessage>(n)
     let writes = Vec.new<KvWrite>()
@@ -156,13 +168,14 @@ pub fn prepare_batch(cfg: PipelineConfig, move records: Vec<ChangeRecord>) -> Pr
     let chunked_count: u64 = 0
     let bytes_uncompressed: u64 = 0
     let bytes_compressed: u64 = 0
+    let topic_cache = Map.new<str, str>()
     let last_position: Option<Position> = if n == 0 { .None } else { .Some(records[n - 1].position.clone()) }
     for record in records {
         if record.source != cfg.source_id {
             fail PipelineError.SourceMismatch { expected: cfg.source_id.clone(), got: record.source.clone() }
         }
         let json = encode_record(record)
-        let encoded: EncodedBlob = try { encode_blob_chunked(json, cfg.chunk_size)? } catch {
+        let encoded: EncodedBlob = try { encode_blob_chunked_with_scratch(json, cfg.chunk_size, false, mut scratch)? } catch {
             e => fail PipelineError.Codec(e),
         }
         let id = event_id(record)
@@ -190,7 +203,14 @@ pub fn prepare_batch(cfg: PipelineConfig, move records: Vec<ChangeRecord>) -> Pr
         } else {
             Envelope.inline_with_id(record, id, encoded)
         }
-        let topic = topic_for(cfg, record)
+        let topic = match topic_cache.lookup(record.table) {
+            .Some(t) => t,
+            .None => {
+                let t = topic_for(cfg, record)
+                topic_cache.insert(record.table.clone(), t.clone())
+                t
+            },
+        }
         messages.push(PublishMessage {
             topic,
             key: record.key.clone(),

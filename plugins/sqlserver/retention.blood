@@ -23,6 +23,129 @@ priv fn same_table(a: str, b: str) -> bool {
     std.text.eq_ignore_ascii_case(a, b)
 }
 
+/// Capture-instance status relative to one configured table descriptor.
+@derive(Eq, Show)
+pub enum CaptureEvent {
+    /// Configured instance exists and no newer instance is present.
+    Active
+    /// Configured instance still exists but a newer instance exists for the table.
+    PendingRotation { active: str, newer: str }
+    /// Configured instance disappeared; a replacement instance is present for the table.
+    Rotated { from: str, to: str }
+    /// No capture instance exists for the configured source table.
+    Missing
+}
+
+/// Batched metadata verdict for one configured table, including its retention floor.
+@derive(Eq, Show)
+pub struct TableCaptureStatus {
+    pub table_index: u64 = 0
+    pub table: str
+    pub configured_instance: str
+    /// Instance metadata usable for polling (`None` when missing).
+    pub selected_instance: Option<str> = .None
+    pub start_lsn: Option<str> = .None
+    /// Current retention floor (`sys.fn_cdc_get_min_lsn`) for the selected instance.
+    pub min_lsn: Option<str> = .None
+    pub event: CaptureEvent = .Active
+}
+
+/// Detects capture-instance rotation, pending rotation and missing instances for every
+/// configured table from one batched metadata read. Pure and independent of the checkpoint;
+/// `min_lsn` carries the retention floor so callers fail closed instead of using stale metadata.
+pub fn detect_table_captures(
+    tables: [TableDescriptor],
+    metadata: [CaptureMetadata],
+) -> Vec<TableCaptureStatus> {
+    let out = Vec.with_capacity<TableCaptureStatus>(tables.len())
+    for i in 0..tables.len() {
+        let table_name = tables[i].table.clone()
+        let configured = tables[i].capture_instance.clone()
+        let active_index: Option<u64> = .None
+        for m in 0..metadata.len() {
+            if same_table(metadata[m].source_table, table_name) && metadata[m].name == configured {
+                active_index = .Some(m)
+                break
+            }
+        }
+        if active_index is .Some(ai) {
+            let chosen_start = metadata[ai].start_lsn.clone()
+            let newer_index: Option<u64> = .None
+            for m in 0..metadata.len() {
+                if m == ai || !same_table(metadata[m].source_table, table_name) { continue }
+                if compare_lsn(metadata[m].start_lsn, chosen_start) is .Greater {
+                    if newer_index is .None {
+                        newer_index = .Some(m)
+                    } else {
+                        let ni = newer_index ?? 0
+                        if compare_lsn(metadata[m].start_lsn, metadata[ni].start_lsn) is .Less {
+                            newer_index = .Some(m)
+                        }
+                    }
+                }
+            }
+            let active = metadata[ai]
+            if newer_index is .Some(ni) {
+                out.push(TableCaptureStatus {
+                    table_index: i,
+                    table: table_name,
+                    configured_instance: configured.clone(),
+                    selected_instance: .Some(configured.clone()),
+                    start_lsn: .Some(active.start_lsn.clone()),
+                    min_lsn: active.min_lsn.clone(),
+                    event: CaptureEvent.PendingRotation { active: configured, newer: metadata[ni].name.clone() },
+                })
+            } else {
+                out.push(TableCaptureStatus {
+                    table_index: i,
+                    table: table_name,
+                    configured_instance: configured.clone(),
+                    selected_instance: .Some(configured),
+                    start_lsn: .Some(active.start_lsn.clone()),
+                    min_lsn: active.min_lsn.clone(),
+                    event: CaptureEvent.Active,
+                })
+            }
+        } else {
+            let newest_index: Option<u64> = .None
+            for m in 0..metadata.len() {
+                if !same_table(metadata[m].source_table, table_name) { continue }
+                if newest_index is .None {
+                    newest_index = .Some(m)
+                } else {
+                    let ni = newest_index ?? 0
+                    if compare_lsn(metadata[m].start_lsn, metadata[ni].start_lsn) is .Greater {
+                        newest_index = .Some(m)
+                    }
+                }
+            }
+            if newest_index is .Some(ni) {
+                let replacement = metadata[ni]
+                out.push(TableCaptureStatus {
+                    table_index: i,
+                    table: table_name.clone(),
+                    configured_instance: configured.clone(),
+                    selected_instance: .Some(replacement.name.clone()),
+                    start_lsn: .Some(replacement.start_lsn.clone()),
+                    min_lsn: replacement.min_lsn.clone(),
+                    event: CaptureEvent.Rotated { from: configured, to: replacement.name.clone() },
+                })
+            } else {
+                out.push(TableCaptureStatus {
+                    table_index: i,
+                    table: table_name,
+                    configured_instance: configured,
+                    selected_instance: .None,
+                    start_lsn: .None,
+                    min_lsn: .None,
+                    event: CaptureEvent.Missing,
+                })
+            }
+        }
+    }
+    out
+}
+
 /// Fails with `RetentionGap` when `checkpoint_lsn < min_lsn` or `min_lsn` is NULL.
 pub fn check_retention(checkpoint_lsn: str, min_lsn: Option<str>) -> () fails { arteria.cdc.SourceError } {
     let checkpoint = normalize_lsn(checkpoint_lsn)?

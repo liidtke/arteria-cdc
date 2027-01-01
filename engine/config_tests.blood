@@ -41,3 +41,82 @@ test "metric registry exports prefixed Prometheus text" {
     assert text == ""
     reg.close()
 }
+
+test "config parses multi-table SQL source and scale fields" {
+    let text = "[source]\nid = \"siscred\"\nkind = \"sqlserver\"\nerror_policy = \"quarantine_table\"\nmetadata_refresh_cycles = 7\n[[source.tables]]\ntable = \"dbo.Orders\"\ncapture_instance = \"dbo_Orders\"\n[[source.tables]]\ntable = \"dbo.Customers\"\ncapture_instance = \"dbo_Customers\"\n[pipeline]\ntopic_partitions = 3\ntopic_min_age_ms = 60000\n"
+    let cfg = from_toml_text(text)?
+    assert cfg.source_error_policy == "quarantine_table"
+    assert source_error_policy(cfg) is .QuarantineTable
+    assert source_error_policy_name(.QuarantineTable) == "quarantine_table"
+    assert cfg.source_metadata_refresh_cycles == 7
+    let tables = configured_source_tables(cfg)
+    assert tables.len() == 2
+    assert tables[0].table == "dbo.Orders" && tables[0].capture_instance == "dbo_Orders"
+    assert tables[1].table == "dbo.Customers" && tables[1].capture_instance == "dbo_Customers"
+    assert is_multi_table_sql(cfg)
+    let descs = sql_table_descriptors(cfg)
+    assert descs.len() == 2 && descs[1].capture_instance == "dbo_Customers"
+    let entries = configured_checkpoint_entries(cfg, "siscred")
+    assert entries.len() == 2
+    assert entries[0].1 == "cdc:v1:checkpoint:siscred:dbo.Orders"
+    assert entries[1].1 == "cdc:v1:checkpoint:siscred:dbo.Customers"
+    assert checkpoint_key_for_cfg(cfg, "siscred", "dbo.Orders") == "cdc:v1:checkpoint:siscred:dbo.Orders"
+    let topics = topic_settings_of(cfg)
+    assert topics.partitions == 3 && topics.min_age_ms == 60_000
+}
+
+test "config parses MongoDB database watch allow-list from table and collection keys" {
+    let text = "[source]\nid = \"mongo-it\"\nkind = \"mongodb\"\nmongo_database = \"app\"\nerror_policy = \"fail_fast\"\n[[source.tables]]\ntable = \"orders\"\n[[source.tables]]\ncollection = \"customers\"\n"
+    let cfg = from_toml_text(text)?
+    let tables = configured_source_tables(cfg)
+    assert tables.len() == 2
+    assert tables[0].table == "orders" && tables[1].table == "customers"
+    let cols = mongo_collections(cfg)
+    assert cols.len() == 2 && cols[0] == "orders" && cols[1] == "customers"
+    assert mongo_watch_database(cfg)
+    let m = mongo_source_config(cfg)
+    assert m.watch_database && m.collections.len() == 2 && m.database == "app"
+    assert !is_multi_table_sql(cfg)
+    assert configured_checkpoint_entries(cfg, "mongo-it")[0].1 == "cdc:v1:checkpoint:mongo-it"
+}
+
+test "config supports MongoDB watch all collections and rejects invalid scale fields" {
+    let all_cfg = from_toml_text("[source]\nid = \"mongo-it\"\nkind = \"mongodb\"\nmongo_watch_database = true\n")?
+    assert mongo_watch_database(all_cfg)
+    assert mongo_collections(all_cfg).len() == 0
+    let m = mongo_source_config(all_cfg)
+    assert m.watch_database && m.collections.len() == 0
+
+    let bad_policy: Result<EngineConfig, config.Error> = try from_toml_text("[source]\nerror_policy = \"ignore\"\n")
+    assert bad_policy is .Err(_)
+    let bad_partitions: Result<EngineConfig, config.Error> = try from_toml_text("[pipeline]\ntopic_partitions = 70000\n")
+    assert bad_partitions is .Err(_)
+    let missing_capture: Result<EngineConfig, config.Error> = try from_toml_text("[source]\nkind = \"sqlserver\"\n[[source.tables]]\ntable = \"dbo.Orders\"\n")
+    assert missing_capture is .Err(_)
+    let duplicate: Result<EngineConfig, config.Error> = try from_toml_text("[source]\nkind = \"sqlserver\"\n[[source.tables]]\ntable = \"dbo.Orders\"\ncapture_instance = \"a\"\n[[source.tables]]\ntable = \"dbo.orders\"\ncapture_instance = \"b\"\n")
+    assert duplicate is .Err(_)
+    let conflict: Result<EngineConfig, config.Error> = try from_toml_text("[source]\nkind = \"mongodb\"\n[[source.tables]]\ntable = \"a\"\ncollection = \"b\"\n")
+    assert conflict is .Err(_)
+}
+
+test "config keeps legacy single-table checkpoint and source defaults" {
+    let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n")?
+    assert configured_source_tables(cfg).len() == 0
+    assert !is_multi_table_sql(cfg)
+    assert checkpoint_key_for_cfg(cfg, "siscred", "dbo.Orders") == "cdc:v1:checkpoint:siscred"
+    assert topic_settings_of(cfg).partitions == 0 && topic_settings_of(cfg).min_age_ms == 0
+    assert source_error_policy(cfg) is .FailFast
+    assert arteria.cdc.checkpoint_key_for("siscred", "dbo.Orders", true) == "cdc:v1:checkpoint:siscred"
+    assert arteria.cdc.checkpoint_key_for("siscred", "dbo.Orders", false) == "cdc:v1:checkpoint:siscred:dbo.Orders"
+    assert arteria.cdc.table_checkpoint_key("siscred", "dbo.Orders") == "cdc:v1:checkpoint:siscred:dbo.Orders"
+}
+
+test "config rejects zero batch limits and exposes batch env keys" {
+    let bad_events: Result<EngineConfig, config.Error> = try from_toml_text("[pipeline]\nmax_events = 0\n")
+    assert bad_events is .Err(_)
+    let bad_bytes: Result<EngineConfig, config.Error> = try from_toml_text("[pipeline]\nmax_bytes = 0\n")
+    assert bad_bytes is .Err(_)
+    assert ENV_KEYS.len() == 25
+    let ok_cfg = from_toml_text("[pipeline]\nmax_events = 512\nmax_bytes = 8192\n")?
+    assert ok_cfg.max_events == 512 && ok_cfg.max_bytes == 8192
+}

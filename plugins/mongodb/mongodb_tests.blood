@@ -1,6 +1,13 @@
 /// Pure tests for MongoDB EJSON decoding, keys, change normalization, watch options and errors.
 namespace arteria.cdc.mongodb
 
+@derive(std.Json)
+priv struct LegacySnapshotCursor {
+    pub after_id_json: Option<str> = .None
+    pub at_cluster_time_sec: Option<u64> = .None
+    pub at_cluster_time_inc: u32 = 0
+}
+
 priv fn cfg() -> MongoConfig {
     MongoConfig {
         source_id: "mongo-main",
@@ -20,6 +27,66 @@ test "config validation checks required fields and watch options" {
     assert r2 is .Err(.Unsupported(_))
     let bad_dollar = MongoConfig { source_id: "x", uri: "mongodb://x", database: "a", collection: "c$$d" }
     let r3: Result<(), arteria.cdc.SourceError> = try validate_config(bad_dollar)
+    assert r3 is .Err(.Unsupported(_))
+    let missing_coll = MongoConfig { source_id: "x", uri: "mongodb://x", database: "a", collection: "" }
+    let r4: Result<(), arteria.cdc.SourceError> = try validate_config(missing_coll)
+    assert r4 is .Err(.Unsupported(_))
+}
+
+test "database watch config validation allows empty collection and validates filter list" {
+    let db_only = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred",
+        collection: "",
+        watch_database: true,
+    }
+    validate_config(db_only)?
+    let ignored_coll = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred",
+        collection: "orders",
+        watch_database: true,
+    }
+    validate_config(ignored_coll)?
+    let filtered = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred",
+        collection: "",
+        watch_database: true,
+        collections: ["orders", "customers"],
+    }
+    validate_config(filtered)?
+    let bad_filter = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred",
+        collection: "",
+        watch_database: true,
+        collections: ["orders", "bad$$coll"],
+    }
+    let r: Result<(), arteria.cdc.SourceError> = try validate_config(bad_filter)
+    assert r is .Err(.Unsupported(_))
+    let empty_filter = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred",
+        collection: "",
+        watch_database: true,
+        collections: ["orders", ""],
+    }
+    let r2: Result<(), arteria.cdc.SourceError> = try validate_config(empty_filter)
+    assert r2 is .Err(.Unsupported(_))
+    let bad_db = MongoConfig {
+        source_id: "x",
+        uri: "mongodb://x",
+        database: "siscred$$x",
+        collection: "",
+        watch_database: true,
+    }
+    let r3: Result<(), arteria.cdc.SourceError> = try validate_config(bad_db)
     assert r3 is .Err(.Unsupported(_))
 }
 
@@ -143,6 +210,49 @@ test "lifecycle operations map to lifecycle or stop outcomes" {
     assert bad_json is .Err(.Protocol(_))
 }
 
+test "benign DDL and index operations normalize to Skip with position" {
+    let ops: Vec<str> = [
+        "modify",
+        "create",
+        "createIndexes",
+        "dropIndexes",
+        "dropIndex",
+        "dropDatabase",
+        "shardCollection",
+        "refineCollectionShardKey",
+        "reshardCollection",
+        "renameCollection",
+    ]
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i].clone()
+        let ns = if op == "dropDatabase" { "{\"db\":\"siscred\"}" } else { "{\"db\":\"siscred\",\"coll\":\"orders\"}" }
+        let event_json = "{\"_id\":{\"_data\":\"t-${op}\"},\"operationType\":\"${op}\",\"clusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":1}},\"ns\":${ns}}"
+        let change = parse_relaxed_event(event_json)?
+        assert change.operation_type == op
+        if op == "dropDatabase" { assert change.db == "siscred" && change.collection.len() == 0 }
+        let outcome = normalize_change(cfg(), change)?
+        match outcome {
+            .Skip { resume_token, operation_time_ms } => {
+                assert resume_token == "{\"_data\":\"t-${op}\"}"
+                assert operation_time_ms == 1_700_000_000_000
+            },
+            _ => assert false,
+        }
+        i += 1
+    }
+    assert is_skippable_operation("createIndexes")
+    assert !is_skippable_operation("insert")
+    // Unknown operations still fail closed; missing namespace is a protocol error.
+    let unknown = r#"{"_id":{"_data":"t-unknown"},"operationType":"someNewDataOp","ns":{"db":"siscred","coll":"orders"}}"#
+    let unknown_out: Result<MongoOutcome, arteria.cdc.SourceError> = try normalize_change(cfg(), parse_relaxed_event(unknown)?)
+    assert unknown_out is .Err(.Unsupported(_))
+    let unknown_no_ns: Result<MongoChange, arteria.cdc.SourceError> = try parse_relaxed_event(r#"{"_id":{"_data":"t-x"},"operationType":"someNewDataOp"}"#)
+    assert unknown_no_ns is .Err(.Protocol(_))
+    let drop_db_no_db: Result<MongoChange, arteria.cdc.SourceError> = try parse_relaxed_event(r#"{"_id":{"_data":"t-x"},"operationType":"dropDatabase","ns":{}}"#)
+    assert drop_db_no_db is .Err(.Protocol(_))
+}
+
 test "watch options and snapshot find commands include resume and cluster time" {
     let opts = watch_options_json(cfg(), .Some(r#"{"_data":"tok"}"#), .None, .None)?
     assert opts.contains("\"fullDocument\":\"updateLookup\"")
@@ -164,9 +274,13 @@ test "watch options and snapshot find commands include resume and cluster time" 
     assert cmd.contains("\"find\":\"orders\"")
     assert cmd.contains("\"filter\":{\"$$expr\":{\"$$gt\":[\"$$_id\",{\"$$oid\":\"507f1f77bcf86cd799439011\"}]}}")
     assert cmd.contains("\"readConcern\":{\"level\":\"snapshot\",\"atClusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":0}}}")
+    assert cmd.contains("\"batchSize\":100")
+    assert cmd.contains("\"singleBatch\":true")
     let no_cursor = snapshot_find_command("siscred", "orders", .None, 10, .None)?
     assert no_cursor.contains("\"filter\":{}")
     assert no_cursor.contains("\"readConcern\":{\"level\":\"majority\"}")
+    assert no_cursor.contains("\"batchSize\":10")
+    assert no_cursor.contains("\"singleBatch\":true")
     let bad_cmd: Result<str, arteria.cdc.SourceError> = try snapshot_find_command("siscred", "orders", .Some("[bad"), 10, .None)
     assert bad_cmd is .Err(.Protocol(_))
 }
@@ -176,10 +290,157 @@ test "find batch and operation time extraction parse command replies" {
     let docs = parse_find_batch(reply)?
     assert docs.len() == 2
     assert docs[0].contains("\"a\":1")
+    assert parse_find_cursor_id(reply)? == 0
     assert extract_operation_time_sec(reply) == 1_700_000_123
     assert extract_operation_time_sec(r#"{"ok":1.0}"#) == 0
     let bad: Result<Vec<str>, arteria.cdc.SourceError> = try parse_find_batch("{bad")
     assert bad is .Err(.Protocol(_))
+}
+
+test "find cursor id parses canonical EJSON and snapshot completion fails closed" {
+    let open_plain = r#"{"cursor":{"firstBatch":[],"id":42},"ok":1}"#
+    assert parse_find_cursor_id(open_plain)? == 42
+    let open_canonical = r#"{"cursor":{"firstBatch":[],"id":{"$numberLong":"9876543210"}},"ok":1}"#
+    assert parse_find_cursor_id(open_canonical)? == 9_876_543_210
+    let open_int32 = r#"{"cursor":{"firstBatch":[],"id":{"$numberInt":"7"}},"ok":1}"#
+    assert parse_find_cursor_id(open_int32)? == 7
+    let closed = r#"{"cursor":{"firstBatch":[],"id":{"$numberLong":"0"}},"ok":1}"#
+    assert parse_find_cursor_id(closed)? == 0
+    let missing: Result<i64, arteria.cdc.SourceError> = try parse_find_cursor_id(r#"{"cursor":{"firstBatch":[]},"ok":1}"#)
+    assert missing is .Err(.Protocol(_))
+    let malformed: Result<i64, arteria.cdc.SourceError> = try parse_find_cursor_id(r#"{"cursor":{"firstBatch":[],"id":"x"},"ok":1}"#)
+    assert malformed is .Err(.Protocol(_))
+    let bad_json: Result<i64, arteria.cdc.SourceError> = try parse_find_cursor_id("{bad")
+    assert bad_json is .Err(.Protocol(_))
+
+    // A 101-row reply with limit 256 used to be mistaken for the end of the scan.
+    assert snapshot_page_done(101, 256, 0)
+    assert !snapshot_page_done(101, 256, 42)
+    assert !snapshot_page_done(256, 256, 0)
+    assert !snapshot_page_done(0, 256, 42)
+    assert snapshot_page_done(0, 256, 0)
+    assert kill_cursors_command("orders", 42) == "{\"killCursors\":\"orders\",\"cursors\":[42]}"
+}
+
+test "watch position matching detects uncommitted retry mismatch" {
+    let pos_a = arteria.cdc.Position.MongoDb { resume_token: r#"{"_data":"1"}"#, operation_time_ms: 100, operation_time_inc: 1 }
+    let pos_b = arteria.cdc.Position.MongoDb { resume_token: r#"{"_data":"2"}"#, operation_time_ms: 200, operation_time_inc: 2 }
+    assert watch_position_matches(.Some(pos_a.clone()), pos_a)
+    assert !watch_position_matches(.Some(pos_a.clone()), pos_b)
+    assert !watch_position_matches(.None, pos_a)
+    let time_only = arteria.cdc.Position.MongoDb { resume_token: "", operation_time_ms: 100, operation_time_inc: 1 }
+    let time_only_later = arteria.cdc.Position.MongoDb { resume_token: "", operation_time_ms: 200, operation_time_inc: 1 }
+    assert watch_position_matches(.Some(time_only.clone()), time_only)
+    assert !watch_position_matches(.Some(time_only), time_only_later)
+}
+
+test "database watch pipeline filters collections and escapes JSON safely" {
+    let none: Vec<str> = []
+    assert database_watch_pipeline_json(none.view_of())? == "[]"
+    let cols: Vec<str> = ["orders", "customers"]
+    assert database_watch_pipeline_json(cols.view_of())? == "[{\"$$match\":{\"ns.coll\":{\"$$in\":[\"orders\",\"customers\"]}}}]"
+    let tricky: Vec<str> = ["a\"b\\c\n\t"]
+    let escaped = database_watch_pipeline_json(tricky.view_of())?
+    assert escaped.contains("[{\"$$match\":{\"ns.coll\":{\"$$in\":[")
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(escaped)
+    assert parsed is .Ok(_)
+    let bad: Vec<str> = ["ok", "bad$$name"]
+    let r: Result<str, arteria.cdc.SourceError> = try database_watch_pipeline_json(bad.view_of())
+    assert r is .Err(.Unsupported(_))
+    let empty: Vec<str> = [""]
+    let r2: Result<str, arteria.cdc.SourceError> = try database_watch_pipeline_json(empty.view_of())
+    assert r2 is .Err(.Unsupported(_))
+}
+
+test "adaptive watch cadence uses 50ms only while active and poll_wait_ms when idle" {
+    assert watch_await_ms(1_000) == 50
+    assert watch_await_ms(25) == 25
+    assert watch_await_ms(0) == 0
+    assert watch_idle_await_ms(1_000) == 1_000
+    assert watch_idle_await_ms(500) == 500
+    assert watch_idle_await_ms(0) == 0
+    assert watch_await_for_cadence(WatchCadence.Active, 1_000) == 50
+    assert watch_await_for_cadence(WatchCadence.Idle, 1_000) == 1_000
+    assert watch_await_for_cadence(WatchCadence.Active, 20) == 20
+    assert watch_await_for_cadence(WatchCadence.Idle, 0) == 0
+    assert watch_cadence_after_poll(true) == WatchCadence.Active
+    assert watch_cadence_after_poll(false) == WatchCadence.Idle
+    let idle_opts = watch_options_json(cfg(), .None, .None, .None, watch_await_for_cadence(WatchCadence.Idle, 1_000))?
+    assert idle_opts.contains("\"maxAwaitTimeMS\":1000")
+    let active_opts = watch_options_json(cfg(), .None, .None, .None, watch_await_for_cadence(WatchCadence.Active, 1_000))?
+    assert active_opts.contains("\"maxAwaitTimeMS\":50")
+}
+
+test "database watch normalizes events across collections and skips DB DDL" {
+    let db_cfg = MongoConfig {
+        source_id: "mongo-main",
+        uri: "mongodb://localhost:27017/?replicaSet=rs0",
+        database: "siscred",
+        collection: "",
+        watch_database: true,
+        collections: ["orders", "customers"],
+    }
+    validate_config(db_cfg)?
+    let order_event = r#"{
+        "_id": {"_data": "db-token-1"},
+        "operationType": "insert",
+        "clusterTime": {"$timestamp": {"t": 1700000100, "i": 1}},
+        "ns": {"db": "siscred", "coll": "orders"},
+        "documentKey": {"_id": {"$oid": "507f1f77bcf86cd799439011"}},
+        "fullDocument": {"_id": {"$oid": "507f1f77bcf86cd799439011"}, "status": "open"}
+    }"#
+    let order_out = normalize_change(db_cfg, parse_relaxed_event(order_event)?)?
+    match order_out {
+        .Record(rec) => {
+            assert rec.table == "orders"
+            assert rec.key == "siscred.orders|_id=oid:507f1f77bcf86cd799439011"
+        },
+        _ => assert false,
+    }
+    let customer_event = r#"{
+        "_id": {"_data": "db-token-2"},
+        "operationType": "update",
+        "clusterTime": {"$timestamp": {"t": 1700000101, "i": 2}},
+        "ns": {"db": "siscred", "coll": "customers"},
+        "documentKey": {"_id": "cust-7"},
+        "fullDocument": {"_id": "cust-7", "name": "Ada"}
+    }"#
+    let customer_out = normalize_change(db_cfg, parse_relaxed_event(customer_event)?)?
+    match customer_out {
+        .Record(rec) => {
+            assert rec.table == "customers"
+            assert rec.key == "siscred.customers|_id=s:cust-7"
+            assert rec.position == arteria.cdc.Position.MongoDb { resume_token: r#"{"_data":"db-token-2"}"#, operation_time_ms: 1_700_000_101_000 }
+        },
+        _ => assert false,
+    }
+    let drop_db = r#"{
+        "_id": {"_data": "db-token-3"},
+        "operationType": "dropDatabase",
+        "clusterTime": {"$timestamp": {"t": 1700000102, "i": 1}},
+        "ns": {"db": "siscred"}
+    }"#
+    let drop_change = parse_relaxed_event(drop_db)?
+    assert drop_change.db == "siscred" && drop_change.collection.len() == 0
+    let drop_out = normalize_change(db_cfg, drop_change)?
+    match drop_out {
+        .Skip { resume_token, operation_time_ms } => {
+            assert resume_token == "{\"_data\":\"db-token-3\"}"
+            assert operation_time_ms == 1_700_000_102_000
+        },
+        _ => assert false,
+    }
+    let invalidate = r#"{"_id":{"_data":"db-token-4"},"operationType":"invalidate","clusterTime":{"$timestamp":{"t":1700000103,"i":1}}}"#
+    let stop = normalize_change(db_cfg, parse_relaxed_event(invalidate)?)?
+    assert stop is .Stop { .. }
+    let col_drop = r#"{"_id":{"_data":"db-token-5"},"operationType":"drop","ns":{"db":"siscred","coll":"customers"}}"#
+    let lifecycle = normalize_change(db_cfg, parse_relaxed_event(col_drop)?)?
+    match lifecycle {
+        .Lifecycle { kind, db, collection, .. } => {
+            assert kind == "drop" && db == "siscred" && collection == "customers"
+        },
+        _ => assert false,
+    }
 }
 
 test "MongoDB errors map history loss and oversized BSON" {
@@ -200,5 +461,67 @@ test "snapshot cursor encodes op time and after id" {
     let json = std.json.encode(c)
     let back: SnapshotCursor = std.json.decode<SnapshotCursor>(json)?
     assert back == c
+    assert !back.majority_fallback
     assert mongo_schema().len() == 2
 }
+
+test "snapshot too old detection and majority fallback cursor round-trip" {
+    let e = parse_mongo_error("246: SnapshotTooOld")
+    assert e == MongoError.Code { code: 246, message: "SnapshotTooOld" }
+    assert is_snapshot_too_old(e)
+    assert !is_snapshot_too_old(parse_mongo_error("286: ChangeStreamHistoryLost"))
+    assert parse_mongo_error("plain") == MongoError.Io("plain")
+    assert parse_error_text("246: SnapshotTooOld") is .Io(_)
+    assert parse_error_text("286: ChangeStreamHistoryLost") == .RetentionGap { expected: "resumeToken", available: "ChangeStreamHistoryLost" }
+
+    let snapshot_cmd = snapshot_find_command("siscred", "orders", .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#), 100, .Some(1700000000), 3)?
+    assert snapshot_cmd.contains("\"readConcern\":{\"level\":\"snapshot\",\"atClusterTime\":{\"$$timestamp\":{\"t\":1700000000,\"i\":3}}}")
+    let fallback_cmd = snapshot_find_command("siscred", "orders", .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#), 100, .None, 3)?
+    assert fallback_cmd.contains("\"readConcern\":{\"level\":\"majority\"}")
+    assert !fallback_cmd.contains("atClusterTime")
+    assert fallback_cmd.contains("\"filter\":{\"$$expr\":{\"$$gt\":[\"$$_id\",{\"$$oid\":\"507f1f77bcf86cd799439011\"}]}}")
+    assert fallback_cmd.contains("\"singleBatch\":true")
+
+    let fb = SnapshotCursor {
+        after_id_json: .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#),
+        at_cluster_time_sec: .Some(1700000000),
+        at_cluster_time_inc: 3,
+        majority_fallback: true,
+    }
+    let encoded = std.json.encode(fb)
+    let back: SnapshotCursor = std.json.decode<SnapshotCursor>(encoded)?
+    assert back == fb
+    assert back.majority_fallback
+    assert back.at_cluster_time_sec == .Some(1700000000)
+
+    // Old cursors without the flag decode with majority_fallback = false.
+    let legacy = std.json.encode(LegacySnapshotCursor {
+        after_id_json: .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#),
+        at_cluster_time_sec: .Some(1700000000),
+        at_cluster_time_inc: 2,
+    })
+    let old_back: SnapshotCursor = std.json.decode<SnapshotCursor>(legacy)?
+    assert old_back == SnapshotCursor {
+        after_id_json: .Some(r#"{"$oid":"507f1f77bcf86cd799439011"}"#),
+        at_cluster_time_sec: .Some(1700000000),
+        at_cluster_time_inc: 2,
+        majority_fallback: false,
+    }
+}
+
+test "mongo poll await is fixed and bounded while batchSize opt-in stays backward compatible" {
+    assert watch_poll_await_ms(1_000) == 100
+    assert watch_poll_await_ms(25) == 25
+    assert watch_poll_await_ms(0) == 0
+
+    // Existing 5/6-arg calls omit batchSize and remain unchanged.
+    let default_opts = watch_options_json(cfg(), .None, .None, .None, watch_poll_await_ms(1_000))?
+    assert default_opts.contains("\"maxAwaitTimeMS\":100")
+    assert !default_opts.contains("batchSize")
+
+    let sized_opts = watch_options_json(cfg(), .None, .None, .None, watch_poll_await_ms(1_000), 0, 2048)?
+    assert sized_opts.contains("\"batchSize\":2048")
+    let clamped = watch_options_json(cfg(), .None, .None, .None, 0, 0, 5_000_000_000)?
+    assert clamped.contains("\"batchSize\":2147483647")
+}
+

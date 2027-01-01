@@ -5,7 +5,7 @@ namespace arteria.cdc.main
 pub const DEFAULT_CONFIG_PATH: str = "arteria-cdc.toml"
 
 /// Environment variable names loaded as the highest-precedence config layer.
-pub const ENV_KEYS: [str; 20] = [
+pub const ENV_KEYS: [str; 25] = [
     "ARTERIA_CDC_SOURCE_ID",
     "ARTERIA_CDC_SOURCE_KIND",
     "ARTERIA_CDC_SOURCE_URL",
@@ -26,6 +26,11 @@ pub const ENV_KEYS: [str; 20] = [
     "ARTERIA_CDC_LEASE_TTL_MS",
     "ARTERIA_CDC_INLINE_MAX_BYTES",
     "ARTERIA_CDC_CHUNK_SIZE",
+    "ARTERIA_CDC_MAX_EVENTS",
+    "ARTERIA_CDC_MAX_BYTES",
+    "ARTERIA_CDC_POLL_WAIT_MS",
+    "ARTERIA_CDC_LOG_FORMAT",
+    "ARTERIA_CDC_LOG_LEVEL",
 ]
 
 /// Why the engine config could not be loaded.
@@ -57,6 +62,19 @@ pub struct EngineConfig {
     pub source_mongo_collection: str = "orders"
     @config.Config(key: "source.mongo_full_document")
     pub source_mongo_full_document: str = "updateLookup"
+    /// `fail_fast` (default) or `quarantine_table` for per-table source faults.
+    @config.Config(key: "source.error_policy")
+    pub source_error_policy: str = "fail_fast"
+    /// Watch the whole MongoDB database with one cursor/resume token (all collections when
+    /// `[[source.tables]]` is empty).
+    @config.Config(key: "source.mongo_watch_database")
+    pub source_mongo_watch_database: bool = false
+    /// Batched SQL Server capture-instance/retention metadata refresh cadence in poll cycles.
+    @config.Config(key: "source.metadata_refresh_cycles")
+    pub source_metadata_refresh_cycles: u64 = 100
+    /// Internal normalized `[[source.tables]]` JSON populated by config decoding.
+    @config.Config(key: "source.tables_json")
+    pub source_tables_json: str = ""
     @config.Config(key: "arteria.nodes", env: "ARTERIA_CDC_ARTERIA_NODES")
     pub arteria_nodes: str = "127.0.0.1:5680"
     @config.Config(key: "arteria.token", env: "ARTERIA_CDC_ARTERIA_TOKEN")
@@ -87,12 +105,18 @@ pub struct EngineConfig {
     pub chunk_size: u64 = 262_144
     @config.Config(key: "state.dir", env: "ARTERIA_CDC_STATE_DIR")
     pub state_dir: str = "state"
-    @config.Config(key: "pipeline.max_events")
+    @config.Config(key: "pipeline.max_events", env: "ARTERIA_CDC_MAX_EVENTS")
     pub max_events: u64 = 256
-    @config.Config(key: "pipeline.max_bytes")
+    @config.Config(key: "pipeline.max_bytes", env: "ARTERIA_CDC_MAX_BYTES")
     pub max_bytes: u64 = 4_194_304
-    @config.Config(key: "pipeline.poll_wait_ms")
+    @config.Config(key: "pipeline.poll_wait_ms", env: "ARTERIA_CDC_POLL_WAIT_MS")
     pub poll_wait_ms: u64 = 1_000
+    /// Topic partition count for declared CDC topics (`0` = broker default).
+    @config.Config(key: "pipeline.topic_partitions")
+    pub topic_partitions: u64 = 0
+    /// Topic replay retention floor in ms (`0` = broker default).
+    @config.Config(key: "pipeline.topic_min_age_ms")
+    pub topic_min_age_ms: u64 = 0
     @config.Config(key: "pipeline.lease_ttl_ms", env: "ARTERIA_CDC_LEASE_TTL_MS")
     pub lease_ttl_ms: u64 = 30_000
     @config.Config(key: "backup.interval_ms")
@@ -102,12 +126,207 @@ pub struct EngineConfig {
     /// Optional Prometheus `/metrics` listener (`host:port`); empty disables the server.
     @config.Config(key: "metrics.listen", env: "ARTERIA_CDC_METRICS_LISTEN")
     pub metrics_listen: str = ""
+    /// Structured log output format: `logfmt` (default) or `json` (OTel-shaped).
+    @config.Config(key: "log.format", env: "ARTERIA_CDC_LOG_FORMAT")
+    pub log_format: str = "logfmt"
+    /// Minimum level written/exported: `debug`, `info`, `warn` or `error`.
+    @config.Config(key: "log.level", env: "ARTERIA_CDC_LOG_LEVEL")
+    pub log_level: str = "info"
+    @config.Config(key: "log.service_name")
+    pub log_service_name: str = "arteria-cdc"
+    @config.Config(key: "log.environment")
+    pub log_environment: str = ""
+    /// OTLP/HTTP JSON log endpoint (`http://HOST[:PORT]`); empty disables export.
+    @config.Config(key: "log.otlp_endpoint")
+    pub log_otlp_endpoint: str = ""
+    @config.Config(key: "log.otlp_protocol")
+    pub log_otlp_protocol: str = "http/json"
+    @config.Config(key: "log.otlp_timeout_ms")
+    pub log_otlp_timeout_ms: u64 = 5_000
+    @config.Config(key: "log.otlp_batch")
+    pub log_otlp_batch: u64 = 256
+    @config.Config(key: "log.otlp_flush_ms")
+    pub log_otlp_flush_ms: u64 = 1_000
+    @config.Config(key: "log.otlp_queue")
+    pub log_otlp_queue: u64 = 2_048
+    @config.Config(key: "log.otlp_shutdown_ms")
+    pub log_otlp_shutdown_ms: u64 = 2_000
+}
+
+/// One configured table/collection entry from `[[source.tables]]`.
+@derive(Eq, Show, std.Json)
+pub struct SourceTableConfig {
+    pub table: str
+    pub capture_instance: str = ""
+}
+
+/// Per-table error isolation policy.
+@derive(Copy, Eq, Show)
+pub enum SourceErrorPolicy {
+    FailFast
+    QuarantineTable
+}
+
+/// Topic declaration limits applied by the runtime.
+@derive(Copy, Eq, Show)
+pub struct TopicSettings {
+    pub partitions: u16 = 0
+    pub min_age_ms: u64 = 0
+}
+
+pub fn parse_source_error_policy(raw: str) -> Option<SourceErrorPolicy> {
+    let v = raw.trim()
+    if v == "fail_fast" { .Some(.FailFast) }
+    else if v == "quarantine_table" { .Some(.QuarantineTable) }
+    else { .None }
+}
+
+pub fn source_error_policy(cfg: EngineConfig) -> SourceErrorPolicy {
+    parse_source_error_policy(cfg.source_error_policy) ?? .FailFast
+}
+
+pub fn source_error_policy_name(p: SourceErrorPolicy) -> str {
+    match p {
+        .FailFast => "fail_fast",
+        .QuarantineTable => "quarantine_table",
+    }
+}
+
+pub fn topic_settings_of(cfg: EngineConfig) -> TopicSettings {
+    TopicSettings {
+        partitions: cfg.topic_partitions.to_u16(),
+        min_age_ms: cfg.topic_min_age_ms,
+    }
+}
+
+/// Returns the normalized `[[source.tables]]` entries (empty for legacy single-table config).
+pub fn configured_source_tables(cfg: EngineConfig) -> Vec<SourceTableConfig> {
+    if cfg.source_tables_json.len() == 0 { return [] }
+    let decoded: Result<Vec<SourceTableConfig>, std.json.Bad> = try std.json.decode<Vec<SourceTableConfig>>(cfg.source_tables_json)
+    match decoded {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn config_issue(key: str, msg: str) -> config.Error {
+    let err: config.Error = config.Error.new()
+    err.push(config.Issue {
+        key: key.clone(),
+        kind: config.IssueKind.InvalidValue,
+        message: msg.clone(),
+        origin: .None,
+        secret: false,
+    })
+    err
+}
+
+priv fn invalid_log_config(msg: str) -> config.Error {
+    config_issue("log", msg)
+}
+
+priv fn validate_config_log(cfg: EngineConfig) -> () fails { config.Error } {
+    match log_config_of(cfg) {
+        .Ok(_) => (),
+        .Err(msg) => fail invalid_log_config(msg),
+    }
+}
+
+priv fn parse_source_tables(snap: config.Snapshot, kind: str) -> Vec<SourceTableConfig> fails { config.Error } {
+    let out = Vec.new<SourceTableConfig>()
+    let i: u64 = 0
+    loop {
+        let key_table = "source.tables.${i}.table"
+        let key_collection = "source.tables.${i}.collection"
+        let key_capture = "source.tables.${i}.capture_instance"
+        let has_table = snap.contains(key_table)
+        let has_collection = snap.contains(key_collection)
+        let has_capture = snap.contains(key_capture)
+        if !has_table && !has_collection && !has_capture { break }
+        let table_raw: str = match snap.get_str(key_table) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        let collection_raw: str = match snap.get_str(key_collection) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        let capture: str = match snap.get_str(key_capture) {
+            .Some(v) => v.to_owned(),
+            .None => "",
+        }
+        if table_raw.len() > 0 && collection_raw.len() > 0 && table_raw != collection_raw {
+            fail config_issue("source.tables", "table and collection disagree for source.tables entry ${i}")
+        }
+        let name = if table_raw.len() > 0 { table_raw } else { collection_raw }
+        if kind == "mongodb" {
+            if name.len() == 0 {
+                fail config_issue("source.tables", "MongoDB source.tables entry ${i} requires table or collection")
+            }
+        } else {
+            if name.len() == 0 || capture.len() == 0 {
+                fail config_issue("source.tables", "SQL Server source.tables entry ${i} requires table and capture_instance")
+            }
+        }
+        out.push(SourceTableConfig { table: name, capture_instance: capture })
+        i += 1
+    }
+    out
+}
+
+priv fn validate_source_tables(cfg: EngineConfig, tables: Vec<SourceTableConfig>) fails { config.Error } {
+    let kind = cfg.source_kind.trim()
+    for i in 0..tables.len() {
+        let t = tables[i]
+        if t.table.len() == 0 {
+            fail config_issue("source.tables", "source.tables entry ${i} has an empty table name")
+        }
+        if kind == "sqlserver" && t.capture_instance.len() == 0 {
+            fail config_issue("source.tables", "SQL Server source.tables entry ${i} has an empty capture_instance")
+        }
+        for j in 0..i {
+            let prev = tables[j]
+            if std.text.eq_ignore_ascii_case(prev.table, t.table) {
+                fail config_issue("source.tables", "duplicate table '${t.table}' in source.tables")
+            }
+            if kind == "sqlserver" && std.text.eq_ignore_ascii_case(prev.capture_instance, t.capture_instance) {
+                fail config_issue("source.tables", "duplicate capture_instance '${t.capture_instance}' in source.tables")
+            }
+        }
+    }
+}
+
+priv fn validate_engine_config(cfg: EngineConfig, tables: Vec<SourceTableConfig>) fails { config.Error } {
+    validate_config_log(cfg)?
+    match parse_source_error_policy(cfg.source_error_policy) {
+        .Some(_) => (),
+        .None => fail config_issue("source.error_policy", "source.error_policy must be fail_fast or quarantine_table"),
+    }
+    if cfg.topic_partitions > 65535 {
+        fail config_issue("pipeline.topic_partitions", "pipeline.topic_partitions must be within 0..65535")
+    }
+    if cfg.max_events == 0 {
+        fail config_issue("pipeline.max_events", "pipeline.max_events must be > 0")
+    }
+    if cfg.max_bytes == 0 {
+        fail config_issue("pipeline.max_bytes", "pipeline.max_bytes must be > 0")
+    }
+    validate_source_tables(cfg, tables)?
+}
+
+priv fn decode_engine_config(snap: config.Snapshot) -> EngineConfig fails { config.Error } {
+    let cfg: EngineConfig = snap.decode<EngineConfig>()?
+    let tables = parse_source_tables(snap, cfg.source_kind.trim())?
+    validate_engine_config(cfg, tables)?
+    cfg.source_tables_json = std.json.encode(tables)
+    cfg
 }
 
 /// Parses inline TOML text (without environment overlays); used by tests and `check`.
 priv fn from_toml_text(text: str) -> EngineConfig fails { config.Error } {
     let loader: config.Loader = config.Loader.new().with_toml_str(text, "arteria-cdc.toml")
-    loader.decode<EngineConfig>()?
+    let snap = loader.finish()?
+    decode_engine_config(snap)?
 }
 
 /// Reads `path`, overlays `ARTERIA_CDC_*` environment variables, and decodes the config.
@@ -119,7 +338,10 @@ pub fn load_config(path: str) -> EngineConfig needs { std.sys.Fs, std.sys.Env } 
     let loader: config.Loader = config.Loader.new()
         .with_toml_str(text, path)
         .with_env_keys(ENV_KEYS)
-    let cfg: EngineConfig = try { loader.decode<EngineConfig>()? } catch {
+    let snap: config.Snapshot = try { loader.finish()? } catch {
+        e => fail LoadError.Invalid(e),
+    }
+    let cfg: EngineConfig = try { decode_engine_config(snap)? } catch {
         e => fail LoadError.Invalid(e),
     }
     cfg

@@ -1,36 +1,53 @@
 /// Optional tiny HTTP blob server over `EmbeddedKv` (`arteria-cdc blobd`).
-/// Routes: `PUT /blob/<key>` (immutable put-if-absent), `GET /blob/<key>`,
-/// `DELETE /blob/<key>`. Keys are one path segment (the CDC key alphabet has no raw `/`).
+/// Routes: `PUT /blob/<key>` (immutable put-if-absent with default TTL), `GET /blob/<key>`,
+/// `DELETE /blob/<key>`, and `GET /health`. Keys are one path segment (the CDC key alphabet has
+/// no raw `/`).
 namespace arteria.cdc.kv
+
+/// Maximum accepted blob body (16 MiB). Larger payloads are rejected with HTTP 413 before
+/// copying the request body into the embedded KV store.
+pub const BLOB_MAX_BODY_BYTES: u64 = 16_777_216
 
 priv fn open_blob_store(dir: str) -> std.sync.Mutex<EmbeddedKv> needs { std.sys.Fs } fails { arteria.cdc.KvError } {
     let store = EmbeddedKv.open(dir)?
     std.sync.Mutex.new<EmbeddedKv>(store)
 }
 
-priv fn close_blob_store(move store: std.sync.Mutex<EmbeddedKv>) needs { std.sys.Fs } {
+priv fn close_blob_store(move store: std.sync.Mutex<EmbeddedKv>) needs { std.sys.Fs, std.sys.Clock } {
     let inner = store.into_inner()
+    match try inner.sweep_expired() {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match try inner.flush() {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
     EmbeddedKv.close_quiet(move inner)
 }
 
 /// HTTP app layer serving blob keys from an embedded KV directory.
-pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError } {
+pub layer BlobApp(move dir: str, default_ttl_ms: u64): http.App needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError } {
     // One open directory lock for the app lifetime; concurrent requests serialize on the mutex
     // instead of racing to open the same EmbeddedKv (which would fail with `Locked`/503).
     let store: std.sync.Mutex<EmbeddedKv> = open_blob_store(dir)?
     defer close_blob_store(move store)
+    let next_maintenance_ms: std.sync.Atomic<u64> = new_maintenance_deadline()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 3)?
         b.add(.Get, "/blob/{key}", 0)?
-        b.add(.Put, "/blob/{key}", 1)?
+        b.add(.Put, "/blob/{key}", 1, http.RoutePolicy { max_body: .Some(BLOB_MAX_BODY_BYTES) })?
         b.add(.Delete, "/blob/{key}", 2)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        maintain_store_if_due(store, next_maintenance_ms)
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        let route = req.route_id()
+        if route == 3 { return http.Response.text(200, "ok") }
         let .Some(key) = req.param(0) else { return http.Response.status(400) }
         if key.len() == 0 { return http.Response.status(400) }
-        let route = req.route_id()
         if route == 0 {
             let fetched: Result<Option<Vec<u8>>, arteria.cdc.KvError> = try {
                 store.with { mut s => s.get(key)? }
@@ -41,9 +58,11 @@ pub layer BlobApp(move dir: str): http.App needs { std.sys.Fs, std.sys.Clock } f
                 .Err(_) => http.Response.status(500),
             }
         } else if route == 1 {
-            let body = std.slice.to_vec(req.body_bytes())
+            let raw = req.body_bytes()
+            if raw.len() > BLOB_MAX_BODY_BYTES { return http.Response.status(413) }
+            let body = std.slice.to_vec(raw)
             let inserted: Result<bool, arteria.cdc.KvError> = try {
-                store.with { mut s => s.put_if_absent(key, body.view_of(), 0)? }
+                store.with { mut s => s.put_if_absent(key, body.view_of(), default_ttl_ms)? }
             }
             match inserted {
                 .Ok(true) => http.Response.status(201),

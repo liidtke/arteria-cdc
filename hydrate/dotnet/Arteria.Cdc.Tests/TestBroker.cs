@@ -20,6 +20,10 @@ public sealed class TestBroker : IAsyncDisposable
     public List<(ulong Tag, bool Dead, string Reason)> Nacked { get; } = new();
     public List<Message> Published { get; } = new();
     public TaskCompletionSource Connected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Optional hook awaited before replying, for exercising concurrent declarations.</summary>
+    public Func<Body, Task>? BeforeReply { get; set; }
+    /// <summary>Dispatch topic/subscription declarations concurrently so delayed replies overlap.</summary>
+    public bool DispatchDeclarationsConcurrently { get; set; }
 
     public TestBroker()
     {
@@ -75,7 +79,16 @@ public sealed class TestBroker : IAsyncDisposable
                     }
                     var frame = WireCodec.DecodeAt(bytes, 0, n.Value);
                     inbox.RemoveRange(0, n.Value);
-                    await DispatchAsync(stream, frame).ConfigureAwait(false);
+                    var dispatch = DispatchAsync(stream, frame);
+                    if (DispatchDeclarationsConcurrently
+                        && frame.Body is DeclareTopic or DeclareSubscription)
+                    {
+                        _ = Task.Run(() => dispatch);
+                    }
+                    else
+                    {
+                        await dispatch.ConfigureAwait(false);
+                    }
                 }
                 var got = await stream.ReadAsync(chunk, _stop.Token).ConfigureAwait(false);
                 if (got == 0)
@@ -101,6 +114,10 @@ public sealed class TestBroker : IAsyncDisposable
         lock (Received)
         {
             Received.Add(frame.Body);
+        }
+        if (BeforeReply is not null)
+        {
+            await BeforeReply(frame.Body).ConfigureAwait(false);
         }
         switch (frame.Body)
         {

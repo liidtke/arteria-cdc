@@ -3,6 +3,13 @@
 /// takes over; conditional writes use `If-None-Match: *` / `If-Match: <etag>`.
 namespace arteria.cdc.kv
 
+/// Maximum S3 request attempts (initial + retries) for transient status/transport errors.
+pub const S3_MAX_ATTEMPTS: u64 = 4
+/// Base retry backoff before jitter.
+pub const S3_RETRY_BASE_MS: u64 = 100
+/// Maximum retry backoff before jitter.
+pub const S3_RETRY_MAX_MS: u64 = 2_000
+
 /// S3 connection and bucket settings.
 pub struct S3Config {
     pub endpoint: str
@@ -135,7 +142,7 @@ pub fn s3_sign_headers(
     config: S3Config,
     request: S3CanonicalRequest,
     epoch_sec: i64,
-    extra_headers: Vec<(str, str)>,
+    extra_headers: [(str, str)],
 ) -> Vec<(str, str)> fails { arteria.cdc.KvError } {
     validate_s3_config(config)?
     let host = endpoint_host(config.endpoint)?
@@ -199,48 +206,108 @@ priv fn body_sha256(body: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(body))
 }
 
+priv fn s3_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn s3_retry_delay_ms(attempt: u64) -> u64 needs { std.sys.Clock } {
+    let shift = if attempt > 8u64 { 8u64 } else { attempt }
+    let base = std.num.min(
+        S3_RETRY_BASE_MS.saturating_mul(1u64 << shift),
+        S3_RETRY_MAX_MS,
+    )
+    let half = base / 2u64
+    let span = base - half + 1u64
+    let seed = std.sys.Clock.now().wrapping_add(attempt.saturating_mul(0x9e3779b97f4a7c15u64))
+    let jitter = std.rand.splitmix_word(seed, attempt.saturating_add(1u64)) % span
+    half + jitter
+}
+
+priv fn s3_sleep_retry(attempt: u64) needs { std.sys.Clock } {
+    let ms = s3_retry_delay_ms(attempt)
+    if ms > 0u64 {
+        std.sys.Clock.sleep(std.time.nanos(ms.saturating_mul(1_000_000u64)))
+    }
+}
+
 priv fn send_s3(
     config: S3Config,
     method: http.Method,
     key: str,
-    move body: Vec<u8>,
+    body: [u8],
     extra_headers: Vec<(str, str)>,
 ) -> S3Reply needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
-    let (url, canonical_uri) = object_location(config, key)?
-    let epoch_sec = std.sys.Clock.wall().ns / 1_000_000_000
-    let payload_hash = body_sha256(body.view_of())
-    let canonical = S3CanonicalRequest { method: http.method_name(method), canonical_uri, canonical_query: "", payload_sha256: payload_hash }
-    let signed = s3_sign_headers(config, canonical, epoch_sec, extra_headers)?
-    let req = http.ClientRequest.new(method, url)
-    let req = if method is .Put { req.with_bytes_body(move body) } else { req }
-    let mut_req = req
-    for i in 0..signed.len() {
-        if std.text.eq_ignore_ascii_case(signed[i].0, "host") { continue }
-        match try mut_req.with_header(signed[i].0, signed[i].1) {
-            .Ok(next) => { mut_req = next },
-            .Err(_) => fail arteria.cdc.KvError.Invalid("invalid S3 request header"),
+    let payload_hash = body_sha256(body)
+    loop (attempt: u64 = 0) {
+        let (url, canonical_uri) = object_location(config, key)?
+        let epoch_sec = std.sys.Clock.wall().ns / 1_000_000_000
+        let canonical = S3CanonicalRequest {
+            method: http.method_name(method),
+            canonical_uri,
+            canonical_query: "",
+            payload_sha256: payload_hash.clone(),
         }
+        let signed = s3_sign_headers(config, canonical, epoch_sec, extra_headers)?
+        let req = http.ClientRequest.new(method, url)
+        let req = if method is .Put { req.with_bytes_body(std.slice.to_vec(body)) } else { req }
+        let mut_req = req
+        for i in 0..signed.len() {
+            if std.text.eq_ignore_ascii_case(signed[i].0, "host") { continue }
+            match try mut_req.with_header(signed[i].0, signed[i].1) {
+                .Ok(next) => { mut_req = next },
+                .Err(_) => fail arteria.cdc.KvError.Invalid("invalid S3 request header"),
+            }
+        }
+        let response_result: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(mut_req)
+        let response: http.ClientResponse = match response_result {
+            .Ok(resp) => resp,
+            .Err(e) => {
+                if attempt + 1 < S3_MAX_ATTEMPTS && e.is_retryable() {
+                    s3_sleep_retry(attempt)
+                    continue(attempt + 1)
+                }
+                let detail = std.text.show(e)
+                fail arteria.cdc.KvError.Io("S3 request failed: ${detail}")
+            },
+        }
+        let status = response.status
+        let etag = response.header("etag")
+        let expiry: Option<u64> = match response.header("x-amz-meta-cdc-expires") {
+            .Some(raw) => parse_expiry(raw),
+            .None => Option<u64>.None,
+        }
+        let reply = S3Reply { status, body: response.body, etag, expires_ms: expiry }
+        if attempt + 1 < S3_MAX_ATTEMPTS && s3_retryable_status(status) {
+            s3_sleep_retry(attempt)
+            continue(attempt + 1)
+        }
+        return reply
     }
-    let response: http.ClientResponse = match try http.Client.execute(mut_req) {
-        .Ok(resp) => resp,
-        .Err(e) => {
-            let detail = std.text.show(e)
-            fail arteria.cdc.KvError.Io("S3 request failed: ${detail}")
-        },
-    }
-    let status = response.status
-    let etag = response.header("etag")
-    let expiry: Option<u64> = match response.header("x-amz-meta-cdc-expires") {
-        .Some(raw) => parse_expiry(raw),
-        .None => Option<u64>.None,
-    }
-    S3Reply { status, body: response.body, etag, expires_ms: expiry }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 priv fn expiry_header(ttl_ms: u64) -> str needs { std.sys.Clock } {
     let s = ""
     s.push_u64(now_ms().saturating_add(ttl_ms))
     s
+}
+
+priv fn put_conditional_reply(
+    config: S3Config,
+    key: str,
+    value: [u8],
+    ttl_ms: u64,
+    condition_name: str,
+    condition_value: str,
+) -> S3Reply needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
+    let extra = Vec.with_capacity<(str, str)>(2)
+    if condition_name.len() > 0 {
+        extra.push((condition_name.clone(), condition_value.clone()))
+    }
+    if ttl_ms > 0 {
+        extra.push(("x-amz-meta-cdc-expires", expiry_header(ttl_ms)))
+    }
+    send_s3(config, .Put, key, value, extra)?
 }
 
 priv fn put_conditional(
@@ -251,24 +318,29 @@ priv fn put_conditional(
     condition_name: str,
     condition_value: str,
 ) -> bool needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
-    let extra = Vec.with_capacity<(str, str)>(2)
-    if condition_name.len() > 0 {
-        extra.push((condition_name.clone(), condition_value.clone()))
-    }
-    if ttl_ms > 0 {
-        extra.push(("x-amz-meta-cdc-expires", expiry_header(ttl_ms)))
-    }
-    let reply = send_s3(config, .Put, key, std.slice.to_vec(value), extra)?
+    let reply = put_conditional_reply(config, key, value, ttl_ms, condition_name, condition_value)?
     if reply.status >= 200 && reply.status < 300 { return true }
     if reply.status == 412 { return false }
     fail arteria.cdc.KvError.Io("S3 PUT returned HTTP ${reply.status}")
+}
+
+priv fn head_object(config: S3Config, key: str) -> Option<S3Object>
+    needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
+{
+    let extra = Vec.new<(str, str)>()
+    let reply = send_s3(config, .Head, key, b"", extra)?
+    if reply.status == 404 { return .None }
+    if reply.status < 200 || reply.status >= 300 {
+        fail arteria.cdc.KvError.Io("S3 HEAD returned HTTP ${reply.status}")
+    }
+    .Some(S3Object { body: reply.body, etag: reply.etag, expires_ms: reply.expires_ms })
 }
 
 priv fn fetch_object(config: S3Config, key: str) -> Option<S3Object>
     needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
 {
     let extra = Vec.new<(str, str)>()
-    let reply = send_s3(config, .Get, key, Vec.new<u8>(), extra)?
+    let reply = send_s3(config, .Get, key, b"", extra)?
     if reply.status == 404 { return .None }
     if reply.status < 200 || reply.status >= 300 {
         fail arteria.cdc.KvError.Io("S3 GET returned HTTP ${reply.status}")
@@ -295,15 +367,27 @@ priv fn s3_object_expired(obj: S3Object, now_ms: u64) -> bool {
     }
 }
 
-/// Conditional PUT implementing put-if-absent, treating expired objects as absent and replacing
-/// them with an `If-Match: <stale-etag>` overwrite instead of leaving them wedged behind the 412.
+/// Conditional PUT implementing put-if-absent. Tries `If-None-Match: *` first (no full GET);
+/// only on HTTP 412 does it `HEAD` the existing object to inspect expiry/ETag, replacing an
+/// expired object with `If-Match: <etag>` and otherwise returning false.
 pub fn S3Kv.put_if_absent(mut s: S3Kv, key: str, value: [u8], ttl_ms: u64) -> bool
     needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
 {
     let now = now_ms()
-    let current = fetch_object(s.config, key)?
-    match current {
-        .None => put_conditional(s.config, key, value, ttl_ms, "if-none-match", "*")?,
+    let first = put_conditional_reply(s.config, key, value, ttl_ms, "if-none-match", "*")?
+    if first.status >= 200 && first.status < 300 { return true }
+    if first.status != 412 {
+        fail arteria.cdc.KvError.Io("S3 PUT returned HTTP ${first.status}")
+    }
+    let head = head_object(s.config, key)?
+    match head {
+        .None => {
+            // The object disappeared between the 412 and HEAD; try once more.
+            let retry = put_conditional_reply(s.config, key, value, ttl_ms, "if-none-match", "*")?
+            if retry.status >= 200 && retry.status < 300 { return true }
+            if retry.status == 412 { return false }
+            fail arteria.cdc.KvError.Io("S3 PUT returned HTTP ${retry.status}")
+        },
         .Some(obj) => {
             if !s3_object_expired(obj, now) {
                 return false
@@ -334,7 +418,7 @@ priv fn delete_object(config: S3Config, key: str) -> bool
     needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError }
 {
     let extra = Vec.new<(str, str)>()
-    let reply = send_s3(config, .Delete, key, Vec.new<u8>(), extra)?
+    let reply = send_s3(config, .Delete, key, b"", extra)?
     if reply.status >= 200 && reply.status < 300 { return true }
     if reply.status == 404 { return false }
     fail arteria.cdc.KvError.Io("S3 DELETE returned HTTP ${reply.status}")
@@ -345,7 +429,7 @@ priv fn delete_object_if_match(config: S3Config, key: str, etag: str) -> bool
 {
     let extra = Vec.with_capacity<(str, str)>(1)
     extra.push(("if-match", etag.clone()))
-    let reply = send_s3(config, .Delete, key, Vec.new<u8>(), extra)?
+    let reply = send_s3(config, .Delete, key, b"", extra)?
     if reply.status >= 200 && reply.status < 300 { return true }
     if reply.status == 412 || reply.status == 404 { return false }
     fail arteria.cdc.KvError.Io("S3 conditional DELETE returned HTTP ${reply.status}")

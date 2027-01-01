@@ -159,6 +159,33 @@ pub fn parse_value_as(column_type: ColumnType, cell: Option<str>) -> arteria.cdc
     }
 }
 
+/// Consuming variant of `parse_value_as` for owned cell strings: moves `raw` straight into the
+/// `Value` variant instead of cloning `cell` into an owned `str` first. Output `Value` is identical.
+pub fn parse_value_move(column_type: ColumnType, move cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
+    let .Some(raw) = cell else {
+        return arteria.cdc.Value.Null
+    }
+    match column_type {
+        .Bit => {
+            let v = if raw == "1" || raw == "true" || raw == "TRUE" { true } else if raw == "0" || raw == "false" || raw == "FALSE" { false } else { fail arteria.cdc.SourceError.Protocol("invalid bit cell") }
+            arteria.cdc.Value.Bool(v)
+        },
+        .Int => {
+            let n: i64 = try { std.num.parse_i64(raw.trim())? } catch {
+                std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid integer cell"),
+                std.Overflow {} => fail arteria.cdc.SourceError.Protocol("integer cell overflow"),
+            }
+            arteria.cdc.Value.Int(n)
+        },
+        .Decimal => arteria.cdc.Value.Decimal(raw),
+        .Timestamp => arteria.cdc.Value.Timestamp(raw),
+        .Uuid => arteria.cdc.Value.Uuid(raw),
+        .Bytes => arteria.cdc.Value.Bytes(normalize_hex(raw)),
+        .Document => arteria.cdc.Value.Document(raw),
+        .Text => arteria.cdc.Value.Text(raw),
+    }
+}
+
 /// Parses a text cell into a model arteria.cdc.Value according to the SQL Server type name.
 pub fn parse_value(type_name: str, cell: Option<str>) -> arteria.cdc.Value fails { arteria.cdc.SourceError } {
     parse_value_as(sql_column_type(type_name), cell)?

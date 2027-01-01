@@ -33,10 +33,21 @@ typedef unsigned char SQLCHAR;
 #define SQL_ATTR_ODBC_VERSION 200
 #define SQL_OV_ODBC3 3
 #define SQL_DRIVER_NOPROMPT 0
+#define SQL_ATTR_LOGIN_TIMEOUT 103
+// SQL_ATTR_QUERY_TIMEOUT is statement attribute 0 in the ODBC specification.
+#define SQL_ATTR_QUERY_TIMEOUT 0
+#define SQL_ATTR_CONNECTION_TIMEOUT 113
+// Keep ODBC calls strictly below the default engine lease_ttl_ms / 3 (10 s).
+#define BCDC_SQL_TIMEOUT_SECONDS 5
+#define BCDC_RESULT_BASELINE (64u * 1024u)
 #define SQL_NTS (-3)
 #define SQL_C_CHAR 1
 #define SQL_C_WCHAR (-8)
 #define SQL_C_BINARY (-2)
+#define SQL_C_SLONG (-16)
+#define SQL_INTEGER 4
+#define SQL_PARAM_INPUT 1
+#define SQL_CLOSE 0
 #define SQL_SUCCESS 0
 #define SQL_SUCCESS_WITH_INFO 1
 #define SQL_NO_DATA 100
@@ -56,6 +67,8 @@ static SQLRETURN (*p_SQLSetEnvAttr)(SQLHANDLE, SQLINTEGER, void *, SQLINTEGER) =
 static SQLRETURN (*p_SQLDriverConnect)(SQLHANDLE, void *, SQLCHAR *, SQLSMALLINT, SQLCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLUSMALLINT) = NULL;
 static SQLRETURN (*p_SQLDriverConnectW)(SQLHANDLE, void *, uint16_t *, SQLSMALLINT, uint16_t *, SQLSMALLINT, SQLSMALLINT *, SQLUSMALLINT) = NULL;
 static SQLRETURN (*p_SQLDisconnect)(SQLHANDLE) = NULL;
+static SQLRETURN (*p_SQLSetConnectAttr)(SQLHANDLE, SQLINTEGER, void *, SQLINTEGER) = NULL;
+static SQLRETURN (*p_SQLSetStmtAttr)(SQLHANDLE, SQLINTEGER, void *, SQLINTEGER) = NULL;
 static SQLRETURN (*p_SQLGetDiagRec)(SQLSMALLINT, SQLHANDLE, SQLSMALLINT, SQLCHAR *, SQLINTEGER *, SQLCHAR *, SQLSMALLINT, SQLSMALLINT *) = NULL;
 static SQLRETURN (*p_SQLExecDirect)(SQLHANDLE, SQLCHAR *, SQLINTEGER) = NULL;
 static SQLRETURN (*p_SQLExecDirectW)(SQLHANDLE, uint16_t *, SQLINTEGER) = NULL;
@@ -63,6 +76,10 @@ static SQLRETURN (*p_SQLNumResultCols)(SQLHANDLE, SQLSMALLINT *) = NULL;
 static SQLRETURN (*p_SQLDescribeCol)(SQLHANDLE, SQLUSMALLINT, SQLCHAR *, SQLSMALLINT, SQLSMALLINT *, SQLSMALLINT *, SQLULEN *, SQLSMALLINT *, SQLSMALLINT *) = NULL;
 static SQLRETURN (*p_SQLFetch)(SQLHANDLE) = NULL;
 static SQLRETURN (*p_SQLGetData)(SQLHANDLE, SQLUSMALLINT, SQLSMALLINT, void *, SQLLEN, SQLLEN *) = NULL;
+static SQLRETURN (*p_SQLPrepareW)(SQLHANDLE, uint16_t *, SQLINTEGER) = NULL;
+static SQLRETURN (*p_SQLExecute)(SQLHANDLE) = NULL;
+static SQLRETURN (*p_SQLBindParameter)(SQLHANDLE, SQLUSMALLINT, SQLSMALLINT, SQLSMALLINT, SQLSMALLINT, SQLULEN, SQLSMALLINT, void *, SQLLEN, SQLLEN *) = NULL;
+static SQLRETURN (*p_SQLFreeStmt)(SQLHANDLE, SQLUSMALLINT) = NULL;
 
 static void write_err(char *buf, size_t cap, size_t *len, const char *msg) {
     if (!buf || cap == 0) { if (len) *len = 0; return; }
@@ -87,6 +104,8 @@ static void load_odbc_once(void) {
     LOAD(p_SQLDriverConnect, "SQLDriverConnect");
     LOAD(p_SQLDriverConnectW, "SQLDriverConnectW");
     LOAD(p_SQLDisconnect, "SQLDisconnect");
+    LOAD(p_SQLSetConnectAttr, "SQLSetConnectAttr");
+    LOAD(p_SQLSetStmtAttr, "SQLSetStmtAttr");
     LOAD(p_SQLGetDiagRec, "SQLGetDiagRec");
     LOAD(p_SQLExecDirect, "SQLExecDirect");
     LOAD(p_SQLExecDirectW, "SQLExecDirectW");
@@ -94,6 +113,10 @@ static void load_odbc_once(void) {
     LOAD(p_SQLDescribeCol, "SQLDescribeCol");
     LOAD(p_SQLFetch, "SQLFetch");
     LOAD(p_SQLGetData, "SQLGetData");
+    LOAD(p_SQLPrepareW, "SQLPrepareW");
+    LOAD(p_SQLExecute, "SQLExecute");
+    LOAD(p_SQLBindParameter, "SQLBindParameter");
+    LOAD(p_SQLFreeStmt, "SQLFreeStmt");
 #undef LOAD
     odbc_lib = lib;
     odbc_ready = 1;
@@ -109,6 +132,22 @@ static int load_odbc(void) {
     return odbc_ready;
 }
 
+// Prepared CT poll statement cached per capture instance on one connection. Bound parameter
+// buffers live on the heap entry so their addresses stay stable for the statement's lifetime.
+typedef struct BcdcPrep {
+    struct BcdcPrep *next;
+    char *ci;
+    SQLHANDLE stmt;
+    int32_t top_val;
+    unsigned char max_lsn[10];
+    unsigned char from_lsn[10];
+    unsigned char from_seq[10];
+    int32_t op_val;
+    SQLLEN ind_top;
+    SQLLEN ind_bin;
+    SQLLEN ind_op;
+} BcdcPrep;
+
 typedef struct {
     SQLHANDLE env;
     SQLHANDLE dbc;
@@ -118,11 +157,26 @@ typedef struct {
     size_t result_cap;
     size_t result_len;
     int result_ready;
+    BcdcPrep *prep_buckets[256];
 } BcdcConn;
 
 typedef struct {
     SQLHANDLE stmt;
 } BcdcStmt;
+
+// Keep warm result buffers up to 16 MiB so steady-state batches do not shrink to 64 KiB and then
+// immediately reallocate/grow on the next poll. Only extreme outliers shrink back to baseline.
+#define BCDC_RESULT_MAX_KEEP (16u * 1024u * 1024u)
+
+static void shrink_result(BcdcConn *c) {
+    if (c->result && c->result_cap > BCDC_RESULT_MAX_KEEP) {
+        unsigned char *nbuf = (unsigned char *)realloc(c->result, BCDC_RESULT_BASELINE);
+        if (nbuf) {
+            c->result = nbuf;
+            c->result_cap = BCDC_RESULT_BASELINE;
+        }
+    }
+}
 
 static void append_diag(SQLSMALLINT htype, SQLHANDLE handle, char *buf, size_t cap, size_t *len) {
     SQLCHAR state[6];
@@ -182,14 +236,6 @@ static void w_bytes(Writer *w, const void *p, size_t n) {
     if (n && w_reserve(w, n)) memcpy(w->buf + w->len - n, p, n);
 }
 
-static void *make_cstr(const uint8_t *bytes, size_t len) {
-    char *out = (char *)malloc(len + 1);
-    if (!out) return NULL;
-    if (len) memcpy(out, bytes, len);
-    out[len] = 0;
-    return out;
-}
-
 // Converts UTF-8 to NUL-terminated little-endian UTF-16 (unixODBC SQLWCHAR). Returns NULL on OOM.
 static uint16_t *make_wide(const uint8_t *bytes, size_t len, size_t *out_units) {
 
@@ -246,6 +292,16 @@ void *blood_cdc_sqlserver_open(const uint8_t *conn_str, size_t conn_str_len, cha
         free(c);
         return NULL;
     }
+    SQLRETURN lr = p_SQLSetConnectAttr(c->dbc, SQL_ATTR_LOGIN_TIMEOUT, (void *)(intptr_t)BCDC_SQL_TIMEOUT_SECONDS, 0);
+    if (lr != SQL_SUCCESS && lr != SQL_SUCCESS_WITH_INFO) {
+        append_diag(SQL_HANDLE_DBC, c->dbc, err_buf, err_cap, err_len);
+        p_SQLFreeHandle(SQL_HANDLE_DBC, c->dbc);
+        p_SQLFreeHandle(SQL_HANDLE_ENV, c->env);
+        free(c);
+        return NULL;
+    }
+    // Best-effort connection timeout: not all ODBC drivers implement this ODBC 3.8 attribute.
+    (void)p_SQLSetConnectAttr(c->dbc, SQL_ATTR_CONNECTION_TIMEOUT, (void *)(intptr_t)BCDC_SQL_TIMEOUT_SECONDS, 0);
     uint16_t *conn_w = make_wide(conn_str, conn_str_len, NULL);
     if (!conn_w) { write_err(err_buf, err_cap, err_len, "out of memory"); p_SQLFreeHandle(SQL_HANDLE_DBC, c->dbc); p_SQLFreeHandle(SQL_HANDLE_ENV, c->env); free(c); return NULL; }
     uint16_t outw[1024];
@@ -265,6 +321,17 @@ void *blood_cdc_sqlserver_open(const uint8_t *conn_str, size_t conn_str_len, cha
 void blood_cdc_sqlserver_close(void *handle) {
     BcdcConn *c = (BcdcConn *)handle;
     if (!c) return;
+    for (int b = 0; b < 256; b++) {
+        BcdcPrep *p = c->prep_buckets[b];
+        while (p) {
+            BcdcPrep *next = p->next;
+            if (p->stmt && p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free(p->ci);
+            free(p);
+            p = next;
+        }
+        c->prep_buckets[b] = NULL;
+    }
     if (c->dbc) {
         if (p_SQLDisconnect) p_SQLDisconnect(c->dbc);
         if (p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_DBC, c->dbc);
@@ -345,24 +412,42 @@ static int append_utf8(CellBuf *cb, uint32_t cp) {
     return cell_append(cb, b, n);
 }
 
-// Decodes little-endian UTF-16 code units (unixODBC SQLWCHAR) into UTF-8.
-static int append_utf16le_as_utf8(CellBuf *cb, const unsigned char *p, size_t bytes) {
+// Appends one UTF-16 code unit, carrying a high surrogate in `*pending_high` so a pair
+// split across SQLGetData chunks is combined instead of corrupted to two U+FFFDs.
+static int append_utf16_code_unit(CellBuf *cb, uint32_t u, uint32_t *pending_high) {
+    if (*pending_high != 0) {
+        if (u >= 0xDC00 && u <= 0xDFFF) {
+            uint32_t cp = 0x10000 + ((*pending_high - 0xD800) << 10) + (u - 0xDC00);
+            *pending_high = 0;
+            return append_utf8(cb, cp);
+        }
+        *pending_high = 0;
+        if (!append_utf8(cb, 0xFFFD)) return 0;
+    }
+    if (u >= 0xD800 && u <= 0xDBFF) {
+        *pending_high = u;
+        return 1;
+    }
+    if (u >= 0xDC00 && u <= 0xDFFF) u = 0xFFFD;
+    return append_utf8(cb, u);
+}
+
+// Decodes little-endian UTF-16 code units (unixODBC SQLWCHAR) into UTF-8. A trailing high
+// surrogate is left in `*pending_high` for the next chunk or flushed at end of string.
+static int append_utf16le_as_utf8(CellBuf *cb, const unsigned char *p, size_t bytes, uint32_t *pending_high) {
     size_t units = bytes / 2;
     for (size_t i = 0; i < units; i++) {
         uint32_t u = (uint32_t)p[i * 2] | ((uint32_t)p[i * 2 + 1] << 8);
-        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < units) {
-            uint32_t v = (uint32_t)p[(i + 1) * 2] | ((uint32_t)p[(i + 1) * 2 + 1] << 8);
-            if (v >= 0xDC00 && v <= 0xDFFF) {
-                uint32_t cp = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00);
-                if (!append_utf8(cb, cp)) return 0;
-                i++;
-                continue;
-            }
-        }
-        if (u >= 0xD800 && u <= 0xDFFF) u = 0xFFFD;
-        if (!append_utf8(cb, u)) return 0;
+        if (!append_utf16_code_unit(cb, u, pending_high)) return 0;
     }
     return 1;
+}
+
+// Flushes an unpaired high surrogate at the end of a UTF-16 string as U+FFFD.
+static int flush_pending_high(CellBuf *cb, uint32_t *pending_high) {
+    if (*pending_high == 0) return 1;
+    *pending_high = 0;
+    return append_utf8(cb, 0xFFFD);
 }
 
 // Fetches one cell as text or null. Non-binary values are read as UTF-16 (`SQL_C_WCHAR`) and
@@ -375,6 +460,7 @@ static int fetch_cell(BcdcStmt *st, SQLUSMALLINT col, SQLSMALLINT datatype, int 
     // Budget must be even for UTF-16: an odd SQLGetData byte offset splits code units and
     // shifts every subsequent chunk by one byte.
     unsigned char chunk[4098];
+    uint32_t pending_high = 0;
     cb->len = 0;
     *is_null = 0;
     int first = 1;
@@ -382,7 +468,11 @@ static int fetch_cell(BcdcStmt *st, SQLUSMALLINT col, SQLSMALLINT datatype, int 
         SQLLEN ind = 0;
         SQLRETURN r = p_SQLGetData(st->stmt, col, ctype, chunk, (SQLLEN)(binary ? sizeof(chunk) : sizeof(chunk) - 2), &ind);
         if (r == SQL_NO_DATA) {
-            if (first) { *is_null = 1; }
+            if (first) {
+                *is_null = 1;
+            } else if (!binary && !flush_pending_high(cb, &pending_high)) {
+                return -2;
+            }
             return 0;
         }
         if (r != SQL_SUCCESS && r != SQL_SUCCESS_WITH_INFO) {
@@ -397,64 +487,71 @@ static int fetch_cell(BcdcStmt *st, SQLUSMALLINT col, SQLSMALLINT datatype, int 
             else got = sizeof(chunk);
             if (!cell_append_hex(cb, chunk, got)) return -2;
         } else {
-            if (ind >= 0) {
+            // SQL_C_WCHAR call passed BufferLength = sizeof(chunk) - 2 (=4096 bytes). On truncated
+            // reads (SQL_SUCCESS_WITH_INFO) the driver fills that budget minus one UTF-16 NUL
+            // terminator: 4094 data bytes + 2 terminator bytes. Clamping to 4096 previously included
+            // the 2-byte terminator and injected a spurious U+0000 after every 2047 characters.
+            size_t data_cap = sizeof(chunk) - 4;
+            if (r == SQL_SUCCESS && ind >= 0) {
                 got = (size_t)ind;
-                if (got > sizeof(chunk) - 2) got = sizeof(chunk) - 2;
+                if (got > data_cap) got = data_cap;
+            } else if (r == SQL_SUCCESS_WITH_INFO) {
+                got = data_cap;
             } else {
-                size_t cap = sizeof(chunk) - 2;
+                size_t cap = data_cap;
                 while (got + 1 < cap && (chunk[got] != 0 || chunk[got + 1] != 0)) got += 2;
             }
             got &= ~(size_t)1;
-            if (!append_utf16le_as_utf8(cb, chunk, got)) return -2;
+            if (!append_utf16le_as_utf8(cb, chunk, got, &pending_high)) return -2;
         }
         first = 0;
-        if (r == SQL_SUCCESS) return 0;
-        if (got == 0 && r == SQL_SUCCESS_WITH_INFO) return 0;
+        if (r == SQL_SUCCESS) {
+            if (!binary && !flush_pending_high(cb, &pending_high)) return -2;
+            return 0;
+        }
+        if (got == 0 && r == SQL_SUCCESS_WITH_INFO) {
+            if (!binary && !flush_pending_high(cb, &pending_high)) return -2;
+            return 0;
+        }
     }
 }
 
-int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, uint64_t max_rows,
-                              unsigned char *out, size_t out_cap, size_t *out_len,
-                              char *err_buf, size_t err_cap, size_t *err_len) {
-    if (out_len) *out_len = 0;
-    if (err_len) *err_len = 0;
-    BcdcConn *c = (BcdcConn *)handle;
-    if (!c || !p_SQLExecDirect) { write_err(err_buf, err_cap, err_len, "connection not open"); return -1; }
+// Serializes the current (already executed) statement result into the retained `c->result`
+// `CDC1` buffer and copies into caller `out` when it fits (`0`), or marks pending (`1`). The
+// caller retains ownership of `stmt` (fresh statements are freed by `query`; cached prepared
+// statements close their cursor with `SQLFreeStmt(SQL_CLOSE)` for reuse).
+static int collect_result_cdc1(BcdcConn *c, SQLHANDLE stmt, uint64_t max_rows,
+                               unsigned char *out, size_t out_cap, size_t *out_len,
+                               char *err_buf, size_t err_cap, size_t *err_len) {
     c->result_ready = 0;
+    int ret = -1;
     BcdcStmt st;
-    st.stmt = NULL;
-    if (p_SQLAllocHandle(SQL_HANDLE_STMT, c->dbc, &st.stmt) != SQL_SUCCESS) {
-        append_diag(SQL_HANDLE_DBC, c->dbc, err_buf, err_cap, err_len);
-        return -1;
-    }
-    uint16_t *sql_w = make_wide(sql, sql_len, NULL);
-    if (!sql_w) { write_err(err_buf, err_cap, err_len, "out of memory"); p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt); return -1; }
-    SQLRETURN r = p_SQLExecDirectW(st.stmt, sql_w, SQL_NTS);
-    free(sql_w);
-    if (r != SQL_SUCCESS && r != SQL_SUCCESS_WITH_INFO && r != SQL_NO_DATA) {
-        append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-        p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-        return -1;
-    }
+    st.stmt = stmt;
+    char (*names)[256] = NULL;
+    SQLSMALLINT *types = NULL;
+    CellBuf cb = {NULL, 0, 0};
+    // `w.buf` aliases `c->result`; the single cleanup path below always syncs the pointer and
+    // capacity back so realloc movement on an error path can never leave `c->result` dangling.
+    Writer w = {NULL, 0, 0, 0};
+    int writer_ready = 0;
+    uint32_t row_count = 0;
+
     SQLSMALLINT ncols = 0;
     if (p_SQLNumResultCols(st.stmt, &ncols) != SQL_SUCCESS) {
         append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-        p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-        return -1;
+        goto cleanup;
     }
-    Writer w;
     w.buf = c->result; w.cap = c->result_cap; w.len = 0; w.oom = 0;
+    writer_ready = 1;
     w_bytes(&w, "CDC1", 4);
     w_u8(&w, 1); w_u8(&w, 0);
     w_u16(&w, (uint16_t)ncols);
     w_u32(&w, 0); // row count patched after rows
 
-    char (*names)[256] = NULL;
-    SQLSMALLINT *types = NULL;
     if (ncols > 0) {
         names = (char (*)[256])calloc((size_t)ncols, 256);
         types = (SQLSMALLINT *)calloc((size_t)ncols, sizeof(SQLSMALLINT));
-        if (!names || !types) { free(names); free(types); write_err(err_buf, err_cap, err_len, "out of memory"); p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt); return -1; }
+        if (!names || !types) { write_err(err_buf, err_cap, err_len, "out of memory"); goto cleanup; }
     }
     for (SQLSMALLINT i = 0; i < ncols; i++) {
         SQLCHAR name[256];
@@ -464,8 +561,7 @@ int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, 
         SQLRETURN dr = p_SQLDescribeCol(st.stmt, (SQLUSMALLINT)(i + 1), name, (SQLSMALLINT)(sizeof(name) - 1), &namelen, &dt, &colsize, &dec, &nullable);
         if (dr != SQL_SUCCESS && dr != SQL_SUCCESS_WITH_INFO) {
             append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-            free(names); free(types); p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-            return -1;
+            goto cleanup;
         }
         if (namelen < 0) namelen = 0;
         if (namelen > (SQLSMALLINT)(sizeof(name) - 1)) namelen = (SQLSMALLINT)(sizeof(name) - 1);
@@ -477,27 +573,22 @@ int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, 
         if (w.oom) break;
     }
 
-    uint32_t row_count = 0;
-    if (!w.oom && ncols >= 0) {
+    if (!w.oom && ncols > 0) {
         uint64_t limit = max_rows == 0 ? 1000000u : max_rows;
-        CellBuf cb = {NULL, 0, 0};
         for (;;) {
             if ((uint64_t)row_count >= limit) break;
             SQLRETURN fr = p_SQLFetch(st.stmt);
             if (fr == SQL_NO_DATA) break;
             if (fr != SQL_SUCCESS && fr != SQL_SUCCESS_WITH_INFO) {
                 append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-                free(cb.data); free(names); free(types); p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-                return -1;
+                goto cleanup;
             }
             for (SQLSMALLINT i = 0; i < ncols; i++) {
                 int is_null = 0;
-                int rc = fetch_cell(&st, (SQLUSMALLINT)(i + 1), types[i], &is_null, &cb, err_buf, err_cap, err_len);
-                if (rc != 0) {
-                    free(cb.data); free(names); free(types);
-                    p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-                    if (rc == -2) write_err(err_buf, err_cap, err_len, "out of memory");
-                    return -1;
+                int cell_rc = fetch_cell(&st, (SQLUSMALLINT)(i + 1), types[i], &is_null, &cb, err_buf, err_cap, err_len);
+                if (cell_rc != 0) {
+                    if (cell_rc == -2) write_err(err_buf, err_cap, err_len, "out of memory");
+                    goto cleanup;
                 }
                 if (is_null) {
                     w_u32(&w, 0xFFFFFFFFu);
@@ -510,17 +601,10 @@ int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, 
             if (w.oom) break;
             row_count++;
         }
-        free(cb.data);
     }
-    free(names);
-    free(types);
-    p_SQLFreeHandle(SQL_HANDLE_STMT, st.stmt);
-    c->result = w.buf;
-    c->result_cap = w.cap;
     if (w.oom) {
-        c->result_ready = 0;
         write_err(err_buf, err_cap, err_len, "out of memory");
-        return -1;
+        goto cleanup;
     }
     c->result_len = w.len;
     if (w.len >= 12) {
@@ -531,12 +615,204 @@ int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, 
     }
     if (out_len) *out_len = w.len;
     if (out && out_cap >= w.len) {
-        if (w.len) memcpy(out, c->result, w.len);
+        if (w.len) memcpy(out, w.buf, w.len);
         c->result_ready = 0;
-        return 0;
+        ret = 0;
+    } else {
+        c->result_ready = 1;
+        ret = 1;
     }
-    c->result_ready = 1;
-    return 1;
+
+cleanup:
+    if (writer_ready) {
+        c->result = w.buf;
+        c->result_cap = w.cap;
+    }
+    if (ret != 1) {
+        c->result_ready = 0;
+        shrink_result(c);
+    }
+    free(cb.data);
+    free(names);
+    free(types);
+    return ret;
+}
+
+int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, uint64_t max_rows,
+                              unsigned char *out, size_t out_cap, size_t *out_len,
+                              char *err_buf, size_t err_cap, size_t *err_len) {
+    if (out_len) *out_len = 0;
+    if (err_len) *err_len = 0;
+    BcdcConn *c = (BcdcConn *)handle;
+    if (!c || !p_SQLExecDirectW || !p_SQLAllocHandle || !p_SQLFreeHandle || !p_SQLSetStmtAttr) {
+        write_err(err_buf, err_cap, err_len, "connection not open");
+        return -1;
+    }
+    c->result_ready = 0;
+    SQLHANDLE stmt = NULL;
+    int ret = -1;
+    if (p_SQLAllocHandle(SQL_HANDLE_STMT, c->dbc, &stmt) != SQL_SUCCESS) {
+        append_diag(SQL_HANDLE_DBC, c->dbc, err_buf, err_cap, err_len);
+        return -1;
+    }
+    SQLRETURN tr = p_SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, (void *)(intptr_t)BCDC_SQL_TIMEOUT_SECONDS, 0);
+    if (tr != SQL_SUCCESS && tr != SQL_SUCCESS_WITH_INFO) {
+        append_diag(SQL_HANDLE_STMT, stmt, err_buf, err_cap, err_len);
+        p_SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    uint16_t *sql_w = make_wide(sql, sql_len, NULL);
+    if (!sql_w) { write_err(err_buf, err_cap, err_len, "out of memory"); p_SQLFreeHandle(SQL_HANDLE_STMT, stmt); return -1; }
+    SQLRETURN r = p_SQLExecDirectW(stmt, sql_w, SQL_NTS);
+    free(sql_w);
+    if (r != SQL_SUCCESS && r != SQL_SUCCESS_WITH_INFO && r != SQL_NO_DATA) {
+        append_diag(SQL_HANDLE_STMT, stmt, err_buf, err_cap, err_len);
+        p_SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    ret = collect_result_cdc1(c, stmt, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
+    if (p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+    return ret;
+}
+
+static uint32_t prep_hash_ci(const uint8_t *ci, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint32_t)ci[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void prep_unlink_and_free(BcdcConn *c, size_t b, BcdcPrep *prev, BcdcPrep *p) {
+    if (prev) prev->next = p->next;
+    else c->prep_buckets[b] = p->next;
+    if (p->stmt && p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+    free(p->ci);
+    free(p);
+}
+
+// Prepared parameterized CT poll cached per capture instance. SQL text template must contain
+// 9 parameter markers in `poll_changes_prepared_sql` order; `max_lsn`/`from_lsn`/`from_seq` are
+// 10-byte binary LSN/seqval values. Produces the exact same `CDC1` result as literal CT poll SQL
+// while letting SQL Server reuse one cached plan per capture instance across changing cursors.
+int blood_cdc_sqlserver_poll_prepared(void *handle,
+                                      const uint8_t *ci, size_t ci_len,
+                                      const uint8_t *sql, size_t sql_len,
+                                      const uint8_t *max_lsn_bin, size_t max_lsn_len,
+                                      const uint8_t *from_lsn_bin, size_t from_lsn_len,
+                                      const uint8_t *from_seq_bin, size_t from_seq_len,
+                                      uint64_t op, uint64_t max_rows,
+                                      unsigned char *out, size_t out_cap, size_t *out_len,
+                                      char *err_buf, size_t err_cap, size_t *err_len) {
+    if (out_len) *out_len = 0;
+    if (err_len) *err_len = 0;
+    BcdcConn *c = (BcdcConn *)handle;
+    if (!c || !p_SQLPrepareW || !p_SQLExecute || !p_SQLBindParameter || !p_SQLFreeStmt || !p_SQLSetStmtAttr) {
+        write_err(err_buf, err_cap, err_len, "connection not open");
+        return -1;
+    }
+    if (!ci || ci_len == 0 || !sql || sql_len == 0 || !max_lsn_bin || max_lsn_len != 10
+        || !from_lsn_bin || from_lsn_len != 10 || !from_seq_bin || from_seq_len != 10
+        || max_rows == 0 || max_rows > 2147483647u) {
+        write_err(err_buf, err_cap, err_len, "invalid prepared CT poll arguments");
+        return -1;
+    }
+
+    size_t b = (size_t)(prep_hash_ci(ci, ci_len) & 255u);
+    BcdcPrep *prev = NULL;
+    BcdcPrep *p = c->prep_buckets[b];
+    while (p && !(strlen(p->ci) == ci_len && memcmp(p->ci, ci, ci_len) == 0)) {
+        prev = p;
+        p = p->next;
+    }
+
+    if (!p) {
+        p = (BcdcPrep *)calloc(1, sizeof(BcdcPrep));
+        if (!p) { write_err(err_buf, err_cap, err_len, "out of memory"); return -1; }
+        p->ci = (char *)malloc(ci_len + 1);
+        if (!p->ci) { free(p); write_err(err_buf, err_cap, err_len, "out of memory"); return -1; }
+        memcpy(p->ci, ci, ci_len);
+        p->ci[ci_len] = 0;
+        p->ind_top = 0;
+        p->ind_bin = 10;
+        p->ind_op = 0;
+
+        if (p_SQLAllocHandle(SQL_HANDLE_STMT, c->dbc, &p->stmt) != SQL_SUCCESS) {
+            append_diag(SQL_HANDLE_DBC, c->dbc, err_buf, err_cap, err_len);
+            free(p->ci);
+            free(p);
+            return -1;
+        }
+        SQLRETURN tr = p_SQLSetStmtAttr(p->stmt, SQL_ATTR_QUERY_TIMEOUT, (void *)(intptr_t)BCDC_SQL_TIMEOUT_SECONDS, 0);
+        if (tr != SQL_SUCCESS && tr != SQL_SUCCESS_WITH_INFO) {
+            append_diag(SQL_HANDLE_STMT, p->stmt, err_buf, err_cap, err_len);
+            p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free(p->ci);
+            free(p);
+            return -1;
+        }
+        uint16_t *sql_w = make_wide(sql, sql_len, NULL);
+        if (!sql_w) {
+            write_err(err_buf, err_cap, err_len, "out of memory");
+            p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free(p->ci);
+            free(p);
+            return -1;
+        }
+        SQLRETURN pr = p_SQLPrepareW(p->stmt, sql_w, SQL_NTS);
+        free(sql_w);
+        if (pr != SQL_SUCCESS && pr != SQL_SUCCESS_WITH_INFO) {
+            append_diag(SQL_HANDLE_STMT, p->stmt, err_buf, err_cap, err_len);
+            p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free(p->ci);
+            free(p);
+            return -1;
+        }
+        SQLRETURN br = SQL_SUCCESS;
+        br = p_SQLBindParameter(p->stmt, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, &p->top_val, (SQLLEN)sizeof(int32_t), &p->ind_top);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 2, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->max_lsn, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 3, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->from_lsn, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 4, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->from_lsn, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 5, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->from_seq, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 6, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->from_lsn, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 7, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_BINARY, 10, 0, p->from_seq, 10, &p->ind_bin);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 8, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, &p->op_val, (SQLLEN)sizeof(int32_t), &p->ind_op);
+        if (br == SQL_SUCCESS || br == SQL_SUCCESS_WITH_INFO) br = p_SQLBindParameter(p->stmt, 9, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0, &p->op_val, (SQLLEN)sizeof(int32_t), &p->ind_op);
+        if (br != SQL_SUCCESS && br != SQL_SUCCESS_WITH_INFO) {
+            append_diag(SQL_HANDLE_STMT, p->stmt, err_buf, err_cap, err_len);
+            p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free(p->ci);
+            free(p);
+            return -1;
+        }
+        // Insert at bucket head so prev is NULL for safe eviction on failure.
+        p->next = c->prep_buckets[b];
+        c->prep_buckets[b] = p;
+        prev = NULL;
+    }
+
+    p->top_val = (int32_t)max_rows;
+    memcpy(p->max_lsn, max_lsn_bin, 10);
+    memcpy(p->from_lsn, from_lsn_bin, 10);
+    memcpy(p->from_seq, from_seq_bin, 10);
+    p->op_val = (int32_t)op;
+    c->result_ready = 0;
+
+    SQLRETURN er = p_SQLExecute(p->stmt);
+    if (er != SQL_SUCCESS && er != SQL_SUCCESS_WITH_INFO) {
+        append_diag(SQL_HANDLE_STMT, p->stmt, err_buf, err_cap, err_len);
+        prep_unlink_and_free(c, b, prev, p);
+        return -1;
+    }
+    int ret = collect_result_cdc1(c, p->stmt, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
+    if (ret < 0) {
+        prep_unlink_and_free(c, b, prev, p);
+        return ret;
+    }
+    // Close server cursor (fetch may have stopped early at max_rows) before next SQLExecute.
+    p_SQLFreeStmt(p->stmt, SQL_CLOSE);
+    return ret;
 }
 
 int blood_cdc_sqlserver_result(void *handle, unsigned char *out, size_t out_cap, size_t *out_len,
@@ -552,5 +828,6 @@ int blood_cdc_sqlserver_result(void *handle, unsigned char *out, size_t out_cap,
     if (!out || out_cap < c->result_len) return 1;
     if (c->result_len) memcpy(out, c->result, c->result_len);
     c->result_ready = 0;
+    shrink_result(c);
     return 0;
 }

@@ -21,6 +21,9 @@ pub struct Batch {
     pub next_position: Option<Position> = .None
     /// Set by plugins that retain a server-side log cursor separately from record positions.
     pub has_more: bool = false
+    /// Raw source rows consumed by this poll before record pairing (for example SQL Server CT
+    /// rows, where one `u` event takes two `3`/`4` rows); `0` when source rows equal record count.
+    pub source_rows: u64 = 0
 }
 
 /// One bounded snapshot page returned by a source adapter.

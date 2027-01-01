@@ -28,6 +28,15 @@ pub shareable extern service MongoSys {
         mut err_len: std.ffi.CSize,
     ) -> Option<std.ffi.MutPtr<u8>> = "blood_cdc_mongo_watch_start"
 
+    priv fn database_watch_start(
+        client: std.ffi.MutPtr<u8>,
+        db: [u8],
+        pipeline: [u8],
+        opts: [u8],
+        mut err: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "blood_cdc_mongo_database_watch_start"
+
     priv fn watch_next(
         watch: std.ffi.MutPtr<u8>,
         mut out: [u8],
@@ -66,12 +75,12 @@ pub fn disconnect(conn: std.ffi.MutPtr<u8>) needs { MongoSys } {
     if !conn.is_null() { MongoSys.close(conn) }
 }
 
-/// Runs a JSON command and returns the relaxed-EJSON reply.
-pub fn command_json(
+/// Runs a JSON command and returns the relaxed-EJSON reply or a structured MongoDB error.
+pub fn command_json_checked(
     conn: std.ffi.MutPtr<u8>,
     db: str,
     cmd_json: str,
-) -> str needs { MongoSys } fails { arteria.cdc.SourceError } {
+) -> Result<str, MongoError> needs { MongoSys } {
     let db_bytes = std.bytes.of_str(db)
     let cmd_bytes = std.bytes.of_str(cmd_json)
     let cap: u64 = 65_536
@@ -93,18 +102,31 @@ pub fn command_json(
         let got = out_len.to_u64()
         if rc == 0 {
             let n = std.num.min(got, cap)
-            match try std.bytes.to_str(out.view_of()[0..n]) {
-                .Ok(text) => return text,
-                .Err(_) => fail arteria.cdc.SourceError.Protocol("MongoDB command reply is not UTF-8"),
+            let text_res: Result<str, std.Malformed> = try std.bytes.to_str(out.view_of()[0..n])
+            match text_res {
+                .Ok(text) => return .Ok(text),
+                .Err(_) => return .Err(MongoError.Protocol("MongoDB command reply is not UTF-8")),
             }
         }
         if rc == 2 {
             cap = std.num.max(cap * 2, got + 1)
             continue
         }
-        fail parse_error_text(err_text(err.view_of(), err_len.to_u64()))
+        return .Err(parse_mongo_error(err_text(err.view_of(), err_len.to_u64())))
     }
-    fail arteria.cdc.SourceError.Io("MongoDB command reply exceeded 64 MiB buffer limit")
+    return .Err(MongoError.Io("MongoDB command reply exceeded 64 MiB buffer limit"))
+}
+
+/// Runs a JSON command and returns the relaxed-EJSON reply.
+pub fn command_json(
+    conn: std.ffi.MutPtr<u8>,
+    db: str,
+    cmd_json: str,
+) -> str needs { MongoSys } fails { arteria.cdc.SourceError } {
+    match command_json_checked(conn, db, cmd_json) {
+        .Ok(text) => text,
+        .Err(e) => fail mongo_error_to_source(e),
+    }
 }
 
 /// Starts a collection change stream watch with JSON options.
@@ -132,17 +154,55 @@ pub fn watch_start(
     }
 }
 
+/// Starts a database-level change stream watch with a JSON pipeline and options.
+pub fn database_watch_start(
+    conn: std.ffi.MutPtr<u8>,
+    db: str,
+    pipeline_json: str,
+    opts_json: str,
+) -> std.ffi.MutPtr<u8> needs { MongoSys } fails { arteria.cdc.SourceError } {
+    let db_bytes = std.bytes.of_str(db)
+    let pipeline_bytes = std.bytes.of_str(pipeline_json)
+    let opts_bytes = std.bytes.of_str(opts_json)
+    let err = std.bytes.Bytes.zeroed(512)
+    let err_len = std.ffi.CSize.from_u64(0)
+    match MongoSys.database_watch_start(
+        conn,
+        db_bytes.view_of(),
+        pipeline_bytes.view_of(),
+        opts_bytes.view_of(),
+        mut err.slice_mut(0, 512),
+        mut err_len,
+    ) {
+        .Some(watch) => watch,
+        .None => fail parse_error_text(err_text(err.view_of(), err_len.to_u64())),
+    }
+}
+
 /// Polls the next change-stream event into a caller-owned reusable scratch buffer; `None` means
 /// no event arrived / the stream ended cleanly.
 pub fn watch_next_json_into(
     watch: std.ffi.MutPtr<u8>,
     mut scratch: std.bytes.Bytes,
 ) -> Option<str> needs { MongoSys } fails { arteria.cdc.SourceError } {
+    let err = std.bytes.Bytes.zeroed(512)
+    watch_next_json_into_with_err(watch, mut scratch, mut err)?
+}
+
+/// Like `watch_next_json_into` but reuses a caller-owned 512-byte error buffer so hot change
+/// stream reads do not allocate and zero an `err` buffer on every event.
+pub fn watch_next_json_into_with_err(
+    watch: std.ffi.MutPtr<u8>,
+    mut scratch: std.bytes.Bytes,
+    mut err: std.bytes.Bytes,
+) -> Option<str> needs { MongoSys } fails { arteria.cdc.SourceError } {
     let cap_limit: u64 = 67_108_864
     if scratch.len() == 0 {
         scratch = std.bytes.Bytes.zeroed(65_536)
     }
-    let err = std.bytes.Bytes.zeroed(512)
+    if err.len() < 512 {
+        err = std.bytes.Bytes.zeroed(512)
+    }
     let cap = scratch.len()
     if cap > cap_limit {
         fail arteria.cdc.SourceError.Io("MongoDB event exceeded 64 MiB buffer limit")

@@ -1,0 +1,153 @@
+namespace arteria.cdc.main
+
+test "log config parses, validates and maps engine defaults" {
+    let cfg = from_toml_text("[log]\nformat = \"json\"\nlevel = \"warn\"\nservice_name = \"cdc-test\"\nenvironment = \"prod\"\notlp_endpoint = \"http://127.0.0.1:4318\"\notlp_timeout_ms = 2500\notlp_batch = 32\notlp_flush_ms = 250\notlp_queue = 64\notlp_shutdown_ms = 500\n")?
+    let lc = match log_config_of(cfg) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; LogConfig {} },
+    }
+    assert lc.format == LogFormat.Json && lc.level == LogLevel.Warn
+    assert lc.service_name == "cdc-test" && lc.environment == "prod"
+    assert lc.otlp_endpoint == "http://127.0.0.1:4318" && lc.otlp_protocol == "http/json"
+    assert lc.otlp_timeout_ms == 2500 && lc.otlp_batch == 32 && lc.otlp_flush_ms == 250
+    assert lc.otlp_queue == 64 && lc.otlp_shutdown_ms == 500
+    let defaults = match log_config_of(from_toml_text("")?) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; LogConfig {} },
+    }
+    assert defaults.format == LogFormat.Logfmt && defaults.level == LogLevel.Info
+    assert defaults.service_name == "arteria-cdc" && defaults.otlp_endpoint == ""
+    assert defaults.otlp_timeout_ms == 5000 && defaults.otlp_batch == 256
+    assert defaults.otlp_flush_ms == 1000 && defaults.otlp_queue == 2048 && defaults.otlp_shutdown_ms == 2000
+    let bad_format: Result<EngineConfig, config.Error> = try from_toml_text("[log]\nformat = \"xml\"\n")
+    assert bad_format is .Err(_)
+    let bad_level: Result<EngineConfig, config.Error> = try from_toml_text("[log]\nlevel = \"trace\"\n")
+    assert bad_level is .Err(_)
+    let bad_name: Result<EngineConfig, config.Error> = try from_toml_text("[log]\nservice_name = \"\"\n")
+    assert bad_name is .Err(_)
+    let bad_endpoint: Result<EngineConfig, config.Error> = try from_toml_text("[log]\notlp_endpoint = \"https://example.com\"\n")
+    assert bad_endpoint is .Err(_)
+    let bad_protocol: Result<EngineConfig, config.Error> = try from_toml_text("[log]\notlp_protocol = \"http/protobuf\"\n")
+    assert bad_protocol is .Err(_)
+    let bad_batch: Result<EngineConfig, config.Error> = try from_toml_text("[log]\notlp_batch = 0\n")
+    assert bad_batch is .Err(_)
+    let bad_timeout: Result<EngineConfig, config.Error> = try from_toml_text("[log]\notlp_timeout_ms = 50\n")
+    assert bad_timeout is .Err(_)
+}
+
+test "log settings honor OTEL resource, endpoint, header and compression overrides" {
+    let base = log_settings(LogConfig { format: LogFormat.Json, level: LogLevel.Debug, service_name: "file-svc", environment: "" }, "inst-1")
+    assert base.instance_id == "inst-1" && base.service_name == "file-svc"
+    let r = log_settings_with_env(base, .Some("env-svc"), .Some("service.name=res-svc,deployment.environment.name=prod"))
+    assert r.format == LogFormat.Json && r.level == LogLevel.Debug && r.service_name == "env-svc"
+    assert r.environment == "prod" && r.instance_id == "inst-1"
+    let r2 = log_settings_with_env(base, .None, .Some("service.name=res-svc"))
+    assert r2.service_name == "res-svc"
+    let s = LogSettings { service_name: "file-svc" }
+    let o = otlp_settings_with_env(s, .Some("http://127.0.0.1:4319"), .Some("http://127.0.0.1:4320"), .Some("Authorization=Bearer%20tok"), .Some("gzip"))
+    assert o.otlp_endpoint == "http://127.0.0.1:4319" && o.otlp_gzip
+    assert o.otlp_headers.len() == 1 && o.otlp_headers[0].name == "Authorization" && o.otlp_headers[0].value == "Bearer tok"
+    assert !std.text.show(o).contains("Bearer tok")
+    let o2 = otlp_settings_with_env(s, .None, .Some("http://127.0.0.1:4320"), .None, .Some("none"))
+    assert o2.otlp_endpoint == "http://127.0.0.1:4320" && !o2.otlp_gzip
+}
+
+test "logfmt and JSON lines follow the OTel shape" {
+    let e = LogEvent { event: EVENT_BATCH_PUBLISHED, level: LogLevel.Warn, msg: "say \"hi\"", fields: [("arteria.cdc.source.id", "siscred")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let line = logfmt("2026-12-25T00:00:00Z", e)
+    assert line == "ts=2026-12-25T00:00:00Z level=warn msg=\"say \\\"hi\\\"\" arteria.cdc.source.id=siscred trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7"
+    assert logfmt("t", LogEvent { event: EVENT_ENGINE_STOPPED, level: LogLevel.Info, msg: "two words" }) == "ts=t level=info msg=\"two words\""
+    let s = LogSettings { format: LogFormat.Json, service_name: "arteria-cdc-test", environment: "prod", instance_id: "node-a" }
+    let json = log_json("2026-12-25T00:00:00Z", e, s)
+    assert json.contains("\"severityText\":\"WARN\",\"severityNumber\":13")
+    assert json.contains("\"body\":\"say \\\"hi\\\"\"")
+    assert json.contains("\"attributes\":{\"event.name\":\"arteria.cdc.batch.published\",\"arteria.cdc.source.id\":\"siscred\"}")
+    assert json.contains("\"resource\":{\"service.name\":\"arteria-cdc-test\",\"service.version\":\"0.1.0\",\"service.instance.id\":\"node-a\",\"deployment.environment.name\":\"prod\"}")
+    assert json.contains("\"scope\":{\"name\":\"arteria-cdc\",\"version\":\"0.1.0\"}")
+    assert json.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"traceFlags\":1")
+    let plain = log_json("t", LogEvent { event: EVENT_ENGINE_STOPPED, level: LogLevel.Info, msg: "say \"hi\"" }, LogSettings { instance_id: "" })
+    assert !plain.contains("traceId") && !plain.contains("deployment.environment.name") && !plain.contains("service.instance.id")
+}
+
+test "event catalog is unique and severities map to OTel numbers" {
+    let seen: Set<str> = Set.new()
+    for name in LOG_EVENTS {
+        assert seen.insert(name.clone())
+    }
+    assert LOG_EVENTS.len() == 22
+    assert severity_number(LogLevel.Debug) == 5 && severity_number(LogLevel.Info) == 9
+    assert severity_number(LogLevel.Warn) == 13 && severity_number(LogLevel.Error) == 17
+    assert level_enabled(LogLevel.Info, LogLevel.Warn) && !level_enabled(LogLevel.Warn, LogLevel.Info)
+    let many: Vec<(str, str)> = []
+    for i in 0..40 {
+        many.push(("k$i", "v$i"))
+    }
+    let cut = bounded_fields(many)
+    assert cut.len() == LOG_MAX_FIELDS
+    assert cut[LOG_MAX_FIELDS - 1].key == "truncated" && cut[LOG_MAX_FIELDS - 1].value == "true"
+}
+
+test "OTLP endpoints and headers parse and stay redacted" {
+    let e = parse_otlp_endpoint("http://127.0.0.1:4318") ?? OtlpEndpoint {}
+    assert e.host == "127.0.0.1" && e.port == 4318 && e.authority == "127.0.0.1:4318"
+    assert e.path == "/v1/logs" && e.dial == "127.0.0.1:4318"
+    let base = parse_otlp_endpoint("http://localhost:4319/otlp/") ?? OtlpEndpoint {}
+    assert base.host == "localhost" && base.port == 4319 && base.dial == "127.0.0.1:4319" && base.path == "/otlp/v1/logs"
+    let v6 = parse_otlp_endpoint("http://[::1]:4318") ?? OtlpEndpoint {}
+    assert v6.host == "::1" && v6.dial == "[::1]:4318" && v6.authority == "[::1]:4318"
+    assert otlp_endpoint_ok("")
+    assert !otlp_endpoint_ok("https://127.0.0.1:4318")
+    assert parse_otlp_endpoint("http://user@127.0.0.1:4318") is .None
+    assert parse_otlp_endpoint("http://127.0.0.1:4318?x=1") is .None
+    assert parse_otlp_endpoint("http://127.0.0.1:0") is .None
+    assert parse_otlp_endpoint("http://example.com:4318") is .None
+    let hs = parse_export_headers("Authorization=Bearer%20abc,X-Api-Key=s%2Fsecret,bad")
+    assert hs.len() == 2
+    assert hs[0].name == "Authorization" && hs[0].value == "Bearer abc"
+    assert hs[1].name == "X-Api-Key" && hs[1].value == "s/secret"
+    let shown = std.text.show(hs[0])
+    assert shown.contains("<REDACTED>") && !shown.contains("abc")
+}
+
+test "OTLP log export payload carries resource scope severity attributes and trace context" {
+    let e = LogEvent { event: EVENT_BATCH_PUBLISHED, level: LogLevel.Warn, msg: "say \"hi\"", fields: [("arteria.cdc.source.id", "siscred")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let s = LogSettings { service_name: "cdc-test", environment: "prod", instance_id: "node-a" }
+    let out = encode_otlp_logs([LogExportRecord { ts_ms: 1_766_707_200_000, event: e }], s)
+    assert out.starts_with("{\"resourceLogs\":[{")
+    assert out.contains("\"key\":\"service.name\",\"value\":{\"stringValue\":\"cdc-test\"}")
+    assert out.contains("\"key\":\"service.version\",\"value\":{\"stringValue\":\"0.1.0\"}")
+    assert out.contains("\"key\":\"service.instance.id\",\"value\":{\"stringValue\":\"node-a\"}")
+    assert out.contains("\"key\":\"deployment.environment.name\",\"value\":{\"stringValue\":\"prod\"}")
+    assert out.contains("\"scope\":{\"name\":\"arteria-cdc\",\"version\":\"0.1.0\"}")
+    assert out.contains("\"timeUnixNano\":\"1766707200000000000\"")
+    assert out.contains("\"severityNumber\":13,\"severityText\":\"WARN\"")
+    assert out.contains("\"body\":{\"stringValue\":\"say \\\"hi\\\"\"}")
+    assert out.contains("\"key\":\"event.name\",\"value\":{\"stringValue\":\"arteria.cdc.batch.published\"}")
+    assert out.contains("\"key\":\"arteria.cdc.source.id\",\"value\":{\"stringValue\":\"siscred\"}")
+    assert out.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"flags\":1")
+}
+
+test "export queue drops past capacity and counts while logger releases its sink" {
+    let q = LogExportQueue.new(2)
+    let h = q.sink()
+    let e = LogEvent.info(EVENT_ENGINE_STOPPED, "stopped", [])
+    h.record(1, e)
+    h.record(2, e)
+    h.record(3, e)
+    let log = Logger.with_sink(LogSettings {}, .Some(h))
+    log.close()
+    assert q.is_closed()
+    q.close()
+}
+
+test "traceparent parser accepts strict W3C values and rejects malformed headers" {
+    let t = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? TraceContext {}
+    assert t.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && t.span_id == "00f067aa0ba902b7" && t.trace_flags == 1
+    assert parse_traceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00  ").is_some()
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").is_some()
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("nope") is .None
+}

@@ -4,18 +4,18 @@ Lock {
       name: "arteria.client"
       url: "https://github.com/liidtke/arteria.git"
       version: "0.1.0"
-      commit: "2049250b0b7e8f8576df006d3ae751552632644b"
-      hash: "blake3:fc22ec4ee2c67dbae772c2f1a53eec07e9c4a899b8e6e7df42ca649726ac3c69"
+      commit: "30fce3960f5a789e97959948f521ee23ca1b3cf9"
+      hash: "blake3:3b386e5f323077cc9e0598261875c378cc56326e524c0ae7d04599bfdf1356c3"
       path: "client/blood"
-      deps: ["arteria.wire"]
-      caps: [.Clock, .Net, .Random]
+      deps: ["arteria.wire", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Random]
     }
     LockedDep {
       name: "arteria.wire"
       url: "https://github.com/liidtke/arteria.git"
       version: "0.1.0"
-      commit: "2049250b0b7e8f8576df006d3ae751552632644b"
-      hash: "blake3:ef44b3f8b179cb3b7b8481158efdb3b89b29217f53487b4f267d4893f8364002"
+      commit: "30fce3960f5a789e97959948f521ee23ca1b3cf9"
+      hash: "blake3:d0b3f7060af29ed1a96043057ec1e70fcb621eb3a02f50ca2ac6f18c9c958a36"
       path: "wire"
     }
     LockedDep {
@@ -113,6 +113,7 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
       commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
       hash: "blake3:4e404bf6519c07ed4a0746f857b697c0511b27ac3f58b47780401f0741fff9e1"
       path: "pkg/tls/io"

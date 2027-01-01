@@ -6,10 +6,59 @@
 /// only parses/hydrates CDC payloads and maps the decision to ACK/NACK.
 namespace arteria.cdc.hydrate
 
+/// Outcome of attempting to settle one delivery on the broker.
+@derive(Eq, Show)
+pub enum Settlement {
+    /// ACK/NACK was written to the connection. `outcome` is the hydration decision.
+    Settled(ConsumerOutcome)
+    /// Settlement could not be written (transient transport error). The connection was dropped
+    /// by the client and the unacked delivery will be redelivered after reconnect.
+    Deferred { outcome: ConsumerOutcome, reason: str }
+}
+
+/// True for settlement errors that a reconnect + broker redelivery can recover from. Fatal
+/// `Config`/`Protocol` failures and non-transient broker refusals still propagate.
+pub fn settlement_error_is_retryable(e: arteria.client.Error) -> bool {
+    match e {
+        .Io(_) => true,
+        .Closed(_, _) => true,
+        .Broker(code, _) => match code {
+            .ShuttingDown | .Internal | .Busy | .Full => true,
+            _ => false,
+        },
+        .Config(_) | .Protocol(_) => false,
+    }
+}
+
 /// Settles one broker delivery according to the CDC hydration outcome.
 ///
 /// `Ack`/`SkippedAck` -> ACK; `Retry` -> retry NACK; `DeadLetter` -> dead NACK. The generic
 /// client owns reconnects/retry policy; a missing blob or SHA-256 mismatch is never ACKed.
+/// A retryable ACK/NACK failure returns `Deferred` (the delivery stays unacked and will be
+/// redelivered). Fatal `Config`/`Protocol` errors still fail.
+pub fn CdcConsumer.settle_delivery_status(
+    c: CdcConsumer,
+    mut client: arteria.client.Client,
+    delivery: arteria.wire.Delivery,
+    should_hydrate: fn(arteria.cdc.Envelope) -> bool,
+    handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
+) -> Settlement
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    fails { arteria.client.Error }
+{
+    let tag = delivery.tag
+    let body_text: Result<str, std.Malformed> = try std.bytes.to_str(delivery.body)
+    let outcome = match body_text {
+        .Ok(body) => c.consume(body, should_hydrate, handle),
+        .Err(_) => ConsumerOutcome.DeadLetter("CDC envelope is not UTF-8"),
+    }
+    settle_outcome_status(mut client, tag, outcome)?
+}
+
+/// Compatibility wrapper around [[CdcConsumer.settle_delivery_status]]. Retryable settlement
+/// failures no longer abort the caller; the returned outcome is the hydration decision while the
+/// delivery remains unacked for redelivery. Use `settle_delivery_status` to distinguish settled
+/// from deferred deliveries.
 pub fn CdcConsumer.settle_delivery(
     c: CdcConsumer,
     mut client: arteria.client.Client,
@@ -17,48 +66,54 @@ pub fn CdcConsumer.settle_delivery(
     should_hydrate: fn(arteria.cdc.Envelope) -> bool,
     handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
 ) -> ConsumerOutcome
-    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { arteria.client.Error }
 {
-    let tag = delivery.tag
-    let body_text: Result<str, std.Malformed> = try std.bytes.to_str(delivery.body)
-    let body = match body_text {
-        .Ok(text) => text,
-        .Err(_) => {
-            client.nack(tag, true, "CDC envelope is not UTF-8", 0)?
-            return ConsumerOutcome.DeadLetter("CDC envelope is not UTF-8")
+    match c.settle_delivery_status(mut client, delivery, should_hydrate, handle)? {
+        .Settled(outcome) => outcome,
+        .Deferred { outcome, .. } => outcome,
+    }
+}
+
+/// Writes ACK/NACK for `outcome`; transient failures become `Deferred` so the caller can let the
+/// client reconnect and the broker redeliver. Fatal errors still propagate.
+priv fn settle_outcome_status(
+    mut client: arteria.client.Client,
+    tag: u64,
+    outcome: ConsumerOutcome,
+) -> Settlement
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    fails { arteria.client.Error }
+{
+    let kept = outcome.clone()
+    let sent: Result<(), arteria.client.Error> = try {
+        match outcome {
+            .Ack | .SkippedAck => client.ack(tag)?,
+            .Retry(reason) => client.nack(tag, false, reason, 0)?,
+            .DeadLetter(reason) => client.nack(tag, true, reason, 0)?,
+        }
+    }
+    match sent {
+        .Ok(_) => Settlement.Settled(kept),
+        .Err(e) => {
+            if settlement_error_is_retryable(e) {
+                Settlement.Deferred { outcome: kept, reason: std.text.show(e) }
+            } else {
+                fail e
+            }
         },
     }
-    let outcome = c.consume(body, should_hydrate, handle)
-    match outcome {
-        .Ack | .SkippedAck => client.ack(tag)?,
-        .Retry(reason) => client.nack(tag, false, reason, 0)?,
-        .DeadLetter(reason) => client.nack(tag, true, reason, 0)?,
-    }
-    outcome
 }
 
 /// Declares a subscription, subscribes with `credit`, and runs poll/consume/settle until
 /// `max_deliveries` is reached or, when no maximum is set, forever. Returns the number of
-/// deliveries processed. The caller owns and closes the linear client.
+/// deliveries settled (ACKed or NACKed) on the broker. The caller owns and closes the linear
+/// client.
 ///
 /// `poll_timeout_ms` is passed to `arteria.client.Client.next_delivery`; with a finite
-/// `max_deliveries`, a `None` delivery ends the loop so `--once`/tests do not spin.
-priv fn settle_outcome(
-    mut client: arteria.client.Client,
-    tag: u64,
-    outcome: ConsumerOutcome,
-) -> ()
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { arteria.client.Error }
-{
-    match outcome {
-        .Ack | .SkippedAck => client.ack(tag)?,
-        .Retry(reason) => client.nack(tag, false, reason, 0)?,
-        .DeadLetter(reason) => client.nack(tag, true, reason, 0)?,
-    }
-}
-
+/// `max_deliveries`, a `None` delivery ends the loop so `--once`/tests do not spin. A retryable
+/// settlement failure does not count the delivery and lets `next_delivery` reconnect so the
+/// broker redelivers it.
 pub fn CdcConsumer.run(
     c: CdcConsumer,
     mut client: arteria.client.Client,
@@ -70,7 +125,7 @@ pub fn CdcConsumer.run(
     should_hydrate: fn(arteria.cdc.Envelope) -> bool,
     handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
 ) -> u64
-    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { arteria.client.Error }
 {
     client.declare_subscription(subscription, topics)?
@@ -83,8 +138,11 @@ pub fn CdcConsumer.run(
         let next = client.next_delivery(.Some(poll_timeout_ms))?
         match next {
             .Some(delivery) => {
-                let _ = c.settle_delivery(mut client, delivery, should_hydrate, handle)?
-                processed += 1
+                let settled = c.settle_delivery_status(mut client, delivery, should_hydrate, handle)?
+                match settled {
+                    .Settled(_) => processed += 1,
+                    .Deferred { .. } => {},
+                }
             },
             .None => {
                 if max_deliveries is .Some(_) {
@@ -96,10 +154,11 @@ pub fn CdcConsumer.run(
     processed
 }
 
-
 /// Batch variant of [[CdcConsumer.run]]: collects up to `max_batch` deliveries available
-/// together, hydrates refs with one coalesced `MGET`, and settles each delivery in order.
-/// Non-UTF-8 bodies are dead-lettered immediately. Returns deliveries processed.
+/// together, hydrates refs with one coalesced `MGET`, then invokes the handler and settles each
+/// delivery in order. Non-UTF-8 bodies are dead-lettered. A retryable settlement failure stops
+/// settling the rest of the batch (leaving them unacked for redelivery) and is not counted.
+/// Returns deliveries settled.
 pub fn CdcConsumer.run_batch(
     c: CdcConsumer,
     mut client: arteria.client.Client,
@@ -112,7 +171,7 @@ pub fn CdcConsumer.run_batch(
     should_hydrate: fn(arteria.cdc.Envelope) -> bool,
     handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
 ) -> u64
-    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
     fails { arteria.client.Error }
 {
     client.declare_subscription(subscription, topics)?
@@ -142,29 +201,40 @@ pub fn CdcConsumer.run_batch(
             }
         }
         let tags = Vec.with_capacity<u64>(deliveries.len())
+        let slots: Vec<Option<PreparedDelivery>> = Vec.with_capacity<Option<PreparedDelivery>>(deliveries.len())
+        let valid_slots = Vec.with_capacity<u64>(deliveries.len())
         let bodies = Vec.with_capacity<str>(deliveries.len())
         for i in 0..deliveries.len() {
-            let tag = deliveries[i].tag
+            tags.push(deliveries[i].tag)
+            slots.push(.None)
             let body_text: Result<str, std.Malformed> = try std.bytes.to_str(deliveries[i].body)
             match body_text {
                 .Ok(body) => {
-                    tags.push(tag)
+                    valid_slots.push(i)
                     bodies.push(body)
                 },
-                .Err(_) => {
-                    client.nack(tag, true, "CDC envelope is not UTF-8", 0)?
-                    processed += 1
-                },
+                .Err(_) => {},
             }
         }
         if bodies.len() > 0 {
-            let outcomes = c.consume_batch(bodies.view_of(), should_hydrate, handle)
-            for i in 0..outcomes.len() {
-                settle_outcome(mut client, tags[i], outcomes[i].clone())?
+            let prepared = c.prepare_batch(bodies.view_of(), should_hydrate)
+            let j: u64 = 0
+            for item in move prepared {
+                slots[valid_slots[j]] = .Some(move item)
+                j += 1
             }
-            processed += bodies.len()
         }
-        if deliveries.len() == 0 { break }
+        for i in 0..slots.len() {
+            let item = std.mem.take(mut slots[i])
+            let outcome = match item {
+                .Some(prepared) => c.resolve_prepared(move prepared, handle),
+                .None => ConsumerOutcome.DeadLetter("CDC envelope is not UTF-8"),
+            }
+            match settle_outcome_status(mut client, tags[i], outcome)? {
+                .Settled(_) => processed += 1,
+                .Deferred { .. } => break,
+            }
+        }
     }
     processed
 }

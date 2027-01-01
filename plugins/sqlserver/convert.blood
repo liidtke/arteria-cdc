@@ -21,6 +21,40 @@ pub fn parse_capture_instances(rs: ResultSet) -> Vec<CaptureInstance> fails { ar
     out
 }
 
+/// One row of batched `cdc.change_tables` metadata with its retention floor.
+@derive(Eq, Show)
+pub struct CaptureMetadata {
+    pub name: str,
+    pub source_table: str,
+    pub start_lsn: str,
+    pub min_lsn: Option<str> = .None
+}
+
+/// Parses batched capture-instance metadata (`name`, `start_lsn`, `source_table`, `min_lsn`).
+pub fn parse_capture_metadata(rs: ResultSet) -> Vec<CaptureMetadata> fails { arteria.cdc.SourceError } {
+    let out = Vec.with_capacity<CaptureMetadata>(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.len() < 4 {
+            fail arteria.cdc.SourceError.Protocol("capture metadata row has fewer than 4 columns")
+        }
+        let .Some(name_cell) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture_instance") }
+        let .Some(lsn_cell) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture start_lsn") }
+        let .Some(table_cell) = row[2].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture source_table") }
+        let min_lsn: Option<str> = match row[3].clone() {
+            .Some(raw) => .Some(normalize_lsn(raw)?),
+            .None => .None,
+        }
+        out.push(CaptureMetadata {
+            name: name_cell,
+            source_table: table_cell,
+            start_lsn: normalize_lsn(lsn_cell)?,
+            min_lsn,
+        })
+    }
+    out
+}
+
 /// Builds a `TableLayout` from column-name/type and primary-key metadata result sets.
 pub fn layout_from_metadata(
     source: str,
@@ -92,6 +126,47 @@ pub fn rows_to_ct_rows(layout: TableLayout, rs: ResultSet) -> Vec<CtRow> fails {
     out
 }
 
+/// Consuming variant of `rows_to_ct_rows` for owned `ResultSet` batches: moves each cell `str`
+/// into its `CtRow`/`Value` slot with zero per-cell `.clone()`. Produces identical `CtRow` values.
+pub fn rows_to_ct_rows_move(layout: TableLayout, move rs: ResultSet) -> Vec<CtRow> fails { arteria.cdc.SourceError } {
+    let expected = 3 + layout.columns.len()
+    let col_count = layout.columns.len()
+    let out = Vec.with_capacity<CtRow>(rs.rows.len())
+    for row in move rs.rows {
+        if row.len() < expected {
+            fail arteria.cdc.SourceError.Protocol("CT row has fewer columns than schema")
+        }
+        let lsn_cell: Option<str> = .None
+        let seq_cell: Option<str> = .None
+        let op_cell: Option<str> = .None
+        let values = Vec.with_capacity<arteria.cdc.Value>(col_count)
+        let idx: u64 = 0
+        for cell in move row {
+            if idx == 0 {
+                lsn_cell = cell
+            } else if idx == 1 {
+                seq_cell = cell
+            } else if idx == 2 {
+                op_cell = cell
+            } else if idx - 3 < col_count {
+                values.push(parse_value_move(layout.type_at(idx - 3), cell)?)
+            }
+            idx += 1
+        }
+        let .Some(lsn_text) = lsn_cell else { fail arteria.cdc.SourceError.Protocol("NULL __$$start_lsn") }
+        let .Some(seq_text) = seq_cell else { fail arteria.cdc.SourceError.Protocol("NULL __$$seqval") }
+        let .Some(op_text) = op_cell else { fail arteria.cdc.SourceError.Protocol("NULL __$$operation") }
+        let lsn = normalize_lsn(lsn_text)?
+        let seqval = normalize_seqval(seq_text)?
+        let op = try { std.num.parse_u8(op_text.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid __$$operation"),
+            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("__$$operation overflow"),
+        }
+        out.push(CtRow { start_lsn: lsn, seqval, operation: op, values })
+    }
+    out
+}
+
 /// Extracts a non-null single scalar from `rs`, failing on empty/NULL.
 pub fn require_scalar(rs: ResultSet, what: str) -> str fails { arteria.cdc.SourceError } {
     if rs.rows.len() == 0 || rs.rows[0].len() == 0 {
@@ -107,4 +182,11 @@ pub fn require_scalar(rs: ResultSet, what: str) -> str fails { arteria.cdc.Sourc
 pub fn optional_scalar(rs: ResultSet) -> Option<str> {
     if rs.rows.len() == 0 || rs.rows[0].len() == 0 { return .None }
     return rs.rows[0][0].clone()
+}
+
+/// Maps a `sys.fn_cdc_get_max_lsn()` scalar result to a normalized 20-char LSN, or `None` when
+/// SQL Server returned NULL/empty.
+pub fn max_lsn_from_result(rs: ResultSet) -> Option<str> fails { arteria.cdc.SourceError } {
+    let raw = optional_scalar(rs) ?? return .None
+    .Some(normalize_lsn(raw)?)
 }

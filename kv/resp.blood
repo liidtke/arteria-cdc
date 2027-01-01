@@ -44,6 +44,36 @@ priv fn ttl_text(ttl_ms: u64) -> str {
     s
 }
 
+/// Maximum writes queued into one `MULTI`/`EXEC` sub-batch.
+pub const RESP_MANY_MAX_WRITES: u64 = 64
+/// Maximum checkpoint CAS scripts queued into one pipelined `MULTI`/`EXEC` sub-batch.
+pub const RESP_CAS_MANY_MAX_OPS: u64 = 512
+/// Estimated byte ceiling for one `MULTI`/`EXEC` sub-batch (key + value + per-command overhead).
+pub const RESP_MANY_MAX_EST_BYTES: u64 = 4 * 1024 * 1024
+/// Bounded startup connect attempts for [[RespKv.open]].
+pub const RESP_OPEN_MAX_ROUNDS: u64 = 8
+/// Total startup retry budget for [[RespKv.open]] while endpoints are booting.
+pub const RESP_OPEN_DEADLINE_NS: u64 = 5_000_000_000
+priv const RESP_OPEN_BASE_DELAY_MS: u64 = 100
+priv const RESP_OPEN_MAX_DELAY_MS: u64 = 1_000
+
+priv fn is_transport_error(e: redis.Error) -> bool {
+    match e {
+        .Io(_) => true,
+        .Timeout(_) => true,
+        .Closed => true,
+        .Protocol(.UnexpectedEof) => true,
+        _ => false,
+    }
+}
+
+priv fn open_backoff_ms(failures: u64) -> u64 {
+    let exponent = if failures > 0 { failures - 1 } else { 0 }
+    let shift = if exponent > 4 { 4 } else { exponent }
+    let delay = RESP_OPEN_BASE_DELAY_MS.saturating_mul(1u64 << shift)
+    std.num.min(delay, RESP_OPEN_MAX_DELAY_MS)
+}
+
 /// Linear multi-endpoint RESP KV client.
 pub linear struct RespKv {
     priv urls: Vec<str>,
@@ -51,7 +81,8 @@ pub linear struct RespKv {
     priv client: Option<redis.Client>,
 }
 
-/// Opens a RESP KV handle, connecting to the first reachable endpoint.
+/// Opens a RESP KV handle, connecting to the first reachable endpoint. Retries across all
+/// endpoints with bounded exponential backoff (about 5 s total) while servers are still booting.
 pub fn RespKv.open(move urls: Vec<str>) -> RespKv
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
@@ -59,16 +90,34 @@ pub fn RespKv.open(move urls: Vec<str>) -> RespKv
     if urls.len() == 0 {
         fail arteria.cdc.KvError.Invalid("RESP KV requires at least one endpoint URL")
     }
+    let deadline_ns = std.sys.Clock.now().saturating_add(RESP_OPEN_DEADLINE_NS)
     let last_err: arteria.cdc.KvError = .Unavailable
-    for i in 0..urls.len() {
-        let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(urls[i])
-        match connected {
-            .Ok(client) => {
-                return RespKv { urls, next: i, client: .Some(client) }
-            },
-            .Err(e) => {
-                last_err = map_redis_error(e)
-            },
+    let failures: u64 = 0
+    while failures < RESP_OPEN_MAX_ROUNDS {
+        let saw_retryable = false
+        for i in 0..urls.len() {
+            let connected: Result<redis.Client, redis.Error> = try redis.Client.connect_url(urls[i])
+            match connected {
+                .Ok(client) => {
+                    return RespKv { urls, next: i, client: .Some(client) }
+                },
+                .Err(e) => {
+                    let retryable = is_transport_error(e)
+                    last_err = map_redis_error(move e)
+                    if retryable { saw_retryable = true }
+                },
+            }
+        }
+        if !saw_retryable { break }
+        failures += 1
+        if failures >= RESP_OPEN_MAX_ROUNDS { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let delay_ns = open_backoff_ms(failures).saturating_mul(1_000_000)
+        let remaining_ns = deadline_ns - now
+        let sleep_ns = if delay_ns < remaining_ns { delay_ns } else { remaining_ns }
+        if sleep_ns > 0 {
+            std.sys.Clock.sleep(std.time.nanos(sleep_ns))
         }
     }
     fail last_err
@@ -152,121 +201,176 @@ pub fn RespKv.put_if_absent(mut s: RespKv, key: str, value: [u8], ttl_ms: u64) -
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let result: Result<bool, redis.Error> = try {
-        let options = redis.SetOptions { nx: true, px_millis: if ttl_ms > 0 { .Some(ttl_ms) } else { .None } }
-        let reply = client.set_with(key, value, options)?
-        !reply.is_null()
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let result: Result<bool, redis.Error> = try {
+            let options = redis.SetOptions { nx: true, px_millis: if ttl_ms > 0 { .Some(ttl_ms) } else { .None } }
+            let reply = client.set_with(key, value, options)?
+            !reply.is_null()
+        }
+        match result {
+            .Ok(inserted) => {
+                finish_ok(mut s, move client)
+                return inserted
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(inserted) => {
-            finish_ok(mut s, move client)
-            inserted
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
-/// Atomically stores every write in one pipelined `MULTI`/`EXEC` transaction
-/// (`SET key value NX [PX ttl]` per entry). The transaction keeps all writes in one server
-/// batch so durable (`WAL sync`) stores pay one sync instead of one per blob. Returns one
-/// inserted flag per write in input order.
+/// Executes one bounded `MULTI`/`EXEC` sub-batch. Replies are fully inspected before the
+/// connection is considered healthy; any server error or malformed/null EXEC drops and rotates
+/// the connection. Transport errors are retried once on a fresh connection.
+priv fn run_multi_batch(mut s: RespKv, writes: [arteria.cdc.KvWrite]) -> Vec<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { arteria.cdc.KvError }
+{
+    let write_count = writes.len()
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let cap: u64 = 128
+        for i in 0..write_count {
+            cap += writes[i].key.len() + writes[i].value.len() + 96
+        }
+        let pipe = redis.Pipeline.with_capacity(cap)
+        pipe.cmd([redis.Arg.Str("MULTI")])
+        for i in 0..write_count {
+            let w = writes[i]
+            if w.ttl_ms > 0 {
+                let args: [redis.Arg; 6] = [
+                    .Str("SET"),
+                    .Str(w.key.clone()),
+                    .Bytes(std.slice.to_vec(w.value)),
+                    .Str("NX"),
+                    .Str("PX"),
+                    .Uint(w.ttl_ms),
+                ]
+                pipe.cmd(args)
+            } else {
+                let args: [redis.Arg; 4] = [
+                    .Str("SET"),
+                    .Str(w.key.clone()),
+                    .Bytes(std.slice.to_vec(w.value)),
+                    .Str("NX"),
+                ]
+                pipe.cmd(args)
+            }
+        }
+        pipe.cmd([redis.Arg.Str("EXEC")])
+        let result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error> = try {
+            client.exec_pipeline(move pipe)?
+        }
+        let replies = match result {
+            .Ok(values) => values,
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
+        let expected = write_count + 2
+        let inspected: Result<Vec<bool>, arteria.cdc.KvError> = try {
+            if replies.len() != expected {
+                fail arteria.cdc.KvError.Io("transaction reply count mismatch")
+            }
+            let out = Vec.with_capacity<bool>(write_count)
+            let index: u64 = 0
+            for reply in move replies {
+                match move reply {
+                    .Err(e) => fail map_redis_error(redis.Error.Server(move e)),
+                    .Ok(value) => {
+                        if index == 0 {
+                            match move value {
+                                .SimpleString(status) => {
+                                    if status != "OK" { fail arteria.cdc.KvError.Io("transaction begin failed") }
+                                },
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("transaction begin failed"),
+                            }
+                        } else if index + 1 == expected {
+                            let exec_values: Vec<redis.Value> = match move value {
+                                .Array(values) => values,
+                                .Null => fail arteria.cdc.KvError.Io("transaction aborted"),
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("transaction exec reply invalid"),
+                            }
+                            if exec_values.len() != write_count {
+                                fail arteria.cdc.KvError.Io("transaction exec reply count mismatch")
+                            }
+                            for item in move exec_values {
+                                match move item {
+                                    .Null => out.push(false),
+                                    .SimpleString(_) => out.push(true),
+                                    .Bulk(_) => out.push(true),
+                                    .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                    .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                    _ => fail arteria.cdc.KvError.Io("transaction exec element invalid"),
+                                }
+                            }
+                        } else {
+                            match move value {
+                                .SimpleString(_) => (),
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("transaction queue reply invalid"),
+                            }
+                        }
+                    },
+                }
+                index += 1
+            }
+            out
+        }
+        match inspected {
+            .Ok(out) => {
+                finish_ok(mut s, move client)
+                return out
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                fail e
+            },
+        }
+    }
+    fail arteria.cdc.KvError.Unavailable
+}
+
+/// Atomically stores every write in bounded pipelined `MULTI`/`EXEC` sub-batches
+/// (`SET key value NX [PX ttl]` per entry), splitting at <=64 writes and <=4 MiB estimated bytes
+/// per transaction. Returns one inserted flag per write in input order. Partially applied
+/// sub-batches are safe because `SET NX` is idempotent on caller retry.
 pub fn RespKv.put_if_absent_many(mut s: RespKv, writes: [arteria.cdc.KvWrite]) -> Vec<bool>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    if writes.len() == 0 { return [] }
-    let write_count = writes.len()
-    let client = take_client(mut s)?
-    let cap: u64 = 128
-    for i in 0..write_count {
-        cap += writes[i].key.len() + writes[i].value.len() + 96
-    }
-    let pipe = redis.Pipeline.with_capacity(cap)
-    pipe.cmd([redis.Arg.Str("MULTI")])
-    for i in 0..write_count {
-        let w = writes[i]
-        if w.ttl_ms > 0 {
-            let args: [redis.Arg; 6] = [
-                .Str("SET"),
-                .Str(w.key.clone()),
-                .Bytes(std.slice.to_vec(w.value)),
-                .Str("NX"),
-                .Str("PX"),
-                .Uint(w.ttl_ms),
-            ]
-            pipe.cmd(args)
-        } else {
-            let args: [redis.Arg; 4] = [
-                .Str("SET"),
-                .Str(w.key.clone()),
-                .Bytes(std.slice.to_vec(w.value)),
-                .Str("NX"),
-            ]
-            pipe.cmd(args)
+    let total = writes.len()
+    if total == 0 { return [] }
+    let out = Vec.with_capacity<bool>(total)
+    let start: u64 = 0
+    while start < total {
+        let estimated: u64 = 0
+        let end: u64 = start
+        while end < total && end - start < RESP_MANY_MAX_WRITES {
+            let write_est = writes[end].key.len().saturating_add(writes[end].value.len()).saturating_add(96)
+            if end > start && estimated.saturating_add(write_est) > RESP_MANY_MAX_EST_BYTES {
+                break
+            }
+            estimated = estimated.saturating_add(write_est)
+            end += 1
         }
-    }
-    pipe.cmd([redis.Arg.Str("EXEC")])
-    let result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error> = try {
-        client.exec_pipeline(move pipe)?
-    }
-    let replies = match result {
-        .Ok(values) => values,
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
-    let expected = write_count + 2
-    if replies.len() != expected {
-        finish_err(mut s, move client)
-        fail arteria.cdc.KvError.Io("transaction reply count mismatch")
-    }
-    finish_ok(mut s, move client)
-    let out = Vec.with_capacity<bool>(write_count)
-    let index: u64 = 0
-    for reply in move replies {
-        match move reply {
-            .Err(e) => fail map_redis_error(redis.Error.Server(move e)),
-            .Ok(value) => {
-                if index == 0 {
-                    match move value {
-                        .SimpleString(status) => {
-                            if status != "OK" { fail arteria.cdc.KvError.Io("transaction begin failed") }
-                        },
-                        _ => fail arteria.cdc.KvError.Io("transaction begin failed"),
-                    }
-                } else if index + 1 == expected {
-                    let exec_values: Vec<redis.Value> = match move value {
-                        .Array(values) => values,
-                        .Null => fail arteria.cdc.KvError.Io("transaction aborted"),
-                        _ => fail arteria.cdc.KvError.Io("transaction exec reply invalid"),
-                    }
-                    if exec_values.len() != write_count {
-                        fail arteria.cdc.KvError.Io("transaction exec reply count mismatch")
-                    }
-                    for item in move exec_values {
-                        match move item {
-                            .Null => out.push(false),
-                            .SimpleString(_) => out.push(true),
-                            .Bulk(_) => out.push(true),
-                            .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                            .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                            _ => fail arteria.cdc.KvError.Io("transaction exec element invalid"),
-                        }
-                    }
-                } else {
-                    match move value {
-                        .SimpleString(_) => (),
-                        _ => fail arteria.cdc.KvError.Io("transaction queue reply invalid"),
-                    }
-                }
-            },
+        let chunk: [arteria.cdc.KvWrite] = writes[start..end]
+        let batch = run_multi_batch(mut s, chunk)?
+        for value in batch {
+            out.push(value)
         }
-        index += 1
+        start = end
     }
     out
 }
@@ -276,20 +380,24 @@ pub fn RespKv.get(mut s: RespKv, key: str) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let result: Result<Option<Vec<u8>>, redis.Error> = try {
-        client.get(key)?
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let result: Result<Option<Vec<u8>>, redis.Error> = try {
+            client.get(key)?
+        }
+        match result {
+            .Ok(value) => {
+                finish_ok(mut s, move client)
+                return value
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(value) => {
-            finish_ok(mut s, move client)
-            value
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 /// Batched `MGET` for chunked blobs (consumer helper).
@@ -297,20 +405,24 @@ pub fn RespKv.get_many(mut s: RespKv, keys: [str]) -> Vec<Option<Vec<u8>>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let result: Result<Vec<Option<Vec<u8>>>, redis.Error> = try {
-        client.mget(keys)?
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let result: Result<Vec<Option<Vec<u8>>>, redis.Error> = try {
+            client.mget(keys)?
+        }
+        match result {
+            .Ok(values) => {
+                finish_ok(mut s, move client)
+                return values
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(values) => {
-            finish_ok(mut s, move client)
-            values
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 /// Deletes `key`, returning true when it existed.
@@ -318,20 +430,24 @@ pub fn RespKv.delete(mut s: RespKv, key: str) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let result: Result<bool, redis.Error> = try {
-        client.del(key)? > 0
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let result: Result<bool, redis.Error> = try {
+            client.del(key)? > 0
+        }
+        match result {
+            .Ok(deleted) => {
+                finish_ok(mut s, move client)
+                return deleted
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(deleted) => {
-            finish_ok(mut s, move client)
-            deleted
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 /// Atomic compare-and-swap via Lua on one key.
@@ -339,32 +455,187 @@ pub fn RespKv.cas(mut s: RespKv, key: str, expected: Option<Vec<u8>>, new_value:
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
     let has_expected = expected is .Some(_)
-    let args = Vec.with_capacity<redis.Arg>(if has_expected { 8 } else { 7 })
-    args.push(.Str("EVAL"))
-    args.push(.Str(cas_script(has_expected)))
-    args.push(.Str("1"))
-    args.push(.Str(key.clone()))
-    args.push(.Str(ttl_text(ttl_ms)))
-    if expected is .Some(prev) {
-        args.push(.Bytes(prev.clone()))
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let args = Vec.with_capacity<redis.Arg>(if has_expected { 8 } else { 7 })
+        args.push(.Str("EVAL"))
+        args.push(.Str(cas_script(has_expected)))
+        args.push(.Str("1"))
+        args.push(.Str(key.clone()))
+        args.push(.Str(ttl_text(ttl_ms)))
+        if expected is .Some(prev) {
+            args.push(.Bytes(prev.clone()))
+        }
+        args.push(.Bytes(std.slice.to_vec(new_value)))
+        let result: Result<bool, redis.Error> = try {
+            let reply = client.cmd(args.view_of())?
+            reply.into_i64()? == 1
+        }
+        match result {
+            .Ok(swapped) => {
+                finish_ok(mut s, move client)
+                return swapped
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    args.push(.Bytes(std.slice.to_vec(new_value)))
-    let result: Result<bool, redis.Error> = try {
-        let reply = client.cmd(args.view_of())?
-        reply.into_i64()? == 1
+    fail arteria.cdc.KvError.Unavailable
+}
+
+/// Executes one bounded `MULTI`/`EXEC` sub-batch of per-key Lua CAS scripts. Returns one
+/// swapped flag per op in input order. Replies are fully inspected before the connection is
+/// reused; server errors or malformed EXEC replies drop and rotate the connection. Transport
+/// errors are retried once on a fresh connection (safe: a re-run CAS script whose key already
+/// reached `value` simply returns `0`, and callers verify already-equal checkpoints).
+priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { arteria.cdc.KvError }
+{
+    let op_count = ops.len()
+    let script_present = cas_script(true)
+    let script_absent = cas_script(false)
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let cap: u64 = 128
+        for i in 0..op_count {
+            cap += ops[i].key.len() + ops[i].value.len() + 600
+        }
+        let pipe = redis.Pipeline.with_capacity(cap)
+        pipe.cmd([redis.Arg.Str("MULTI")])
+        for i in 0..op_count {
+            let op = ops[i]
+            let args = Vec.with_capacity<redis.Arg>(if op.expected is .Some(_) { 8 } else { 7 })
+            args.push(.Str("EVAL"))
+            args.push(.Str(if op.expected is .Some(_) { script_present.clone() } else { script_absent.clone() }))
+            args.push(.Str("1"))
+            args.push(.Str(op.key.clone()))
+            args.push(.Str(ttl_text(op.ttl_ms)))
+            if op.expected is .Some(prev) {
+                args.push(.Bytes(prev.clone()))
+            }
+            args.push(.Bytes(std.slice.to_vec(op.value)))
+            pipe.cmd(args.view_of())
+        }
+        pipe.cmd([redis.Arg.Str("EXEC")])
+        let result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error> = try {
+            client.exec_pipeline(move pipe)?
+        }
+        let replies = match result {
+            .Ok(values) => values,
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
+        let expected = op_count + 2
+        let inspected: Result<Vec<bool>, arteria.cdc.KvError> = try {
+            if replies.len() != expected {
+                fail arteria.cdc.KvError.Io("cas transaction reply count mismatch")
+            }
+            let out = Vec.with_capacity<bool>(op_count)
+            let index: u64 = 0
+            for reply in move replies {
+                match move reply {
+                    .Err(e) => fail map_redis_error(redis.Error.Server(move e)),
+                    .Ok(value) => {
+                        if index == 0 {
+                            match move value {
+                                .SimpleString(status) => {
+                                    if status != "OK" { fail arteria.cdc.KvError.Io("cas transaction begin failed") }
+                                },
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("cas transaction begin failed"),
+                            }
+                        } else if index + 1 == expected {
+                            let exec_values: Vec<redis.Value> = match move value {
+                                .Array(values) => values,
+                                .Null => fail arteria.cdc.KvError.Io("cas transaction aborted"),
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("cas transaction exec reply invalid"),
+                            }
+                            if exec_values.len() != op_count {
+                                fail arteria.cdc.KvError.Io("cas transaction exec reply count mismatch")
+                            }
+                            for item in move exec_values {
+                                match move item {
+                                    .Int(n) => out.push(n == 1),
+                                    .Bool(b) => out.push(b),
+                                    .Null => out.push(false),
+                                    .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                    .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                    _ => fail arteria.cdc.KvError.Io("cas transaction exec element invalid"),
+                                }
+                            }
+                        } else {
+                            match move value {
+                                .SimpleString(_) => (),
+                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                _ => fail arteria.cdc.KvError.Io("cas transaction queue reply invalid"),
+                            }
+                        }
+                    },
+                }
+                index += 1
+            }
+            out
+        }
+        match inspected {
+            .Ok(out) => {
+                finish_ok(mut s, move client)
+                return out
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                fail e
+            },
+        }
     }
-    match result {
-        .Ok(swapped) => {
-            finish_ok(mut s, move client)
-            swapped
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
+    fail arteria.cdc.KvError.Unavailable
+}
+
+/// Batched atomic CAS for checkpoint keys, pipelined as `MULTI`/`EXEC` Lua `EVAL` sub-batches
+/// (`<=512` ops and `<=4 MiB` estimated bytes per transaction). Each key's compare-and-swap stays
+/// atomic on the server while one Kvrocks transaction commits the whole sub-batch with one WAL
+/// sync instead of one fsync per key. Returns one swapped flag per input op. Sub-batches already
+/// committed before a failure are safe to retry: already-advanced keys report `false` and callers
+/// verify already-equal values before treating them as conflicts.
+pub fn RespKv.cas_many(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { arteria.cdc.KvError }
+{
+    let total = ops.len()
+    if total == 0 { return [] }
+    let out = Vec.with_capacity<bool>(total)
+    let start: u64 = 0
+    while start < total {
+        let estimated: u64 = 0
+        let end: u64 = start
+        while end < total && end - start < RESP_CAS_MANY_MAX_OPS {
+            let exp_len = if ops[end].expected is .Some(b) { b.len() } else { 0 }
+            let op_est = ops[end].key.len().saturating_add(ops[end].value.len()).saturating_add(exp_len).saturating_add(600)
+            if end > start && estimated.saturating_add(op_est) > RESP_MANY_MAX_EST_BYTES {
+                break
+            }
+            estimated = estimated.saturating_add(op_est)
+            end += 1
+        }
+        let chunk: [arteria.cdc.KvCas] = ops[start..end]
+        let batch = run_cas_multi_batch(mut s, chunk)?
+        for value in batch {
+            out.push(value)
+        }
+        start = end
     }
+    out
 }
 
 /// Renews a lease only while the stored owner matches `owner`.
@@ -372,28 +643,32 @@ pub fn RespKv.renew_lease(mut s: RespKv, key: str, owner: str, ttl_ms: u64) -> b
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let args = Vec.with_capacity<redis.Arg>(7)
-    args.push(.Str("EVAL"))
-    args.push(.Str(LEASE_RENEW_SCRIPT))
-    args.push(.Str("1"))
-    args.push(.Str(key.clone()))
-    args.push(.Str(owner.clone()))
-    args.push(.Str(ttl_text(ttl_ms)))
-    let result: Result<bool, redis.Error> = try {
-        let reply = client.cmd(args.view_of())?
-        reply.into_i64()? == 1
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let args = Vec.with_capacity<redis.Arg>(7)
+        args.push(.Str("EVAL"))
+        args.push(.Str(LEASE_RENEW_SCRIPT))
+        args.push(.Str("1"))
+        args.push(.Str(key.clone()))
+        args.push(.Str(owner.clone()))
+        args.push(.Str(ttl_text(ttl_ms)))
+        let result: Result<bool, redis.Error> = try {
+            let reply = client.cmd(args.view_of())?
+            reply.into_i64()? == 1
+        }
+        match result {
+            .Ok(renewed) => {
+                finish_ok(mut s, move client)
+                return renewed
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(renewed) => {
-            finish_ok(mut s, move client)
-            renewed
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 /// Atomically releases a lease only while the stored owner matches `owner`.
@@ -401,27 +676,31 @@ pub fn RespKv.release_lease(mut s: RespKv, key: str, owner: str) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
 {
-    let client = take_client(mut s)?
-    let args = Vec.with_capacity<redis.Arg>(5)
-    args.push(.Str("EVAL"))
-    args.push(.Str(LEASE_RELEASE_SCRIPT))
-    args.push(.Str("1"))
-    args.push(.Str(key.clone()))
-    args.push(.Str(owner.clone()))
-    let result: Result<bool, redis.Error> = try {
-        let reply = client.cmd(args.view_of())?
-        reply.into_i64()? == 1
+    loop (attempt: u64 = 0) {
+        let client = take_client(mut s)?
+        let args = Vec.with_capacity<redis.Arg>(5)
+        args.push(.Str("EVAL"))
+        args.push(.Str(LEASE_RELEASE_SCRIPT))
+        args.push(.Str("1"))
+        args.push(.Str(key.clone()))
+        args.push(.Str(owner.clone()))
+        let result: Result<bool, redis.Error> = try {
+            let reply = client.cmd(args.view_of())?
+            reply.into_i64()? == 1
+        }
+        match result {
+            .Ok(released) => {
+                finish_ok(mut s, move client)
+                return released
+            },
+            .Err(e) => {
+                finish_err(mut s, move client)
+                if attempt == 0 && is_transport_error(e) { continue(1) }
+                fail map_redis_error(e)
+            },
+        }
     }
-    match result {
-        .Ok(released) => {
-            finish_ok(mut s, move client)
-            released
-        },
-        .Err(e) => {
-            finish_err(mut s, move client)
-            fail map_redis_error(e)
-        },
-    }
+    fail arteria.cdc.KvError.Unavailable
 }
 
 /// Closes the active RESP connection.

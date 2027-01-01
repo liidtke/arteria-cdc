@@ -1,0 +1,370 @@
+/// Multi-table SQL Server CDC source sharing one ODBC connection, one cycle max-LSN query and
+/// batched capture-instance/retention metadata across many tables.
+namespace arteria.cdc.sqlserver
+
+/// One configured table/capture-instance descriptor in a multi-table source.
+@derive(Eq, Show)
+pub struct TableDescriptor {
+    pub table: str
+    pub capture_instance: str
+}
+
+/// Configuration for a multi-table SQL Server source handle.
+@derive(Eq, Show)
+pub struct MultiConfig {
+    pub connection_string: str
+    pub source_id: str
+    pub tables: Vec<TableDescriptor>
+    /// Automatic batched metadata refresh cadence in poll cycles (`0` = explicit refresh only).
+    pub metadata_refresh_cycles: u64 = 1
+}
+
+/// Validates multi-table configuration identifiers and rejects duplicate tables/instances.
+pub fn MultiConfig.validate(c: MultiConfig) fails { arteria.cdc.SourceError } {
+    if c.source_id.len() == 0 || c.connection_string.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("SQL Server multi-source config has empty source_id or connection_string")
+    }
+    if c.tables.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("SQL Server multi-source config has no tables")
+    }
+    for i in 0..c.tables.len() {
+        let d = c.tables[i]
+        if d.table.len() == 0 || d.capture_instance.len() == 0 {
+            fail arteria.cdc.SourceError.Unsupported("SQL Server table descriptor has empty table or capture_instance")
+        }
+        if !validate_identifier(d.capture_instance) {
+            fail arteria.cdc.SourceError.Unsupported("unsafe capture_instance")
+        }
+        let _ = quote_qualified(d.table)?
+        for j in 0..i {
+            if std.text.eq_ignore_ascii_case(c.tables[j].capture_instance, d.capture_instance) {
+                fail arteria.cdc.SourceError.Unsupported("duplicate capture_instance in multi-table config")
+            }
+            if std.text.eq_ignore_ascii_case(c.tables[j].table, d.table) {
+                fail arteria.cdc.SourceError.Unsupported("duplicate table in multi-table config")
+            }
+        }
+    }
+}
+
+/// Result of one shared poll cycle: one queried max LSN and optional metadata refresh events.
+@derive(Eq, Show)
+pub struct CycleInfo {
+    pub max_lsn: str
+    pub metadata_refreshed: bool
+    pub metadata: Vec<TableCaptureStatus> = []
+}
+
+priv fn zero_cursor() -> CtCursor {
+    CtCursor { lsn: "00000000000000000000", seqval: "00000000000000000000", operation: 0 }
+}
+
+priv fn read_capture_metadata(
+    conn: std.ffi.MutPtr<u8>,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<CaptureMetadata> needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let rs = query_result_into(conn, change_tables_metadata_sql(), 100_000, mut scratch)?
+    parse_capture_metadata(rs)?
+}
+
+priv fn require_active_statuses(statuses: [TableCaptureStatus]) -> () fails { arteria.cdc.SourceError } {
+    for i in 0..statuses.len() {
+        match statuses[i].event.clone() {
+            .Active => (),
+            .Missing => fail arteria.cdc.SourceError.Rejected("capture instance '${statuses[i].configured_instance}' is missing for table '${statuses[i].table}'"),
+            .Rotated { from, to } => fail arteria.cdc.SourceError.Rejected("capture instance '${from}' was rotated to '${to}'"),
+            .PendingRotation { active, newer } => fail arteria.cdc.SourceError.Rejected("capture instance '${active}' has pending rotation to '${newer}'"),
+        }
+    }
+}
+
+priv fn blocked_reason(status: TableCaptureStatus) -> Option<str> {
+    match status.event {
+        .Active => .None,
+        .Missing => .Some("capture instance '${status.configured_instance}' is missing for table '${status.table}'"),
+        .Rotated { from, to } => .Some("capture instance '${from}' was rotated to '${to}'"),
+        .PendingRotation { active, newer } => .Some("capture instance '${active}' has pending rotation to '${newer}'"),
+    }
+}
+
+priv struct MultiTableState {
+    descriptor: TableDescriptor,
+    layout: TableLayout,
+    pending: Option<CtRow>,
+    pending_after: Option<CtCursor>,
+    cursor: CtCursor,
+    status: TableCaptureStatus,
+}
+
+/// Linear multi-table SQL Server source sharing one ODBC connection across all tables.
+pub linear struct SqlServerMultiSource {
+    priv conn: std.ffi.MutPtr<u8>,
+    pub config: MultiConfig,
+    priv tables: Vec<MultiTableState>,
+    priv scratch: std.bytes.Bytes,
+    priv cycle_max_lsn: Option<str>,
+    priv cycles_since_metadata: u64,
+    priv snapshot_tx: bool,
+    priv snapshot_tx_table: Option<u64>,
+}
+
+/// Opens one ODBC connection, loads batched capture metadata and validates/loads every table
+/// layout. Fails if any configured instance is missing, rotated or has a pending rotation.
+pub fn SqlServerMultiSource.open(config: MultiConfig) -> SqlServerMultiSource needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    MultiConfig.validate(config)?
+    let conn = connect(config.connection_string)?
+    errdefer disconnect(conn)
+    let scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
+    let metadata = read_capture_metadata(conn, mut scratch)?
+    let statuses = detect_table_captures(config.tables.view_of(), metadata.view_of())
+    require_active_statuses(statuses.view_of())?
+    let max_opt = read_max_lsn(conn, mut scratch)?
+    let .Some(_) = max_opt else {
+        fail arteria.cdc.SourceError.Rejected("CDC is not enabled or has no max LSN")
+    }
+    let states = Vec.with_capacity<MultiTableState>(config.tables.len())
+    for i in 0..config.tables.len() {
+        let desc = config.tables[i]
+        let layout = load_layout(conn, config.source_id, desc.table, desc.capture_instance, mut scratch)?
+        states.push(MultiTableState {
+            descriptor: desc.clone(),
+            layout,
+            pending: .None,
+            pending_after: .None,
+            cursor: zero_cursor(),
+            status: statuses[i].clone(),
+        })
+    }
+    SqlServerMultiSource {
+        conn,
+        config: config.clone(),
+        tables: states,
+        scratch,
+        cycle_max_lsn: .None,
+        cycles_since_metadata: 0,
+        snapshot_tx: false,
+        snapshot_tx_table: .None,
+    }
+}
+
+/// Verifies snapshot isolation, shared max-LSN readability and all capture instances/metadata,
+/// refreshing cached retention floors and detecting rotation/missing events.
+pub fn SqlServerMultiSource.validate(mut s: SqlServerMultiSource) -> () needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let statuses = SqlServerMultiSource.refresh_metadata(mut s)?
+    require_active_statuses(statuses.view_of())?
+    let max_opt = read_max_lsn(s.conn, mut s.scratch)?
+    let .Some(_) = max_opt else {
+        fail arteria.cdc.SourceError.Rejected("CDC is not enabled or has no max LSN")
+    }
+    verify_snapshot_isolation(s.conn, mut s.scratch)?
+}
+
+/// Queries batched `cdc.change_tables` + `sys.fn_cdc_get_min_lsn` metadata once and updates every
+/// table's cached retention floor/capture status. Returns per-table statuses including rotation
+/// and missing events; non-active events block polling that table until handled.
+pub fn SqlServerMultiSource.refresh_metadata(mut s: SqlServerMultiSource) -> Vec<TableCaptureStatus> needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let metadata = read_capture_metadata(s.conn, mut s.scratch)?
+    let statuses = detect_table_captures(s.config.tables.view_of(), metadata.view_of())
+    for i in 0..statuses.len() {
+        s.tables[i].status = statuses[i].clone()
+    }
+    s.cycles_since_metadata = 0
+    statuses
+}
+
+/// Starts a poll cycle: queries `sys.fn_cdc_get_max_lsn()` once, stores it for shared per-table
+/// polls, and refreshes batched metadata when the configured interval is due.
+pub fn SqlServerMultiSource.begin_cycle(mut s: SqlServerMultiSource) -> CycleInfo needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let max_opt = read_max_lsn(s.conn, mut s.scratch)?
+    let .Some(max_lsn) = max_opt else {
+        fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
+    }
+    s.cycle_max_lsn = .Some(max_lsn.clone())
+    s.cycles_since_metadata += 1
+    let interval = s.config.metadata_refresh_cycles
+    if interval > 0 && s.cycles_since_metadata >= interval {
+        let statuses = SqlServerMultiSource.refresh_metadata(mut s)?
+        return CycleInfo { max_lsn, metadata_refreshed: true, metadata: statuses }
+    }
+    CycleInfo { max_lsn, metadata_refreshed: false, metadata: [] }
+}
+
+/// Polls one table using the shared connection and the cached cycle max LSN (no per-poll
+/// `fn_cdc_get_max_lsn`/`min_lsn` query). `from` is authoritative and `(3, 4)` pairing carries
+/// trailing before-images per table without splitting updates across batch boundaries.
+pub fn SqlServerMultiSource.poll_table(
+    mut s: SqlServerMultiSource,
+    table_index: u64,
+    from: arteria.cdc.Position,
+    max_events: u64,
+    max_bytes: u64,
+) -> arteria.cdc.Batch needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    if table_index >= s.tables.len() {
+        fail arteria.cdc.SourceError.Unsupported("multi-source table_index out of range")
+    }
+    let .Some(max_lsn_value) = s.cycle_max_lsn else {
+        fail arteria.cdc.SourceError.Rejected("begin_cycle must be called before poll_table")
+    }
+    match blocked_reason(s.tables[table_index].status) {
+        .Some(reason) => fail arteria.cdc.SourceError.Rejected(reason),
+        .None => (),
+    }
+    if max_events == 0 {
+        return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
+    }
+    let pending = std.mem.replace<Option<CtRow>>(mut s.tables[table_index].pending, .None)
+    let pending_after = std.mem.replace<Option<CtCursor>>(mut s.tables[table_index].pending_after, .None)
+    let result = poll_ct_rows(
+        s.conn,
+        mut s.scratch,
+        s.tables[table_index].layout,
+        s.tables[table_index].descriptor.capture_instance,
+        from,
+        move pending,
+        move pending_after,
+        s.tables[table_index].status.min_lsn,
+        max_lsn_value,
+        max_events,
+        max_bytes,
+    )?
+    s.tables[table_index].pending = result.pending
+    s.tables[table_index].pending_after = result.pending_after
+    result.batch
+}
+
+/// Reads one keyset-paginated consistent snapshot page for `table_index` using the shared
+/// connection. Pages share one SNAPSHOT transaction per table; interleaving snapshot scans of
+/// different tables on the same handle is rejected until the active scan completes.
+pub fn SqlServerMultiSource.snapshot_table(
+    mut s: SqlServerMultiSource,
+    table_index: u64,
+    cursor: Option<Vec<u8>>,
+    max_rows: u64,
+) -> arteria.cdc.SnapshotBatch needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    if table_index >= s.tables.len() {
+        fail arteria.cdc.SourceError.Unsupported("multi-source table_index out of range")
+    }
+    if max_rows == 0 {
+        fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
+    }
+    if s.snapshot_tx {
+        match s.snapshot_tx_table {
+            .Some(active) => if active != table_index {
+                fail arteria.cdc.SourceError.Unsupported("snapshot transaction already active for another table")
+            },
+            .None => fail arteria.cdc.SourceError.Protocol("snapshot transaction table state missing"),
+        }
+    } else {
+        let begin_res: Result<(), arteria.cdc.SourceError> = try begin_snapshot_tx(s.conn)
+        match begin_res {
+            .Ok(_) => {
+                s.snapshot_tx = true
+                s.snapshot_tx_table = .Some(table_index)
+            },
+            .Err(e) => {
+                rollback_snapshot_tx(s.conn)
+                s.snapshot_tx = false
+                s.snapshot_tx_table = .None
+                fail e
+            },
+        }
+    }
+    let desc = s.tables[table_index].descriptor.clone()
+    let page_res: Result<arteria.cdc.SnapshotBatch, arteria.cdc.SourceError> = try snapshot_page_impl(
+        s.conn,
+        mut s.scratch,
+        s.config.source_id,
+        desc.table,
+        s.tables[table_index].layout,
+        cursor,
+        max_rows,
+    )
+    let batch = match page_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            rollback_snapshot_tx(s.conn)
+            s.snapshot_tx = false
+            s.snapshot_tx_table = .None
+            fail e
+        },
+    }
+    if batch.next_cursor is .None {
+        let commit_res: Result<(), arteria.cdc.SourceError> = try commit_snapshot_tx(s.conn)
+        match commit_res {
+            .Ok(_) => {
+                s.snapshot_tx = false
+                s.snapshot_tx_table = .None
+            },
+            .Err(e) => {
+                rollback_snapshot_tx(s.conn)
+                s.snapshot_tx = false
+                s.snapshot_tx_table = .None
+                fail e
+            },
+        }
+    }
+    batch
+}
+
+/// Advances the committed cursor for one table after the engine durably commits `pos` and
+/// invalidates a cached before-image that no longer extends that checkpoint.
+pub fn SqlServerMultiSource.acknowledge(mut s: SqlServerMultiSource, table_index: u64, pos: arteria.cdc.Position) {
+    if table_index >= s.tables.len() { return }
+    let parsed: Result<CtCursor, arteria.cdc.SourceError> = try CtCursor.from_position(pos)
+    match parsed {
+        .Ok(committed) => {
+            let current = s.tables[table_index].cursor.clone()
+            if cursor_after(current, committed) {
+                s.tables[table_index].pending = .None
+                s.tables[table_index].pending_after = .None
+                return
+            }
+            s.tables[table_index].cursor = committed
+            let clear_pending = match s.tables[table_index].pending_after.clone() {
+                .Some(after) => after.lsn != s.tables[table_index].cursor.lsn || after.seqval != s.tables[table_index].cursor.seqval,
+                .None => false,
+            }
+            if clear_pending {
+                s.tables[table_index].pending = .None
+                s.tables[table_index].pending_after = .None
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Number of configured tables in the multi-table source.
+pub fn SqlServerMultiSource.table_count(s: SqlServerMultiSource) -> u64 {
+    s.tables.len()
+}
+
+/// Returns the configured descriptor for `table_index`.
+pub fn SqlServerMultiSource.table_descriptor(s: SqlServerMultiSource, table_index: u64) -> Option<TableDescriptor> {
+    if table_index >= s.tables.len() { return .None }
+    .Some(s.tables[table_index].descriptor.clone())
+}
+
+/// Returns the latest capture status/retention floor for `table_index`.
+pub fn SqlServerMultiSource.table_status(s: SqlServerMultiSource, table_index: u64) -> Option<TableCaptureStatus> {
+    if table_index >= s.tables.len() { return .None }
+    .Some(s.tables[table_index].status.clone())
+}
+
+/// Closes the shared ODBC connection, rolling back any still-open snapshot transaction first.
+pub fn SqlServerMultiSource.close(move s: SqlServerMultiSource) needs { OdbcSys } {
+    let SqlServerMultiSource {
+        conn,
+        config: _,
+        tables: _,
+        scratch,
+        cycle_max_lsn: _,
+        cycles_since_metadata: _,
+        snapshot_tx,
+        snapshot_tx_table: _,
+    } = move s
+    if snapshot_tx {
+        rollback_snapshot_tx(conn)
+    }
+    let _ = std.bytes.Bytes.into_vec(move scratch)
+    disconnect(conn)
+}

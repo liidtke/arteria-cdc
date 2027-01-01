@@ -301,3 +301,204 @@ test "consume_batch makes zero KV calls for inline-only bodies" {
         assert outcomes[1] == ConsumerOutcome.Ack
     }
 }
+
+priv fn crafted_ref_env(
+    key: str,
+    uncompressed_len: u64,
+    compressed_len: u64,
+    chunked: bool,
+    chunk_count: u16,
+) -> arteria.cdc.Envelope {
+    let rec = sample_record()
+    arteria.cdc.Envelope {
+        v: arteria.cdc.ENVELOPE_VERSION,
+        source: rec.source.clone(),
+        table: rec.table.clone(),
+        op: rec.op,
+        key: rec.key.clone(),
+        event_id: arteria.cdc.event_id(rec).hex(),
+        payload: .Ref {
+            key: key.clone(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            uncompressed_len,
+            compressed_len,
+            chunked,
+            chunk_count,
+        },
+    }
+}
+
+layer DenyKv(move _unused: u64): BlobBackend {
+    fn get(_key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        fail HydrateError.Kv("unexpected GET")
+    }
+    fn get_many(_keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        fail HydrateError.Kv("unexpected MGET")
+    }
+}
+
+layer KvFail(move _unused: u64): BlobBackend {
+    fn get(_key: str) -> Option<Vec<u8>> fails { HydrateError } {
+        fail HydrateError.Kv("KV down")
+    }
+    fn get_many(_keys: [str]) -> Vec<Option<Vec<u8>>> fails { HydrateError } {
+        fail HydrateError.Kv("KV down")
+    }
+}
+
+test "invalid chunked envelope metadata is rejected before key allocation or KV" {
+    let over_cap = crafted_ref_env("cdc:v1:blob:siscred:over", 100, 5000, true, 4100)
+    let zero_chunks = crafted_ref_env("cdc:v1:blob:siscred:zero", 100, 100, true, 0)
+    let impossible = crafted_ref_env("cdc:v1:blob:siscred:impossible", 100, 4, true, 65535)
+    let too_large = crafted_ref_env("cdc:v1:blob:siscred:large", 200, 100, true, 4)
+    let mismatched = crafted_ref_env("cdc:v1:blob:siscred:mismatch", 100, 100, false, 2)
+    provide { DenyKv(0) } {
+        assert hydrate_envelope(over_cap, 100) is .Err(.TooLarge)
+        assert hydrate_envelope(zero_chunks, 100) is .Err(.ChunkMismatch)
+        assert hydrate_envelope(impossible, 100) is .Err(.ChunkMismatch)
+        assert hydrate_envelope(too_large, 100) is .Err(.TooLarge)
+        assert hydrate_envelope(mismatched, 100) is .Err(.ChunkMismatch)
+        let capped = crafted_ref_env("cdc:v1:blob:siscred:cap", 100, 100, true, 3)
+        assert hydrate_envelope_with(capped, 100, 2) is .Err(.TooLarge)
+        let results = hydrate_batch(
+            [over_cap, zero_chunks, impossible, too_large, mismatched],
+            100,
+        )?
+        assert results.len() == 5
+        assert results[0] is .Err(.TooLarge)
+        assert results[1] is .Err(.ChunkMismatch)
+        assert results[2] is .Err(.ChunkMismatch)
+        assert results[3] is .Err(.TooLarge)
+        assert results[4] is .Err(.ChunkMismatch)
+        let batch_capped = crafted_ref_env("cdc:v1:blob:siscred:batchcap", 100, 100, true, 3)
+        let limited: Result<Vec<Result<arteria.cdc.ChangeRecord, HydrateError>>, HydrateError> =
+            try hydrate_batch_with([batch_capped], 100, 2)
+        let limited = limited?
+        assert limited.len() == 1
+        assert limited[0] is .Err(.TooLarge)
+    }
+}
+
+priv fn expect_missing_alert(f: BlobFailure) {
+    assert f.kind == BlobFailureKind.Missing
+    assert f.key.starts_with("cdc:v1:blob:siscred:")
+    assert f.message.starts_with("missing blob ")
+}
+
+priv fn expect_hash_alert(f: BlobFailure) {
+    assert f.kind == BlobFailureKind.HashMismatch
+    assert f.key.is_empty()
+    assert f.message == "blob SHA-256 mismatch"
+}
+
+priv fn reject_alert(_f: BlobFailure) {
+    assert false
+}
+
+test "blob missing and hash mismatch increment counter and fire alert hook" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let body = arteria.cdc.Envelope.encode(env)
+
+    let missing_consumer = CdcConsumer.new(
+        arteria.cdc.DEFAULT_MAX_UNCOMPRESSED,
+        false,
+        DEFAULT_MAX_CHUNK_COUNT,
+        .Some(expect_missing_alert),
+    )
+    assert missing_consumer.blob_missing_total() == 0
+    provide { MemoryBlob(Vec.new<(str, Vec<u8>)>()) } {
+        assert missing_consumer.consume(body, allow_all, handler_ok) is .Retry(_)
+    }
+    assert missing_consumer.blob_missing_total() == 1
+
+    let bad = encoded.bytes.clone()
+    bad[13] = bad[13] ^ 1
+    let hash_consumer = CdcConsumer.new(
+        arteria.cdc.DEFAULT_MAX_UNCOMPRESSED,
+        false,
+        DEFAULT_MAX_CHUNK_COUNT,
+        .Some(expect_hash_alert),
+    )
+    let entries: Vec<(str, Vec<u8>)> = [(root.clone(), bad)]
+    provide { MemoryBlob(entries) } {
+        assert hash_consumer.consume(body, allow_all, handler_ok) is .Retry(_)
+    }
+    assert hash_consumer.blob_missing_total() == 1
+
+    let batch_consumer = CdcConsumer.new(
+        arteria.cdc.DEFAULT_MAX_UNCOMPRESSED,
+        false,
+        DEFAULT_MAX_CHUNK_COUNT,
+        .Some(expect_missing_alert),
+    )
+    provide { MemoryBlob(Vec.new<(str, Vec<u8>)>()) } {
+        let outcomes = batch_consumer.consume_batch([body.clone(), body], allow_all, handler_ok)
+        assert outcomes.len() == 2
+        assert outcomes[0] is .Retry(_)
+        assert outcomes[1] is .Retry(_)
+    }
+    assert batch_consumer.blob_missing_total() == 2
+}
+
+test "KV and malformed errors do not increment blob-missing counter or fire alert" {
+    let rec = sample_record()
+    let json = arteria.cdc.encode_record(rec)
+    let encoded = arteria.cdc.encode_blob(json)?
+    let root = arteria.cdc.blob_key("siscred", arteria.cdc.event_id(rec).hex())
+    let env = arteria.cdc.Envelope.offload(rec, root, encoded)
+    let body = arteria.cdc.Envelope.encode(env)
+    let consumer = CdcConsumer.new(
+        arteria.cdc.DEFAULT_MAX_UNCOMPRESSED,
+        false,
+        DEFAULT_MAX_CHUNK_COUNT,
+        .Some(reject_alert),
+    )
+    provide { KvFail(0) } {
+        let out = consumer.consume(body.clone(), allow_all, handler_ok)
+        assert out is .Retry(_)
+    }
+    assert consumer.blob_missing_total() == 0
+    provide { DenyKv(0) } {
+        assert consumer.consume("{not json", allow_all, handler_ok) is .DeadLetter(_)
+        let oversized = crafted_ref_env("cdc:v1:blob:siscred:oversized", 100, 5000, true, 4100)
+        assert consumer.consume(arteria.cdc.Envelope.encode(oversized), allow_all, handler_ok) is .DeadLetter(_)
+    }
+    assert consumer.blob_missing_total() == 0
+}
+
+test "Redis transient classification retries transport and transient server errors only" {
+    assert redis_error_is_transient(redis.Error.Io("reset"))
+    assert redis_error_is_transient(redis.Error.Timeout("slow"))
+    assert redis_error_is_transient(redis.Error.Closed)
+    assert redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("LOADING server loading")))
+    assert redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("TRYAGAIN later")))
+    assert redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("CLUSTERDOWN down")))
+    assert redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("BUSY busy")))
+    assert !redis_error_is_transient(redis.Error.Protocol(.UnexpectedEof))
+    assert !redis_error_is_transient(redis.Error.Config("bad"))
+    assert !redis_error_is_transient(redis.Error.Auth("denied"))
+    assert !redis_error_is_transient(redis.Error.Tls("handshake"))
+    assert !redis_error_is_transient(redis.Error.TypeMismatch { expected: "bulk", got: "nil" })
+    assert !redis_error_is_transient(redis.Error.BufferLimit("too big"))
+    assert !redis_error_is_transient(redis.Error.Unsupported("nope"))
+    assert !redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("NOAUTH Authentication required")))
+    assert !redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("WRONGPASS bad")))
+    assert !redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("NOPERM denied")))
+    assert !redis_error_is_transient(redis.Error.Server(redis.ServerError.parse("ERR generic")))
+}
+
+test "settlement retry classification keeps config and protocol failures fatal" {
+    assert settlement_error_is_retryable(arteria.client.Error.Io("reset"))
+    assert settlement_error_is_retryable(arteria.client.Error.Closed(0, "bye"))
+    assert settlement_error_is_retryable(arteria.client.Error.Broker(arteria.wire.Code.ShuttingDown, "bye"))
+    assert settlement_error_is_retryable(arteria.client.Error.Broker(arteria.wire.Code.Internal, "oops"))
+    assert settlement_error_is_retryable(arteria.client.Error.Broker(arteria.wire.Code.Busy, "busy"))
+    assert settlement_error_is_retryable(arteria.client.Error.Broker(arteria.wire.Code.Full, "full"))
+    assert !settlement_error_is_retryable(arteria.client.Error.Config("bad"))
+    assert !settlement_error_is_retryable(arteria.client.Error.Protocol("bad frame"))
+    assert !settlement_error_is_retryable(arteria.client.Error.Broker(arteria.wire.Code.Denied, "no"))
+}

@@ -12,6 +12,24 @@ capture_instance = "dbo_Orders"
 mongo_database = "siscred"
 mongo_collection = "orders"
 mongo_full_document = "updateLookup"
+# fail_fast (default) or quarantine_table: isolate per-table rotation/retention/rejected faults.
+error_policy = "fail_fast"
+# Watch the whole MongoDB database with one cursor/resume token (empty tables watches all collections).
+mongo_watch_database = false
+# Batched SQL Server capture-instance/retention metadata refresh cadence in poll cycles (0 = off).
+metadata_refresh_cycles = 100
+
+# Multi-table SQL Server (shared ODBC connection/lease/client/KV, per-table checkpoints) or MongoDB
+# database watch (optional collection allow-list). Omit to use the legacy single-table fields above.
+# [[source.tables]]
+# table = "dbo.Orders"
+# capture_instance = "dbo_Orders"
+# [[source.tables]]
+# table = "dbo.Customers"
+# capture_instance = "dbo_Customers"
+# MongoDB entries use `table` or `collection` (capture_instance is ignored):
+# [[source.tables]]
+# collection = "orders"
 
 [arteria]
 # Random-start entry node list; rotation handles CLOSE(Busy)/ShuttingDown.
@@ -43,9 +61,16 @@ inline_max_bytes = 65536
 blob_ttl_ms = 2592000000
 # Split compressed bodies above this size into cdc:v1:blob:<source>:<event>:0..N-1.
 chunk_size = 262144
+# Max source rows / CT rows per poll budget (env ARTERIA_CDC_MAX_EVENTS). For 300+ SQL tables keep
+# this >= 4096 so per-table scheduler quantum is >1; raise to 16384–20000 for max coalesced drain throughput.
 max_events = 256
+# Max source bytes per poll budget (env ARTERIA_CDC_MAX_BYTES).
 max_bytes = 4194304
+# Idle poll backoff cap / Mongo poll window in ms (env ARTERIA_CDC_POLL_WAIT_MS).
 poll_wait_ms = 1000
+# Topic declaration limits (0 = broker defaults); partitions > 0 or min_age_ms > 0 use declare_topic_with.
+topic_partitions = 0
+topic_min_age_ms = 0
 # Engine lease TTL (default 30s); a crashed owner's lease expires and a restarted engine waits/reacquires.
 lease_ttl_ms = 30000
 
@@ -61,3 +86,24 @@ s3_uri = "s3://arteria-cdc-backups"
 # Optional Prometheus text endpoint (`GET /metrics`, `/health`) served while `run` is active.
 # Empty disables it; env override: ARTERIA_CDC_METRICS_LISTEN.
 listen = ""
+
+[log]
+# Structured logs on stderr: logfmt (default) or json (one OTel-shaped JSON object per line).
+# level is the minimum written/exported: debug, info, warn or error.
+# ARTERIA_CDC_LOG_FORMAT / ARTERIA_CDC_LOG_LEVEL override format and level.
+format = "logfmt"
+level = "info"
+service_name = "arteria-cdc"
+environment = ""
+# OTLP/HTTP JSON log export (off when otlp_endpoint is empty). Use a local collector/agent;
+# only cleartext http:// with an IP or localhost is accepted here (use a local collector for
+# HTTPS). Standard OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT,
+# OTEL_EXPORTER_OTLP_HEADERS, OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_SERVICE_NAME and
+# OTEL_RESOURCE_ATTRIBUTES override these. See docs/logging.md for Datadog/Elastic recipes.
+otlp_endpoint = ""
+otlp_protocol = "http/json"
+otlp_timeout_ms = 5000
+otlp_batch = 256
+otlp_flush_ms = 1000
+otlp_queue = 2048
+otlp_shutdown_ms = 2000

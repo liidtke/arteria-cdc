@@ -11,24 +11,90 @@ pub struct MongoConfig {
     pub uri: str
     pub database: str
     pub collection: str
+    /// Watch the whole database (one cursor/resume token/getMore loop for all collections)
+    /// instead of a single collection. In this mode `collection` is ignored and may be empty.
+    pub watch_database: bool = false
+    /// Optional collection allow-list for database watch mode (`$match ns.coll $in [...]`).
+    /// An empty list watches every collection in the database.
+    pub collections: Vec<str> = []
     /// `updateLookup`, `required`, `whenAvailable`, or `default`.
     pub full_document: str = "updateLookup"
     /// Use `startAfter` instead of `resumeAfter` after an `invalidate` event.
     pub start_after: bool = false
 }
 
+/// Validates a MongoDB collection name used in a change-stream filter/command.
+pub fn validate_collection_name(name: str) fails { arteria.cdc.SourceError } {
+    if name.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("empty MongoDB collection name")
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == 36 {
+            fail arteria.cdc.SourceError.Unsupported("unsafe MongoDB collection name")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_database_name(name: str) fails { arteria.cdc.SourceError } {
+    if name.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("empty MongoDB database name")
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == 36 || b == 46 {
+            fail arteria.cdc.SourceError.Unsupported("unsafe MongoDB database name")
+        }
+        i += 1
+    }
+}
+
 /// Validates MongoDB config strings and watch option choices.
 pub fn validate_config(c: MongoConfig) fails { arteria.cdc.SourceError } {
-    if c.source_id.len() == 0 || c.uri.len() == 0 || c.database.len() == 0 || c.collection.len() == 0 {
+    if c.source_id.len() == 0 || c.uri.len() == 0 || c.database.len() == 0 {
         fail arteria.cdc.SourceError.Unsupported("MongoDB config has empty required field")
     }
     let ok_fd = c.full_document == "updateLookup" || c.full_document == "required" || c.full_document == "whenAvailable" || c.full_document == "default"
     if !ok_fd {
         fail arteria.cdc.SourceError.Unsupported("invalid fullDocument watch option")
     }
-    if c.database.contains("$") || c.collection.contains("$") || c.database.contains(".") {
-        fail arteria.cdc.SourceError.Unsupported("unsafe MongoDB database/collection name")
+    validate_database_name(c.database)?
+    if c.watch_database {
+        let i: u64 = 0
+        while i < c.collections.len() {
+            let name = c.collections[i].clone()
+            validate_collection_name(name)?
+            i += 1
+        }
+    } else if c.collection.len() == 0 {
+        fail arteria.cdc.SourceError.Unsupported("MongoDB config has empty required field")
+    } else {
+        validate_collection_name(c.collection)?
     }
+}
+
+/// Builds the database change-stream pipeline. An empty collection list watches every
+/// collection; otherwise it emits a `$match` on `ns.coll` with a safely JSON-escaped `$in`.
+pub fn database_watch_pipeline_json(collections: [str]) -> str fails { arteria.cdc.SourceError } {
+    if collections.len() == 0 {
+        return "[]"
+    }
+    let out = "[{\"$$match\":{\"ns.coll\":{\"$$in\":["
+    let i: u64 = 0
+    while i < collections.len() {
+        let name = collections[i].clone()
+        validate_collection_name(name)?
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(std.json.encode(name))
+        i += 1
+    }
+    out.push("]}}}]")
+    out
 }
 
 /// A normalized change event from a Change Streams cursor (or DBLog-style snapshot).
@@ -46,11 +112,13 @@ pub struct MongoChange {
     pub operation_time_ms: u64 = 0
 }
 
-/// Normalized MongoDB outcome: a change record, a lifecycle marker, or stream stop.
+/// Normalized MongoDB outcome: a change record, a lifecycle marker, a skipped non-data
+/// DDL/index event (checkpoint advance only), or stream stop.
 @derive(Eq, Show)
 pub enum MongoOutcome {
     Record(arteria.cdc.ChangeRecord)
     Lifecycle { kind: str, db: str, collection: str, resume_token: str, operation_time_ms: u64 }
+    Skip { resume_token: str, operation_time_ms: u64 }
     Stop { reason: str, resume_token: str, operation_time_ms: u64 }
 }
 
@@ -76,7 +144,26 @@ pub fn map_operation(op: str) -> Option<arteria.cdc.Op> {
     .None
 }
 
-/// Converts a parsed change event into the core record/lifecycle outcome.
+/// Benign non-data DDL/index operations that carry no row change and must advance the
+/// change-stream checkpoint instead of failing closed and wedging the engine.
+pub fn is_skippable_operation(op: str) -> bool {
+    let o = op.trim()
+    o == "modify"
+        || o == "create"
+        || o == "createIndexes"
+        || o == "dropIndexes"
+        || o == "dropIndex"
+        || o == "dropDatabase"
+        || o == "shardCollection"
+        || o == "refineCollectionShardKey"
+        || o == "reshardCollection"
+        || o == "renameCollection"
+        || o == "createSearchIndexes"
+        || o == "dropSearchIndex"
+        || o == "updateSearchIndex"
+}
+
+/// Converts a parsed change event into the core record/lifecycle/skip outcome.
 pub fn normalize_change(cfg: MongoConfig, move change: MongoChange) -> MongoOutcome fails { arteria.cdc.SourceError } {
     let op = change.operation_type.trim()
     if op == "invalidate" {
@@ -95,10 +182,16 @@ pub fn normalize_change(cfg: MongoConfig, move change: MongoChange) -> MongoOutc
             operation_time_ms: change.operation_time_ms,
         }
     }
+    if is_skippable_operation(op) {
+        return MongoOutcome.Skip {
+            resume_token: change.resume_token.clone(),
+            operation_time_ms: change.operation_time_ms,
+        }
+    }
     let core_op = map_operation(op) ?? fail arteria.cdc.SourceError.Unsupported("unknown change stream operationType")
-    let db = change.db.clone()
-    let collection = change.collection.clone()
-    let token = change.resume_token.clone()
+    let db = change.db
+    let collection = change.collection
+    let token = change.resume_token
     let op_time = change.operation_time_ms
     let .Some(id) = change.document_id else {
         fail arteria.cdc.SourceError.Protocol("change event missing documentKey._id")
@@ -112,14 +205,21 @@ pub fn normalize_change(cfg: MongoConfig, move change: MongoChange) -> MongoOutc
         .Some(text) => arteria.cdc.Value.Document(text),
         .None => arteria.cdc.Value.Null,
     }
-    let after: Option<Vec<arteria.cdc.Value>> = if core_op == .Delete {
-        .None
-    } else {
-        .Some([id.clone(), doc_value])
-    }
-    let before: Option<Vec<arteria.cdc.Value>> = match change.before_document_json {
-        .Some(text) => .Some([id.clone(), arteria.cdc.Value.Document(text)]),
-        .None => .None,
+    let (before, after): (Option<Vec<arteria.cdc.Value>>, Option<Vec<arteria.cdc.Value>>) = match change.before_document_json {
+        .Some(text) => {
+            if core_op == .Delete {
+                (.Some([id, arteria.cdc.Value.Document(text)]), .None)
+            } else {
+                (.Some([id.clone(), arteria.cdc.Value.Document(text)]), .Some([id, doc_value]))
+            }
+        },
+        .None => {
+            if core_op == .Delete {
+                (.None, .None)
+            } else {
+                (.None, .Some([id, doc_value]))
+            }
+        },
     }
     MongoOutcome.Record(arteria.cdc.ChangeRecord {
         source: cfg.source_id.clone(),
@@ -217,13 +317,6 @@ pub fn parse_ejson_value(v: std.json.Value) -> arteria.cdc.Value {
     arteria.cdc.Value.Document(encode_json_value(v))
 }
 
-priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
-    if v.get_view(key) is .Some(x) {
-        return x.as_str()
-    }
-    .None
-}
-
 priv fn timestamp_sec_from_cluster(v: std.json.Value) -> u64 {
     if v.get_view("clusterTime") is .Some(ct) {
         if ct.get_view(r"$timestamp") is .Some(ts) {
@@ -233,6 +326,13 @@ priv fn timestamp_sec_from_cluster(v: std.json.Value) -> u64 {
         }
     }
     0
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        return x.as_str()
+    }
+    .None
 }
 
 /// Parses a relaxed-EJSON change stream event from libmongoc.
@@ -250,8 +350,15 @@ pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceE
         db = field_str(ns, "db") ?? ""
         coll = field_str(ns, "coll") ?? ""
     }
-    // MongoDB's `invalidate` notification has no namespace; every other event needs one.
-    if op != "invalidate" && (db.len() == 0 || coll.len() == 0) { fail json_bad() }
+    // `invalidate` has no namespace. Database-scoped DDL (`dropDatabase`, and other skipped
+    // non-data events) carries ns.db without ns.coll; data/lifecycle events require both.
+    if op != "invalidate" {
+        if is_skippable_operation(op) {
+            if db.len() == 0 { fail json_bad() }
+        } else if db.len() == 0 || coll.len() == 0 {
+            fail json_bad()
+        }
+    }
     let token_val = root.get_view("_id") ?? fail arteria.cdc.SourceError.Protocol("change event missing resume token _id")
     let resume_token = encode_json_value(token_val)
     let document_id: Option<arteria.cdc.Value> = if root.get_view("documentKey") is .Some(dk) {
@@ -263,8 +370,12 @@ pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceE
     let before_document_json: Option<str> = if root.get_view("fullDocumentBeforeChange") is .Some(doc) {
         .Some(encode_json_value(doc))
     } else { .None }
-    let update_description_json: Option<str> = if root.get_view("updateDescription") is .Some(doc) {
-        .Some(encode_json_value(doc))
+    // `normalize_change` only falls back to `updateDescription` when `fullDocument` is absent,
+    // so skip re-encoding the DOM subtree on updateLookup events where it is discarded anyway.
+    let update_description_json: Option<str> = if full_document_json is .None {
+        if root.get_view("updateDescription") is .Some(doc) {
+            .Some(encode_json_value(doc))
+        } else { .None }
     } else { .None }
     let op_time_ms = timestamp_sec_from_cluster(root) * 1000
     MongoChange {
@@ -280,14 +391,69 @@ pub fn parse_relaxed_event(json: str) -> MongoChange fails { arteria.cdc.SourceE
     }
 }
 
+/// True when an open watch's tracked checkpoint position matches the caller's `from` position.
+/// A mismatch (for example an in-process retry after an uncommitted batch) requires reopening
+/// the change stream from `from` so uncommitted events are not skipped.
+pub fn watch_position_matches(watch_position: Option<arteria.cdc.Position>, from: arteria.cdc.Position) -> bool {
+    match watch_position {
+        .Some(p) => p == from,
+        .None => false,
+    }
+}
+
 /// Short server-side await used to drain a partial batch without stalling for `poll_wait_ms`.
 pub const MONGO_WATCH_MAX_AWAIT_MS: u64 = 50
 
-/// Caps the change-stream `maxAwaitTimeMS` so partial batches publish promptly while idle polls
-/// can still loop up to `poll_wait_ms`.
+/// Watch cadence: `Active` uses the short 50 ms await while draining a burst; `Idle` awaits up
+/// to the configured poll window (`poll_wait_ms`) so an idle change stream issues one getMore per
+/// poll instead of ~20/s.
+@derive(Copy, Eq, Show)
+pub enum WatchCadence {
+    Active
+    Idle
+}
+
+/// Active/burst change-stream `maxAwaitTimeMS`: cap at 50 ms so partial batches publish promptly.
 pub fn watch_await_ms(max_wait_ms: u64) -> u64 {
     if max_wait_ms == 0 { return 0 }
     std.num.min(max_wait_ms, MONGO_WATCH_MAX_AWAIT_MS)
+}
+
+/// Idle change-stream `maxAwaitTimeMS`: up to the configured `poll_wait_ms` cap.
+pub fn watch_idle_await_ms(max_wait_ms: u64) -> u64 {
+    if max_wait_ms == 0 { return 0 }
+    max_wait_ms
+}
+
+/// Upper bound on the single fixed `maxAwaitTimeMS` of an open MongoDB change stream.
+pub const MONGO_WATCH_POLL_MAX_AWAIT_MS: u64 = 100
+
+/// Fixed server-side `maxAwaitTimeMS` for an open watch across both active and idle polling.
+/// A tailable change-stream `getMore` returns as soon as matching documents exist, so this
+/// value never delays non-empty reads; it only bounds one empty `getMore` to <=100 ms (prompt
+/// partial batches and <=10 idle `getMore`/s on one shared cursor) without recreating the cursor
+/// and discarding libmongoc's buffered batch on Active/Idle transitions.
+pub fn watch_poll_await_ms(max_wait_ms: u64) -> u64 {
+    if max_wait_ms == 0 { return 0 }
+    std.num.min(max_wait_ms, MONGO_WATCH_POLL_MAX_AWAIT_MS)
+}
+
+/// Selects the server-side await for a cadence and poll window.
+pub fn watch_await_for_cadence(cadence: WatchCadence, max_wait_ms: u64) -> u64 {
+    match cadence {
+        .Active => watch_await_ms(max_wait_ms),
+        .Idle => watch_idle_await_ms(max_wait_ms),
+    }
+}
+
+/// Chooses the next poll cadence: stay hot only when the previous batch hit a row/byte limit
+/// (more events likely pending); otherwise fall back to idle await.
+pub fn watch_cadence_after_poll(hit_limit: bool) -> WatchCadence {
+    if hit_limit {
+        WatchCadence.Active
+    } else {
+        WatchCadence.Idle
+    }
 }
 
 /// Builds Change Stream watch options JSON (`fullDocument`, resume/start point).
@@ -298,6 +464,7 @@ pub fn watch_options_json(
     start_at_operation_time_ms: Option<u64>,
     max_await_ms: u64 = 0,
     start_at_operation_time_inc: u32 = 0,
+    batch_size: u64 = 0,
 ) -> str fails { arteria.cdc.SourceError } {
     let out = "{\"fullDocument\":\"${cfg.full_document}\",\"fullDocumentBeforeChange\":\"whenAvailable\""
     if resume_token is .Some(tok) {
@@ -321,6 +488,10 @@ pub fn watch_options_json(
         out.push(",\"maxAwaitTimeMS\":")
         out.push_u64(max_await_ms)
     }
+    if batch_size > 0 {
+        out.push(",\"batchSize\":")
+        out.push_u64(std.num.min(batch_size, 2_147_483_647))
+    }
     out.push_byte('}')
     out
 }
@@ -337,6 +508,8 @@ priv fn validate_json_token(tok: str) fails { arteria.cdc.SourceError } {
 }
 
 /// Builds a snapshot `find` command with `readConcern` majority and optional `atClusterTime`.
+/// `singleBatch` + `batchSize` prevent MongoDB's default 101-document first-batch cap from
+/// silently truncating pages and leaving an open server cursor.
 pub fn snapshot_find_command(
     db: str,
     collection: str,
@@ -359,6 +532,9 @@ pub fn snapshot_find_command(
     }
     out.push(",\"sort\":{\"_id\":1},\"limit\":")
     out.push_u64(limit)
+    out.push(",\"batchSize\":")
+    out.push_u64(limit)
+    out.push(",\"singleBatch\":true")
     if at_cluster_time_sec is .Some(sec) {
         out.push(",\"readConcern\":{\"level\":\"snapshot\",\"atClusterTime\":{\"$$timestamp\":{\"t\":")
         out.push_u64(sec)
@@ -388,6 +564,56 @@ pub fn parse_find_batch(reply_json: str) -> Vec<str> fails { arteria.cdc.SourceE
         out.push(encode_json_value(doc))
         i += 1
     }
+    out
+}
+
+/// Parses `cursor.id` from a find/getMore command reply (plain JSON integer or canonical
+/// `$numberLong`/`$numberInt` EJSON). Missing or malformed ids fail closed as `Protocol`.
+pub fn parse_find_cursor_id(reply_json: str) -> i64 fails { arteria.cdc.SourceError } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(reply_json)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail json_bad(),
+    }
+    if !root.is_object() { fail json_bad() }
+    let cursor = root.get_view("cursor") ?? fail json_bad()
+    let id = cursor.get_view("id") ?? fail json_bad()
+    if id.as_i64() is .Some(v) { return v }
+    if id.as_u64() is .Some(v) {
+        if v > 9_223_372_036_854_775_807 {
+            fail arteria.cdc.SourceError.Protocol("MongoDB cursor id exceeds int64 range")
+        }
+        return v.to_i64()
+    }
+    if id.get_view(r"$numberLong") is .Some(n) && n.as_str() is .Some(text) {
+        let parsed_id = try { std.num.parse_i64(text.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid MongoDB cursor id"),
+            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("invalid MongoDB cursor id"),
+        }
+        return parsed_id
+    }
+    if id.get_view(r"$numberInt") is .Some(n) && n.as_str() is .Some(text) {
+        let parsed_id = try { std.num.parse_i64(text.trim())? } catch {
+            std.Malformed { .. } => fail arteria.cdc.SourceError.Protocol("invalid MongoDB cursor id"),
+            std.Overflow {} => fail arteria.cdc.SourceError.Protocol("invalid MongoDB cursor id"),
+        }
+        return parsed_id
+    }
+    fail arteria.cdc.SourceError.Protocol("MongoDB command reply cursor is missing an integer id")
+}
+
+/// A snapshot page completes the scan only when it returned fewer than `max_rows` records and
+/// the server cursor is closed (`id == 0`); an open cursor always means more data or a protocol
+/// violation that must not be mistaken for completion.
+pub fn snapshot_page_done(row_count: u64, max_rows: u64, cursor_id: i64) -> bool {
+    cursor_id == 0 && row_count < max_rows
+}
+
+/// Builds a `killCursors` command for a server cursor returned by a snapshot find.
+pub fn kill_cursors_command(collection: str, cursor_id: i64) -> str {
+    let out = "{\"killCursors\":\"${collection}\",\"cursors\":["
+    out.push_i64(cursor_id)
+    out.push("]}")
     out
 }
 
@@ -425,6 +651,56 @@ pub fn extract_operation_time_inc(reply_json: str) -> u32 {
     0
 }
 
+/// Structured MongoDB error: a server/driver error with a numeric code, a protocol error, or
+/// a transport/other I/O error.
+@derive(Eq, Show)
+pub enum MongoError {
+    Code { code: u64, message: str }
+    Protocol(str)
+    Io(str)
+}
+
+/// MongoDB SnapshotTooOld error code.
+pub const MONGO_SNAPSHOT_TOO_OLD_CODE: u64 = 246
+
+/// Parses `"<code>: <message>"` emitted by the C shim into a structured error.
+pub fn parse_mongo_error(text: str) -> MongoError {
+    let colon_opt = (try text.find(":")).ok()
+    let .Some(colon) = colon_opt else {
+        return MongoError.Io(text.clone())
+    }
+    let code_text = text[0..colon].trim()
+    let code_opt: Option<u64> = try {
+        let c = std.num.parse_u64(code_text)?
+        Option.Some(c)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+    let .Some(code) = code_opt else {
+        return MongoError.Io(text.clone())
+    }
+    let msg = text[colon + 1..text.len()].trim()
+    MongoError.Code { code, message: msg.clone() }
+}
+
+/// True when the structured error is MongoDB SnapshotTooOld (246).
+pub fn is_snapshot_too_old(err: MongoError) -> bool {
+    match err {
+        .Code { code, .. } => code == MONGO_SNAPSHOT_TOO_OLD_CODE,
+        _ => false,
+    }
+}
+
+/// Maps a structured MongoDB error to the core `SourceError`.
+pub fn mongo_error_to_source(move err: MongoError) -> arteria.cdc.SourceError {
+    match err {
+        .Code { code, message } => map_error_code(code, message),
+        .Protocol(message) => .Protocol(message),
+        .Io(message) => .Io(message),
+    }
+}
+
 /// Maps a MongoDB error code/message to a core `SourceError`.
 pub fn map_error_code(code: u64, message: str) -> arteria.cdc.SourceError {
     if code == 286 {
@@ -438,14 +714,7 @@ pub fn map_error_code(code: u64, message: str) -> arteria.cdc.SourceError {
 
 /// Parses `"<code>: <message>"` emitted by the C shim and maps it to `SourceError`.
 pub fn parse_error_text(text: str) -> arteria.cdc.SourceError {
-    let colon = (try text.find(":")).ok() ?? return arteria.cdc.SourceError.Io(text.clone())
-    let code_text = text[0..colon].trim()
-    let parsed = try { std.num.parse_u64(code_text)? } catch {
-        std.Malformed { .. } => return arteria.cdc.SourceError.Io(text.clone()),
-        std.Overflow {} => return arteria.cdc.SourceError.Io(text.clone()),
-    }
-    let msg = text[colon + 1..text.len()].trim()
-    map_error_code(parsed, msg)
+    mongo_error_to_source(parse_mongo_error(text))
 }
 
 /// Fails when an event exceeds MongoDB's 16 MiB BSON limit.

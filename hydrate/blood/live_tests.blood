@@ -100,7 +100,7 @@ priv layer NoBlob(move _unused: u64): BlobBackend {
 }
 
 test "live: Blood CdcConsumer hydrates an inline delivery and ACKs it" {
-    provide { std.sys.Host, NoBlob(0) } {
+    provide { tls.Disabled, std.sys.Host, NoBlob(0) } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -193,7 +193,7 @@ priv fn live_subscription_state(json_text: str, sub: str) -> Option<(u64, u64)> 
 }
 
 test "live: Blood CdcConsumer hydrates a chunked ref from real Kvrocks and ACKs without deleting blobs" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -271,7 +271,7 @@ test "live: Blood CdcConsumer hydrates a chunked ref from real Kvrocks and ACKs 
 }
 
 test "live: Blood CdcConsumer retries a missing blob until it is seeded and never ACKs early" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -349,7 +349,7 @@ test "live: Blood CdcConsumer retries a missing blob until it is seeded and neve
 }
 
 test "live: Blood CdcConsumer.run_batch hydrates multiple refs from real Kvrocks and ACKs them" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -433,7 +433,7 @@ test "live: Blood CdcConsumer.run_batch hydrates multiple refs from real Kvrocks
 }
 
 test "live: Blood CdcConsumer retries a corrupt root blob until it is repaired and never ACKs early" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -511,7 +511,7 @@ test "live: Blood CdcConsumer retries a corrupt root blob until it is repaired a
 }
 
 test "live: Blood CdcConsumer retries a missing chunk until it is seeded and never ACKs early" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -599,7 +599,7 @@ test "live: Blood CdcConsumer retries a missing chunk until it is seeded and nev
 }
 
 test "live: Blood CdcConsumer retries a ref delivery when KV is unreachable" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -657,7 +657,7 @@ test "live: Blood CdcConsumer retries a ref delivery when KV is unreachable" {
 }
 
 test "live: Blood CdcConsumer redelivers an unACKed delivery after consumer reconnect" {
-    provide { std.sys.Host, NoBlob(0) } {
+    provide { tls.Disabled, std.sys.Host, NoBlob(0) } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -728,7 +728,7 @@ test "live: Blood CdcConsumer redelivers an unACKed delivery after consumer reco
 }
 
 test "live: Blood CdcConsumer redelivers an in-flight delivery after broker process restart" {
-    provide { std.sys.Host, NoBlob(0) } {
+    provide { tls.Disabled, std.sys.Host, NoBlob(0) } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return
@@ -818,7 +818,7 @@ test "live: Blood CdcConsumer redelivers an in-flight delivery after broker proc
 }
 
 test "live: Blood CdcConsumer replays an ACKed ref from min_age retention" {
-    provide { std.sys.Host } {
+    provide { tls.Disabled, std.sys.Host } {
         let .Some(target) = live_target() else {
             assert live_target().is_none()
             return

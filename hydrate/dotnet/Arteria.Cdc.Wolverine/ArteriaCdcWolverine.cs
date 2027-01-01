@@ -27,9 +27,16 @@ public sealed class ArteriaCdcOptions : ArteriaOptions, IAsyncDisposable
 
     /// <summary>
     /// Maps a CDC source/table to handlers of <c>CdcChange&lt;T&gt;</c>. The default topic is
-    /// <c>cdc.&lt;source&gt;.&lt;table&gt;</c>, matching the CDC engine.
+    /// <c>cdc.&lt;source&gt;.&lt;table&gt;</c>, matching the CDC engine. Several tables may share
+    /// one DTO type: all of their topics stay subscribed. Pass <paramref name="subscription"/> to
+    /// route a table to a dedicated named subscription (for example a critical tier separate from
+    /// bulk tables).
     /// </summary>
-    public ArteriaCdcOptions MapTable<T>(string source, string table, string? topic = null)
+    public ArteriaCdcOptions MapTable<T>(
+        string source,
+        string table,
+        string? topic = null,
+        string? subscription = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(source);
         ArgumentException.ThrowIfNullOrWhiteSpace(table);
@@ -39,6 +46,40 @@ public sealed class ArteriaCdcOptions : ArteriaOptions, IAsyncDisposable
         TopicTypes[topicName] = messageType;
         MapTopicToType(topicName, messageType);
         MapTypeToTopic(messageType, topicName);
+        if (!string.IsNullOrWhiteSpace(subscription))
+        {
+            MapTopicToSubscription(topicName, subscription);
+        }
+        return this;
+    }
+
+    /// <summary>
+    /// Maps a group of tables sharing one row DTO to the same (optional) named subscription.
+    /// This is the sharding helper for 300+ table deployments: create critical and bulk
+    /// subscriptions with their own credit/retry settings, then map each tier's tables here.
+    /// </summary>
+    public ArteriaCdcOptions MapTables<T>(
+        string source,
+        IEnumerable<string> tables,
+        string? subscription = null,
+        Action<ArteriaSubscriptionOptions>? configureSubscription = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(source);
+        ArgumentNullException.ThrowIfNull(tables);
+        if (!string.IsNullOrWhiteSpace(subscription))
+        {
+            var sub = AddSubscription(subscription);
+            configureSubscription?.Invoke(sub);
+        }
+        else if (configureSubscription is not null)
+        {
+            throw new ArgumentException(
+                "configureSubscription requires a subscription name", nameof(configureSubscription));
+        }
+        foreach (var table in tables)
+        {
+            MapTable<T>(source, table, subscription: subscription);
+        }
         return this;
     }
 

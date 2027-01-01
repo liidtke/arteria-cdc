@@ -12,6 +12,7 @@ Package {
             "blood_cdc_mongo_close",
             "blood_cdc_mongo_command",
             "blood_cdc_mongo_watch_start",
+            "blood_cdc_mongo_database_watch_start",
             "blood_cdc_mongo_watch_next",
             "blood_cdc_mongo_watch_destroy",
         ]

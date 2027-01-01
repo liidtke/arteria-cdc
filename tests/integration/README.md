@@ -64,7 +64,14 @@ comparison for Mongo documents) after hydration through real Arteria and Kvrocks
 
 Each extended suite is self-contained and can be run alone against unique ports/projects:
 `run-wolverine-dlq.sh`, `run-mongo-retention.sh`, `run-blood-broker-restart.sh`,
-`run-broker-ha.sh`, `run-embedded-blobd.sh`, and `run-restore-failures.sh`. Reuse flags
+`run-broker-ha.sh`, `run-embedded-blobd.sh`, `run-restore-failures.sh`, and
+`run-reliability.sh` (Phase 2 single-node chaos/idle matrix plus Phase 3 300-table SQL Server and
+300-collection MongoDB database-watch scale test, using the locally built engine/broker binaries).
+`bench-300-tables.sh` measures the 300-table multi-table SQL Server engine format: by default it
+runs 5 minutes (300s) of closed-loop full load with bounded backlog, then drains and prints
+steady/overall/1s-peak/5s-peak confirmed messages/sec plus topic/checkpoint verification.
+`CDC_BENCH_MODE=preload` runs the fixed preloaded-drain variant instead.
+Reuse flags
 (`CDC_IT_USE_EXISTING`, `CDC_FIDELITY_USE_EXISTING`, `CDC_EMBEDDED_USE_EXISTING`,
 `CDC_RESTORE_USE_EXISTING`) let the first, second, embedded and last reuse a running
 `CDC_IT_PROJECT` stack.

@@ -3,11 +3,18 @@
 namespace arteria.cdc.mongodb
 
 /// Snapshot pagination cursor persisted between snapshot pages.
+///
+/// `at_cluster_time_sec`/`at_cluster_time_inc` always record the original snapshot start
+/// operation time so change-stream replay overlaps from the start even after a SnapshotTooOld
+/// (246) fallback. When `majority_fallback` is true, later pages use `readConcern: majority`
+/// without `atClusterTime`: those pages may observe newer data, while CDC replay still starts
+/// at the original operation time and converges the target state.
 @derive(Eq, Show, std.Json)
 pub struct SnapshotCursor {
     pub after_id_json: Option<str> = .None
     pub at_cluster_time_sec: Option<u64> = .None
     pub at_cluster_time_inc: u32 = 0
+    pub majority_fallback: bool = false
 }
 
 priv fn position_from(from: arteria.cdc.Position) -> (Option<str>, u64, u32) fails { arteria.cdc.SourceError } {
@@ -28,7 +35,18 @@ pub linear struct MongoSource {
     priv conn: std.ffi.MutPtr<u8>,
     pub config: MongoConfig,
     priv watch: Option<std.ffi.MutPtr<u8>>,
+    /// Position the currently open watch is resumed at / has delivered up to.
+    priv watch_position: Option<arteria.cdc.Position>,
+    /// Current poll cadence; libmongoc fixes maxAwaitTimeMS when the watch is created, so the
+    /// watch is safely recreated from the last delivered position when this changes.
+    priv watch_cadence: WatchCadence,
+    /// Actual maxAwaitTimeMS the currently open watch was created with.
+    priv watch_await_ms: u64,
     priv scratch: std.bytes.Bytes,
+    /// Prebuilt database-watch `$match` pipeline JSON (empty for single-collection watches).
+    priv pipeline_json: str,
+    /// Reusable FFI error buffer for per-event change stream reads.
+    priv err_scratch: std.bytes.Bytes,
 }
 
 /// Opens a MongoDB client handle.
@@ -40,8 +58,64 @@ pub fn MongoSource.open(config: MongoConfig) -> MongoSource needs { MongoSys } f
         conn,
         config: config.clone(),
         watch: .None,
+        watch_position: .None,
+        watch_cadence: WatchCadence.Idle,
+        watch_await_ms: 0,
         scratch: std.bytes.Bytes.zeroed(65_536),
+        pipeline_json: "",
+        err_scratch: std.bytes.Bytes.zeroed(512),
     }
+}
+
+priv fn watch_reset(mut s: MongoSource) needs { MongoSys } {
+    match s.watch {
+        .Some(w) => {
+            watch_destroy(w)
+            s.watch = .None
+        },
+        .None => (),
+    }
+    s.watch_position = .None
+    s.watch_await_ms = 0
+}
+
+/// Destroys any stale watch and opens a fresh collection or database watch at `position`.
+/// Used for initial start, resume/retry mismatch, and active/idle cadence switches.
+priv fn watch_open_at(
+    mut s: MongoSource,
+    position: arteria.cdc.Position,
+    max_wait_ms: u64,
+    batch_size: u64,
+) -> () needs { MongoSys } fails { arteria.cdc.SourceError } {
+    watch_reset(mut s)
+    let (base_token, base_time, base_inc) = position_from(position)?
+    let had_token: bool = base_token is .Some(_)
+    let (resume_after, start_after): (Option<str>, Option<str>) = match move base_token {
+        .Some(tok) => if s.config.start_after { (.None, .Some(tok)) } else { (.Some(tok), .None) },
+        .None => (.None, .None),
+    }
+    let start_at: Option<u64> = if !had_token && base_time > 0 { .Some(base_time) } else { .None }
+    let await_ms = watch_poll_await_ms(max_wait_ms)
+    let opts = watch_options_json(
+        s.config,
+        resume_after,
+        start_after,
+        start_at,
+        await_ms,
+        base_inc,
+        batch_size,
+    )?
+    let watch = if s.config.watch_database {
+        if s.pipeline_json.is_empty() {
+            s.pipeline_json = database_watch_pipeline_json(s.config.collections.view_of())?
+        }
+        database_watch_start(s.conn, s.config.database, s.pipeline_json, opts)?
+    } else {
+        watch_start(s.conn, s.config.database, s.config.collection, opts)?
+    }
+    s.watch = .Some(watch)
+    s.watch_position = .Some(position.clone())
+    s.watch_await_ms = await_ms
 }
 
 /// Pings the deployment and verifies it is a replica set or sharded cluster (not standalone).
@@ -64,36 +138,34 @@ pub fn MongoSource.poll_batch(
     if max_events == 0 {
         return arteria.cdc.Batch { records: [], next_position: .None, has_more: false }
     }
-    let (base_token, base_time, base_inc) = position_from(from)?
-    if s.watch is .None {
-        let had_token: bool = base_token is .Some(_)
-        let (resume_after, start_after): (Option<str>, Option<str>) = match move base_token {
-            .Some(tok) => if s.config.start_after { (.None, .Some(tok)) } else { (.Some(tok), .None) },
-            .None => (.None, .None),
-        }
-        let start_at: Option<u64> = if !had_token && base_time > 0 { .Some(base_time) } else { .None }
-        let opts = watch_options_json(
-            s.config,
-            resume_after,
-            start_after,
-            start_at,
-            watch_await_ms(max_wait_ms),
-            base_inc,
-        )?
-        let watch = watch_start(s.conn, s.config.database, s.config.collection, opts)?
-        s.watch = .Some(watch)
+    let batch_size = std.num.min(std.num.max(max_events, 256), 8192)
+    let needs_watch = s.watch is .None || !watch_position_matches(s.watch_position, from)
+    if needs_watch {
+        // Destroy any stale watch before any fallible reopen step so cursor leaks are impossible.
+        // Healthy watches are NEVER recreated for cadence/maxAwaitTimeMS changes: recreating them
+        // discards libmongoc's buffered batch and re-runs the aggregate/$match pipeline per flip.
+        watch_open_at(mut s, from, max_wait_ms, batch_size)?
     }
     let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(if max_events > 64 { 64 } else { max_events })
     let bytes_seen: u64 = 0
+    let events_seen: u64 = 0
     let last_position: Option<arteria.cdc.Position> = .None
     let ended: bool = false
+    let stopped: bool = false
     let started_ns: u64 = std.sys.Clock.now()
     let deadline_ns: u64 = started_ns.saturating_add(max_wait_ms * 1_000_000)
-    while records.len() < max_events {
+    while records.len() < max_events && events_seen < max_events {
         let .Some(watch) = s.watch else { break }
-        let next = watch_next_json_into(watch, mut s.scratch)?
+        let next = match try watch_next_json_into_with_err(watch, mut s.scratch, mut s.err_scratch) {
+            .Ok(v) => v,
+            .Err(e) => {
+                watch_reset(mut s)
+                fail e
+            },
+        }
         let .Some(text) = next else {
-            // Partial batches publish immediately instead of waiting another full poll window.
+            // Partial batches publish immediately after one empty getMore (bounded by fixed
+            // maxAwaitTimeMS <=100 ms) instead of waiting another full poll window or reopening.
             if records.len() > 0 {
                 ended = true
                 break
@@ -104,20 +176,42 @@ pub fn MongoSource.poll_batch(
             }
             continue
         }
-        validate_change_size(text.len())?
-        let change = parse_relaxed_event(text)?
-        let outcome = normalize_change(s.config, change)?
+        match try validate_change_size(text.len()) {
+            .Ok(_) => (),
+            .Err(e) => {
+                watch_reset(mut s)
+                fail e
+            },
+        }
+        let change = match try parse_relaxed_event(text) {
+            .Ok(v) => v,
+            .Err(e) => {
+                watch_reset(mut s)
+                fail e
+            },
+        }
+        let outcome = match try normalize_change(s.config, change) {
+            .Ok(v) => v,
+            .Err(e) => {
+                watch_reset(mut s)
+                fail e
+            },
+        }
         match outcome {
             .Record(record) => {
+                events_seen += 1
                 last_position = .Some(record.position.clone())
+                s.watch_position = last_position.clone()
                 records.push(record)
                 bytes_seen += text.len()
                 if bytes_seen >= max_bytes { break }
             },
             .Lifecycle { kind, db, collection, resume_token, operation_time_ms } => {
+                events_seen += 1
                 let key = "${db}.${collection}|lifecycle:${kind}"
                 let pos = arteria.cdc.Position.MongoDb { resume_token, operation_time_ms }
                 last_position = .Some(pos.clone())
+                s.watch_position = last_position.clone()
                 records.push(arteria.cdc.ChangeRecord {
                     source: s.config.source_id.clone(),
                     table: collection,
@@ -130,19 +224,32 @@ pub fn MongoSource.poll_batch(
                     ts_ms: operation_time_ms,
                 })
             },
+            .Skip { resume_token, operation_time_ms } => {
+                // Benign DDL/index event: no record is emitted, but the position must advance so
+                // the engine commits a position-only checkpoint and the stream cannot wedge.
+                events_seen += 1
+                let pos = arteria.cdc.Position.MongoDb { resume_token, operation_time_ms }
+                last_position = .Some(pos)
+                s.watch_position = last_position.clone()
+            },
             .Stop { resume_token, operation_time_ms, .. } => {
-                watch_destroy(watch)
-                s.watch = .None
+                watch_reset(mut s)
+                s.watch_cadence = WatchCadence.Idle
+                stopped = true
                 last_position = .Some(arteria.cdc.Position.MongoDb { resume_token, operation_time_ms })
                 ended = true
                 break
             },
         }
     }
+    if !stopped {
+        let hit_limit = records.len() >= max_events || events_seen >= max_events || bytes_seen >= max_bytes
+        s.watch_cadence = watch_cadence_after_poll(hit_limit)
+    }
     arteria.cdc.Batch {
         records,
         next_position: last_position,
-        has_more: records.len() >= max_events || ended,
+        has_more: records.len() >= max_events || events_seen >= max_events || ended,
     }
 }
 
@@ -162,8 +269,17 @@ pub fn MongoSource.snapshot(
     if max_rows == 0 {
         fail arteria.cdc.SourceError.Unsupported("snapshot max_rows must be positive")
     }
-    if table.len() > 0 && table != s.config.collection {
-        fail arteria.cdc.SourceError.Unsupported("snapshot collection does not match configured collection")
+    let target_coll = if s.config.watch_database {
+        if table.len() == 0 {
+            fail arteria.cdc.SourceError.Unsupported("snapshot requires a collection in database watch mode")
+        }
+        validate_collection_name(table)?
+        table.clone()
+    } else {
+        if table.len() > 0 && table != s.config.collection {
+            fail arteria.cdc.SourceError.Unsupported("snapshot collection does not match configured collection")
+        }
+        s.config.collection.clone()
     }
     let state: SnapshotCursor = match cursor {
         .None => {
@@ -174,6 +290,7 @@ pub fn MongoSource.snapshot(
                 after_id_json: .None,
                 at_cluster_time_sec: if sec > 0 { .Some(sec) } else { .None },
                 at_cluster_time_inc: inc,
+                majority_fallback: false,
             }
         },
         .Some(bytes) => {
@@ -186,8 +303,46 @@ pub fn MongoSource.snapshot(
             decoded
         },
     }
-    let cmd = snapshot_find_command(s.config.database, s.config.collection, state.after_id_json, max_rows, state.at_cluster_time_sec, state.at_cluster_time_inc)?
-    let reply = command_json(s.conn, s.config.database, cmd)?
+    let read_at: Option<u64> = if state.majority_fallback { .None } else { state.at_cluster_time_sec }
+    let cmd = snapshot_find_command(s.config.database, target_coll, state.after_id_json, max_rows, read_at, state.at_cluster_time_inc)?
+    let reply = match command_json_checked(s.conn, s.config.database, cmd) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !state.majority_fallback && state.at_cluster_time_sec is .Some(_) && is_snapshot_too_old(e) {
+                // The pinned snapshot timestamp expired (minSnapshotHistoryWindowInSeconds).
+                // Retry this page with majority read concern and remember the fallback so later
+                // pages do the same; the original operationTime stays in the cursor/watermark.
+                let fallback_cmd = snapshot_find_command(
+                    s.config.database,
+                    target_coll,
+                    state.after_id_json,
+                    max_rows,
+                    .None,
+                    state.at_cluster_time_inc,
+                )?
+                match command_json_checked(s.conn, s.config.database, fallback_cmd) {
+                    .Ok(v) => {
+                        state.majority_fallback = true
+                        v
+                    },
+                    .Err(e2) => fail mongo_error_to_source(e2),
+                }
+            } else {
+                fail mongo_error_to_source(e)
+            }
+        },
+    }
+    let cursor_id = parse_find_cursor_id(reply)?
+    if cursor_id != 0 {
+        // singleBatch should close the cursor; if the server still returned one, kill it before
+        // failing closed so a full page can never be silently treated as the end of the scan.
+        let kill_cmd = kill_cursors_command(target_coll, cursor_id)
+        match try command_json(s.conn, s.config.database, kill_cmd) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fail arteria.cdc.SourceError.Protocol("MongoDB snapshot returned an open server cursor")
+    }
     let docs = parse_find_batch(reply)?
     let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(docs.len())
     let last_id_json: Option<str> = .None
@@ -205,11 +360,11 @@ pub fn MongoSource.snapshot(
             fail .Protocol("snapshot document missing _id")
         }
         let id = parse_ejson_value(id_view)
-        let key = mongo_key(s.config.database, s.config.collection, id)
+        let key = mongo_key(s.config.database, target_coll, id)
         last_id_json = .Some(std.json.Value.encode(id_view))
         records.push(arteria.cdc.ChangeRecord {
             source: s.config.source_id.clone(),
-            table: s.config.collection.clone(),
+            table: target_coll.clone(),
             op: .Snapshot,
             key,
             position: .MongoDb { resume_token: "", operation_time_ms: op_ms, operation_time_inc: op_inc },
@@ -219,7 +374,7 @@ pub fn MongoSource.snapshot(
             ts_ms: op_ms,
         })
     }
-    let done = records.len() < max_rows
+    let done = snapshot_page_done(records.len(), max_rows, cursor_id)
     let next_cursor: Option<Vec<u8>> = if done {
         .None
     } else {
@@ -227,6 +382,7 @@ pub fn MongoSource.snapshot(
             after_id_json: last_id_json,
             at_cluster_time_sec: state.at_cluster_time_sec,
             at_cluster_time_inc: state.at_cluster_time_inc,
+            majority_fallback: state.majority_fallback,
         })))
     }
     arteria.cdc.SnapshotBatch {
@@ -238,7 +394,7 @@ pub fn MongoSource.snapshot(
 
 /// Destroys any active watch and closes the MongoDB client.
 pub fn MongoSource.close(move s: MongoSource) needs { MongoSys } {
-    let MongoSource { conn, watch, scratch, config: _ } = move s
+    let MongoSource { conn, watch, watch_position: _, watch_cadence: _, watch_await_ms: _, scratch, config: _, pipeline_json: _, err_scratch: _ } = move s
     let _ = std.bytes.Bytes.into_vec(move scratch)
     match watch {
         .Some(w) => watch_destroy(w),

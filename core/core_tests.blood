@@ -774,3 +774,44 @@ test "pipeline advances an existing checkpoint with compare-and-swap" {
     assert op_count(kv.ops, "kv.cas") == 2
     assert publisher.seen_ids.len() == 2 && publisher.seen_ids[0] != publisher.seen_ids[1]
 }
+
+test "prepare_batch_with_scratch is byte-identical across warm reuse, chunking and topics" {
+    let cfg_inline = pipeline_cfg(262_144)
+    let cfg_chunk = pipeline_cfg(512)
+    let mut_scratch = CodecScratch.new()
+    let scratch = mut_scratch
+
+    let small = sample_record()
+    let big_rec = sample_record()
+    big_rec.table = "other.orders"
+    big_rec.after = .Some([Value.Text(padded(70_000)), Value.Document("{\"a\":\"q\\\"\\\\\\n\"}")])
+    let huge_rec = sample_record()
+    huge_rec.after = .Some([Value.Text(padded(2_100_000))])
+    let unicode_rec = sample_record()
+    unicode_rec.table = "dbo.München"
+    unicode_rec.key = "unicode|key"
+    unicode_rec.after = .Some([Value.Text("héllo \"world\"\n\t☃")])
+    let pos_rec = sample_record()
+    pos_rec.position = Position.SqlServer { lsn: "0000002b0000012c0004", seqval: "0000000000000099" }
+    pos_rec.op = .Delete
+
+    // Repeatedly alternate payload sizes and chunk settings on one shared scratch workspace so
+    // any stale compression state or origin invalidation bug shows up immediately.
+    for round in 0..4 {
+        let batch1: Vec<ChangeRecord> = [small.clone(), big_rec.clone(), unicode_rec.clone(), small.clone()]
+        let a1 = prepare_batch(cfg_inline, batch1.clone())?
+        let b1 = prepare_batch_with_scratch(cfg_inline, batch1, mut scratch)?
+        assert a1 == b1
+
+        let batch2: Vec<ChangeRecord> = [huge_rec.clone(), small.clone(), pos_rec.clone(), big_rec.clone()]
+        let a2 = prepare_batch(cfg_chunk, batch2.clone())?
+        let b2 = prepare_batch_with_scratch(cfg_chunk, batch2, mut scratch)?
+        assert a2 == b2
+
+        let direct_a = encode_blob_chunked_with_manifest(padded(50_000 + round * 137), 1024, true)?
+        let scratch2 = CodecScratch.new()
+        let direct_b = encode_blob_chunked_with_scratch(padded(50_000 + round * 137), 1024, true, mut scratch2)?
+        assert direct_a.bytes == direct_b.bytes && direct_a.chunks == direct_b.chunks && direct_a.manifest.chunks.len() == direct_b.manifest.chunks.len()
+        let _ = scratch2
+    }
+}

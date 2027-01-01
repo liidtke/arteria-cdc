@@ -265,4 +265,205 @@ public class CdcHydratorTests
         Assert.That(typed.After.Status, Is.EqualTo("paid"));
         Assert.That(typed.Before!.Status, Is.EqualTo("open"));
     }
+
+    private static CdcEnvelope WithPayload(CdcEnvelope env, Func<CdcPayload, CdcPayload> change) => new()
+    {
+        V = env.V,
+        Source = env.Source,
+        Table = env.Table,
+        Op = env.Op,
+        Key = env.Key,
+        EventId = env.EventId,
+        Payload = change(env.Payload),
+    };
+
+    private static CdcPayload CopyPayload(CdcPayload p, ulong? uncompressedLen = null, int? chunkCount = null) => new()
+    {
+        Mode = p.Mode,
+        Blob = p.Blob,
+        Key = p.Key,
+        Sha256 = p.Sha256,
+        UncompressedLen = uncompressedLen ?? p.UncompressedLen,
+        CompressedLen = p.CompressedLen,
+        Chunked = p.Chunked,
+        ChunkCount = chunkCount ?? p.ChunkCount,
+    };
+
+    [Test]
+    public async Task Huge_chunk_count_is_rejected_before_any_kv_call()
+    {
+        var store = new FakeBlobStore();
+        var (env, _, _, _) = BloodFixtures.RefEnvelope(chunked: true, chunkSize: 32);
+        var huge = WithPayload(env, p => CopyPayload(p, chunkCount: 100_000));
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions { MaxChunkCount = 16 });
+
+        var single = await Assert.ThrowsAsync<CdcFormatException>(async () => await hydrator.HydrateAsync(huge));
+        Assert.That(single!.Message, Does.Contain("max chunk count"));
+
+        var batch = await Assert.ThrowsAsync<CdcFormatException>(async () =>
+            await hydrator.HydrateBatchAsync(new[] { env, huge }));
+        Assert.That(batch!.Message, Does.Contain("max chunk count"));
+        Assert.That(store.GetCalls, Is.Zero);
+        Assert.That(store.MGetCalls, Is.Zero);
+    }
+
+    [Test]
+    public async Task Oversized_uncompressed_len_is_rejected_before_any_kv_call()
+    {
+        var store = new FakeBlobStore();
+        var (env, _, _, _) = BloodFixtures.RefEnvelope();
+        var huge = WithPayload(env, p => CopyPayload(p, uncompressedLen: 1_000_000));
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions { MaxUncompressedBytes = 1024 });
+
+        var single = await Assert.ThrowsAsync<CdcFormatException>(async () => await hydrator.HydrateAsync(huge));
+        Assert.That(single!.Message, Does.Contain("max uncompressed"));
+
+        var batch = await Assert.ThrowsAsync<CdcFormatException>(async () =>
+            await hydrator.HydrateBatchAsync(new[] { env, huge }));
+        Assert.That(batch!.Message, Does.Contain("max uncompressed"));
+        Assert.That(store.GetCalls, Is.Zero);
+        Assert.That(store.MGetCalls, Is.Zero);
+    }
+
+    [Test]
+    public async Task Alert_hook_exceptions_do_not_mask_missing_blob_or_metric()
+    {
+        var store = new FakeBlobStore();
+        var (env, _, _, _) = BloodFixtures.RefEnvelope();
+        var before = CdcMetrics.BlobMissingTotal;
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions
+        {
+            OnAlert = _ => throw new InvalidOperationException("alert sink down"),
+        });
+
+        var ex = await Assert.ThrowsAsync<CdcBlobMissingException>(async () => await hydrator.HydrateAsync(env));
+        Assert.That(ex, Is.Not.Null);
+        Assert.That(CdcMetrics.BlobMissingTotal, Is.EqualTo(before + 1));
+    }
+
+    [Test]
+    public async Task Alert_hook_exceptions_do_not_mask_hash_mismatch_or_metric()
+    {
+        var store = new FakeBlobStore();
+        var (env, key, root, _) = BloodFixtures.RefEnvelope();
+        root[13] ^= 0x01;
+        store.Set(key, root);
+        var before = CdcMetrics.BlobMissingTotal;
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions
+        {
+            OnAlert = _ => throw new InvalidOperationException("alert sink down"),
+        });
+
+        var ex = await Assert.ThrowsAsync<CdcHashMismatchException>(async () => await hydrator.HydrateAsync(env));
+        Assert.That(ex, Is.Not.Null);
+        Assert.That(CdcMetrics.BlobMissingTotal, Is.EqualTo(before + 1));
+    }
+
+    [Test]
+    public async Task Repeated_concurrent_hydration_uses_shared_decompressor_pool_safely()
+    {
+        var (env, key, root, chunks) = BloodFixtures.RefEnvelope(chunked: true, chunkSize: 32);
+        var store = new ConcurrentBlobStore();
+        store.Set(key, root);
+        for (var i = 0; i < chunks.Length; i++)
+        {
+            store.Set($"{key}:{i}", chunks[i]);
+        }
+        var hydrator = new CdcHydrator(store);
+
+        var workers = Enumerable.Range(0, 64).Select(worker => Task.Run(async () =>
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                HydratedChange change;
+                if ((worker + i) % 2 == 0)
+                {
+                    change = await hydrator.HydrateAsync(env);
+                }
+                else
+                {
+                    var batch = await hydrator.HydrateBatchAsync(new[] { env });
+                    change = batch[0];
+                }
+                Assert.That(change.Record.Table, Is.EqualTo("orders"));
+                Assert.That(change.Record.After![1].TextValue, Is.EqualTo("paid"));
+            }
+        })).ToArray();
+        await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.That(store.MGetCalls, Is.GreaterThanOrEqualTo(64 * 4));
+    }
+
+    [Test]
+    public async Task Batch_results_isolate_missing_and_hash_mismatch_per_item()
+    {
+        var store = new FakeBlobStore();
+        var (inline, _, _) = BloodFixtures.InlineEnvelope(eventId: "00000000000000000000000000000010");
+        var (good, goodKey, goodRoot, goodChunks) =
+            BloodFixtures.RefEnvelope(eventId: "00000000000000000000000000000011");
+        BloodFixtures.Store(store, good, goodKey, goodRoot, goodChunks);
+        var (missing, _, _, _) = BloodFixtures.RefEnvelope(eventId: "00000000000000000000000000000012");
+        var (bad, badKey, badRoot, _) = BloodFixtures.RefEnvelope(eventId: "00000000000000000000000000000013");
+        badRoot[13] ^= 0x01;
+        store.Set(badKey, badRoot);
+        var (filtered, _, _, _) = BloodFixtures.RefEnvelope(eventId: "00000000000000000000000000000014");
+        var alerts = new List<CdcBlobFailure>();
+        var before = CdcMetrics.BlobMissingTotal;
+        var hydrator = new CdcHydrator(store, new CdcHydratorOptions
+        {
+            OnAlert = alerts.Add,
+            ShouldHydrate = e => e.EventId != filtered.EventId,
+        });
+        var envelopes = new[] { inline, good, missing, bad, filtered };
+
+        var results = await hydrator.HydrateBatchResultsAsync(envelopes);
+
+        Assert.That(results, Has.Count.EqualTo(5));
+        Assert.That(results[0].Succeeded, Is.True);
+        Assert.That(results[0].Change!.Record.Table, Is.EqualTo("orders"));
+        Assert.That(results[1].Succeeded, Is.True);
+        Assert.That(results[2].Succeeded, Is.False);
+        Assert.That(results[2].Error, Is.InstanceOf<CdcBlobMissingException>());
+        Assert.That(results[3].Succeeded, Is.False);
+        Assert.That(results[3].Error, Is.InstanceOf<CdcHashMismatchException>());
+        Assert.That(results[4].Skipped, Is.True);
+        Assert.That(results[4].Error, Is.Null);
+        Assert.That(store.MGetCalls, Is.EqualTo(1));
+        Assert.That(
+            alerts.Select(a => a.Kind),
+            Is.EquivalentTo(new[] { CdcBlobFailureKind.Missing, CdcBlobFailureKind.HashMismatch }));
+        Assert.That(CdcMetrics.BlobMissingTotal, Is.EqualTo(before + 2));
+
+        // The original all-or-nothing batch API is unchanged.
+        var ex = await Assert.ThrowsAsync<CdcBlobMissingException>(async () =>
+            await hydrator.HydrateBatchAsync(envelopes));
+        Assert.That(ex, Is.Not.Null);
+    }
+
+    private sealed class ConcurrentBlobStore : ICdcBlobStore
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte[]> _values = new(StringComparer.Ordinal);
+        private int _mgetCalls;
+
+        public int MGetCalls => Volatile.Read(ref _mgetCalls);
+
+        public void Set(string key, byte[] value) => _values[key] = value;
+
+        public ValueTask<byte[]?> GetAsync(string key, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(_values.TryGetValue(key, out var value) ? (byte[]?)value : null);
+        }
+
+        public ValueTask<IReadOnlyList<byte[]?>> GetManyAsync(IReadOnlyList<string> keys, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref _mgetCalls);
+            ct.ThrowIfCancellationRequested();
+            var result = new byte[]?[keys.Count];
+            for (var i = 0; i < keys.Count; i++)
+            {
+                result[i] = _values.TryGetValue(keys[i], out var value) ? value : null;
+            }
+            return ValueTask.FromResult<IReadOnlyList<byte[]?>>(result);
+        }
+    }
 }

@@ -148,6 +148,30 @@ pub fn decode_header(bytes: [u8]) -> BlobHeader fails { CodecError } {
     }
 }
 
+/// Pure per-worker zstd compression workspace reused across batch items (`caps: []` clean).
+/// Warm calls avoid allocating and zero-filling fresh hash/chain/literal tables per record while
+/// producing byte-identical frames to `std.compress.zstd.compress`.
+pub struct CodecScratch {
+    pub zstd: std.compress.zstd.CompressScratch,
+    pub compressed: Vec<u8>,
+}
+
+/// Creates a fresh compression workspace.
+pub fn CodecScratch.new() -> CodecScratch {
+    CodecScratch { zstd: std.compress.zstd.CompressScratch.new(), compressed: Vec.new<u8>() }
+}
+
+priv fn push_header_fields(h: BlobHeader, mut out: std.bytes.Bytes) {
+    out.push_u16_be(BLOB_MAGIC)
+    out.push_byte(h.version)
+    out.push_byte(h.codec)
+    out.push_byte(h.flags)
+    out.push_u32_be(h.uncompressed_len)
+    out.push_u16_be(h.chunk_count)
+    out.push_u16_be(h.reserved)
+    out.push_bytes(h.sha256)
+}
+
 /// Compresses canonical JSON into the fixed header + zstd body (or split chunks when `chunk_size` is set).
 pub fn encode_blob(json: str) -> EncodedBlob fails { CodecError } {
     encode_blob_chunked(json, 0)?
@@ -160,13 +184,28 @@ pub fn encode_blob_chunked(json: str, chunk_size: u64) -> EncodedBlob fails { Co
 
 /// Chunked blob encoder that optionally computes per-chunk SHA-256 manifest entries.
 pub fn encode_blob_chunked_with_manifest(json: str, chunk_size: u64, with_manifest: bool) -> EncodedBlob fails { CodecError } {
-    let raw = std.bytes.of_str(json)
+    let scratch = CodecScratch.new()
+    encode_blob_chunked_with_scratch(json, chunk_size, with_manifest, mut scratch)?
+}
+
+/// Like `encode_blob_chunked_with_manifest` but reuses `scratch` compression tables and output
+/// buffers across records and borrows `json` bytes directly without an intermediate `of_str` copy.
+/// Output bytes (header, SHA-256, zstd frame, chunk boundaries) are identical.
+pub fn encode_blob_chunked_with_scratch(
+    json: str,
+    chunk_size: u64,
+    with_manifest: bool,
+    mut scratch: CodecScratch,
+) -> EncodedBlob fails { CodecError } {
+    let raw: [u8] = json
     let len_u64 = raw.len()
     if len_u64 > std.u32.MAX.to_u64() {
         fail CodecError.TooLarge
     }
     let hash = std.crypto.sha256(raw)
-    let compressed: Vec<u8> = std.compress.zstd.compress(raw)
+    scratch.compressed.truncate(0)
+    let _ = std.compress.zstd.compress_with_scratch_into(raw, mut scratch.zstd, mut scratch.compressed)
+    let compressed: [u8] = scratch.compressed.view_of()
     let compressed_len = compressed.len()
     if chunk_size == 0 || compressed_len <= chunk_size {
         let header = BlobHeader {
@@ -178,9 +217,8 @@ pub fn encode_blob_chunked_with_manifest(json: str, chunk_size: u64, with_manife
             reserved: 0,
             sha256: hash,
         }
-        let header_bytes = header.to_bytes()
         let out = std.bytes.Bytes.with_capacity(BLOB_HEADER_LEN + compressed_len)
-        out.push_bytes(header_bytes)
+        push_header_fields(header, mut out)
         out.push_bytes(compressed)
         let manifest = ChunkManifest { chunk_size: chunk_size, chunk_count: 0, chunks: [] }
         EncodedBlob {
@@ -231,10 +269,11 @@ pub fn encode_blob_chunked_with_manifest(json: str, chunk_size: u64, with_manife
             chunk_count: count,
             chunks: refs,
         }
-        let header_bytes = header.to_bytes()
+        let header_bytes = std.bytes.Bytes.with_capacity(BLOB_HEADER_LEN)
+        push_header_fields(header, mut header_bytes)
         EncodedBlob {
             header,
-            bytes: header_bytes,
+            bytes: header_bytes.into_vec(),
             chunks,
             manifest,
             compressed_len,

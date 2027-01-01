@@ -17,6 +17,15 @@ pub service KvBackend {
     fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError }
     fn delete(key: str) -> bool fails { arteria.cdc.KvError }
     fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError }
+    /// Batched per-key CAS (pipelined on RESP; bounded parallel on S3; one lock on Embedded).
+    /// Returns one swapped flag per input op in order.
+    fn cas_many(ops: [arteria.cdc.KvCas]) -> Vec<bool> fails { arteria.cdc.KvError } {
+        let out = Vec.with_capacity<bool>(ops.len())
+        for i in 0..ops.len() {
+            out.push(KvBackend.cas(ops[i].key, ops[i].expected.clone(), ops[i].value.view_of(), ops[i].ttl_ms)?)
+        }
+        out
+    }
     fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError }
     fn release_lease(key: str, owner: str) -> bool fails { arteria.cdc.KvError }
 }
@@ -59,6 +68,9 @@ pub layer Resp(move urls: Vec<str>): KvBackend
     fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
         store.with { mut s => s.cas(key, expected, new_value, ttl_ms)? }
     }
+    fn cas_many(ops: [arteria.cdc.KvCas]) -> Vec<bool> fails { arteria.cdc.KvError } {
+        store.with { mut s => s.cas_many(ops)? }
+    }
     fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
         store.with { mut s => s.renew_lease(key, owner, ttl_ms)? }
     }
@@ -82,15 +94,19 @@ priv fn close_embedded_store(move store: std.sync.Mutex<arteria.cdc.kv.EmbeddedK
     arteria.cdc.kv.EmbeddedKv.close_quiet(move inner)
 }
 
-/// Embedded `pkg/kv` backend layer (`kv.kind = "embedded"`).
+/// Embedded `pkg/kv` backend layer (`kv.kind = "embedded"`). Throttled maintenance sweeps
+/// expired TTL keys and compacts blobs periodically without requiring an explicit read.
 pub layer Embedded(move dir: str): KvBackend needs { std.sys.Fs, std.sys.Clock } fails { arteria.cdc.KvError } {
     let store: std.sync.Mutex<arteria.cdc.kv.EmbeddedKv> = open_embedded_store(dir)?
     defer close_embedded_store(move store)
+    let next_maintenance_ms: std.sync.Atomic<u64> = arteria.cdc.kv.new_maintenance_deadline()
 
     fn put_if_absent(key: str, value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.put_if_absent(key, value, ttl_ms)? }
     }
     fn put_if_absent_many(writes: [arteria.cdc.KvWrite]) -> Vec<bool> fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         let out = Vec.with_capacity<bool>(writes.len())
         store.with { mut s =>
             for i in 0..writes.len() {
@@ -100,18 +116,33 @@ pub layer Embedded(move dir: str): KvBackend needs { std.sys.Fs, std.sys.Clock }
         }
     }
     fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.get(key)? }
     }
     fn delete(key: str) -> bool fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.delete(key)? }
     }
     fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.cas(key, expected, new_value, ttl_ms)? }
     }
+    fn cas_many(ops: [arteria.cdc.KvCas]) -> Vec<bool> fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
+        let out = Vec.with_capacity<bool>(ops.len())
+        store.with { mut s =>
+            for i in 0..ops.len() {
+                out.push(s.cas(ops[i].key, ops[i].expected.clone(), ops[i].value.view_of(), ops[i].ttl_ms)?)
+            }
+            out
+        }
+    }
     fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.renew_lease(key, owner, ttl_ms)? }
     }
     fn release_lease(key: str, owner: str) -> bool fails { arteria.cdc.KvError } {
+        arteria.cdc.kv.maintain_store_if_due(store, next_maintenance_ms)
         store.with { mut s => s.release_lease(key, owner)? }
     }
 }
@@ -128,8 +159,19 @@ priv fn close_s3_store(move store: std.sync.Mutex<arteria.cdc.kv.S3Kv>) {
     inner.close()
 }
 
+/// Maximum concurrent S3 workers used by [[KvBackend.put_if_absent_many]].
+pub const S3_MANY_MAX_WORKERS: u64 = 8
+
+priv fn clone_s3_config(config: arteria.cdc.kv.S3Config) -> arteria.cdc.kv.S3Config {
+    config.clone()
+}
+
 /// S3/MinIO/Garage backend layer (`kv.kind = "s3"`).
-pub layer S3(move config: arteria.cdc.kv.S3Config): KvBackend needs { http.Client, std.sys.Clock } fails { arteria.cdc.KvError } {
+pub layer S3(move config: arteria.cdc.kv.S3Config): KvBackend
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks }
+    fails { arteria.cdc.KvError }
+{
+    let many_config: arteria.cdc.kv.S3Config = clone_s3_config(config)
     let store: std.sync.Mutex<arteria.cdc.kv.S3Kv> = open_s3_store(config)?
     defer close_s3_store(move store)
 
@@ -137,12 +179,46 @@ pub layer S3(move config: arteria.cdc.kv.S3Config): KvBackend needs { http.Clien
         store.with { mut s => s.put_if_absent(key, value, ttl_ms)? }
     }
     fn put_if_absent_many(writes: [arteria.cdc.KvWrite]) -> Vec<bool> fails { arteria.cdc.KvError } {
-        let out = Vec.with_capacity<bool>(writes.len())
-        store.with { mut s =>
-            for i in 0..writes.len() {
-                out.push(s.put_if_absent(writes[i].key, writes[i].value.view_of(), writes[i].ttl_ms)?)
-            }
-            out
+        let total = writes.len()
+        if total == 0 { return [] }
+        let workers = if total < S3_MANY_MAX_WORKERS { total } else { S3_MANY_MAX_WORKERS }
+        let parts: Result<Vec<Vec<bool>>, arteria.cdc.KvError> = std.tasks.all_n<Vec<bool>, arteria.cdc.KvError>(
+            workers,
+            workers,
+            |worker_idx: u64| -> Result<Vec<bool>, arteria.cdc.KvError> {
+                try {
+                    let base = total / workers
+                    let extra = total % workers
+                    let start = worker_idx * base + std.num.min(worker_idx, extra)
+                    let count = base + (if worker_idx < extra { 1u64 } else { 0u64 })
+                    let handle = arteria.cdc.kv.S3Kv.open(many_config.clone())?
+                    defer handle.close()
+                    let out = Vec.with_capacity<bool>(count)
+                    for offset in 0..count {
+                        if std.tasks.scope_cancelled() { break }
+                        let index = start + offset
+                        let inserted = handle.put_if_absent(
+                            writes[index].key,
+                            writes[index].value.view_of(),
+                            writes[index].ttl_ms,
+                        )?
+                        out.push(inserted)
+                    }
+                    out
+                }
+            },
+        )
+        match parts {
+            .Ok(chunks) => {
+                let out = Vec.with_capacity<bool>(total)
+                for chunk in chunks {
+                    for value in chunk {
+                        out.push(value)
+                    }
+                }
+                out
+            },
+            .Err(e) => fail e,
         }
     }
     fn get(key: str) -> Option<Vec<u8>> fails { arteria.cdc.KvError } {
@@ -154,10 +230,95 @@ pub layer S3(move config: arteria.cdc.kv.S3Config): KvBackend needs { http.Clien
     fn cas(key: str, expected: Option<Vec<u8>>, new_value: [u8], ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
         store.with { mut s => s.cas(key, expected, new_value, ttl_ms)? }
     }
+    fn cas_many(ops: [arteria.cdc.KvCas]) -> Vec<bool> fails { arteria.cdc.KvError } {
+        let total = ops.len()
+        if total == 0 { return [] }
+        let workers = if total < S3_MANY_MAX_WORKERS { total } else { S3_MANY_MAX_WORKERS }
+        let parts: Result<Vec<Vec<bool>>, arteria.cdc.KvError> = std.tasks.all_n<Vec<bool>, arteria.cdc.KvError>(
+            workers,
+            workers,
+            |worker_idx: u64| -> Result<Vec<bool>, arteria.cdc.KvError> {
+                try {
+                    let base = total / workers
+                    let extra = total % workers
+                    let start = worker_idx * base + std.num.min(worker_idx, extra)
+                    let count = base + (if worker_idx < extra { 1u64 } else { 0u64 })
+                    let handle = arteria.cdc.kv.S3Kv.open(many_config.clone())?
+                    defer handle.close()
+                    let out = Vec.with_capacity<bool>(count)
+                    for offset in 0..count {
+                        if std.tasks.scope_cancelled() { break }
+                        let index = start + offset
+                        out.push(handle.cas(
+                            ops[index].key,
+                            ops[index].expected.clone(),
+                            ops[index].value.view_of(),
+                            ops[index].ttl_ms,
+                        )?)
+                    }
+                    out
+                }
+            },
+        )
+        match parts {
+            .Ok(chunks) => {
+                let out = Vec.with_capacity<bool>(total)
+                for chunk in chunks {
+                    for value in chunk {
+                        out.push(value)
+                    }
+                }
+                out
+            },
+            .Err(e) => fail e,
+        }
+    }
     fn renew_lease(key: str, owner: str, ttl_ms: u64) -> bool fails { arteria.cdc.KvError } {
         store.with { mut s => s.renew_lease(key, owner, ttl_ms)? }
     }
     fn release_lease(key: str, owner: str) -> bool fails { arteria.cdc.KvError } {
         store.with { mut s => s.release_lease(key, owner)? }
+    }
+}
+
+test "S3 KvBackend put_if_absent_many preserves order across bounded workers" {
+    let headers = http.ClientHeaders.new()
+    headers.set("etag", "existing")?
+    headers.set("x-amz-meta-cdc-expires", "9999999999999")?
+    let put_a = http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/cdc/a" }, 200, "")
+    let put_b = http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/cdc/b" }, 412, "")
+    let head_b = http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/cdc/b" }, 200, headers, Vec.new<u8>())
+    let put_c = http.StubRoute.text(http.Method.Put, http.StubMatch.Exact { path: "/cdc/c" }, 200, "")
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(put_a)
+        .with_route(put_b)
+        .with_route(head_b)
+        .with_route(put_c)
+    let cfg = arteria.cdc.kv.S3Config {
+        endpoint: "http://localhost:9000",
+        bucket: "cdc",
+        r#region: "us-east-1",
+        access_key: "AKID",
+        secret_key: "SECRET",
+    }
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks, http.Client.Stub(stub_cfg), S3(cfg) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+        let writes = Vec.with_capacity<arteria.cdc.KvWrite>(12)
+        for i in 0..4 {
+            let a = "a"
+            let b = "b"
+            let c = "c"
+            writes.push(arteria.cdc.KvWrite { key: a, value: std.bytes.of_str("${i}"), ttl_ms: 1_000 })
+            writes.push(arteria.cdc.KvWrite { key: b, value: std.bytes.of_str("${i}"), ttl_ms: 1_000 })
+            writes.push(arteria.cdc.KvWrite { key: c, value: std.bytes.of_str("${i}"), ttl_ms: 1_000 })
+        }
+        let flags = KvBackend.put_if_absent_many(writes)?
+        assert flags.len() == 12
+        for i in 0..4 {
+            assert flags[i * 3] == true
+            assert flags[i * 3 + 1] == false
+            assert flags[i * 3 + 2] == true
+        }
+        assert http.ClientStubCtrl.request_count() == 16
     }
 }

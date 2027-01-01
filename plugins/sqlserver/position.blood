@@ -20,6 +20,14 @@ pub fn normalize_lsn(raw: str) -> str fails { arteria.cdc.SourceError } {
     if body.len() == 0 || body.len() > 20 {
         fail arteria.cdc.SourceError.Protocol("invalid LSN hex length")
     }
+    if body.len() == 20 {
+        let bbs: [u8] = body
+        let all_lower_hex: bool = for k in 0..20 {
+            let b = bbs[k]
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { break false }
+        } else { true }
+        if all_lower_hex { return body.to_owned() }
+    }
     let out = std.bytes.Bytes.new()
     let bs: [u8] = body
     for i in 0..bs.len {
@@ -43,6 +51,25 @@ pub fn normalize_lsn(raw: str) -> str fails { arteria.cdc.SourceError } {
 /// Normalizes a SQL Server CDC sequence value to 20 lowercase hex characters.
 pub fn normalize_seqval(raw: str) -> str fails { arteria.cdc.SourceError } {
     normalize_lsn(raw)?
+}
+
+/// Converts an LSN/seqval hex string to its exact 10-byte binary representation for bound
+/// ODBC parameters (`binary(10)`).
+pub fn lsn_to_bin10(raw: str) -> Vec<u8> fails { arteria.cdc.SourceError } {
+    let fixed = normalize_lsn(raw)?
+    let bs: [u8] = fixed
+    let out = std.bytes.Bytes.with_capacity(10)
+    let i: u64 = 0
+    while i < 20 {
+        let hi = hex_nibble(bs[i])
+        let lo = hex_nibble(bs[i + 1])
+        if hi == 255 || lo == 255 {
+            fail arteria.cdc.SourceError.Protocol("invalid LSN hex digit")
+        }
+        out.push_byte((hi << 4) | lo)
+        i += 2
+    }
+    out.into_vec()
 }
 
 /// Lexicographic comparison of two normalized 20-character LSNs (numeric order).

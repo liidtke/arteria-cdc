@@ -57,13 +57,19 @@ public sealed class FakeBlobStore : ICdcBlobStore
 
 internal sealed class FakeBroker : IArteriaBrokerOps
 {
+    private readonly object _settleLock = new();
+    private readonly List<(Connection? Connection, ulong Tag)> _ackCalls = new();
+    private readonly List<(Connection? Connection, ulong Tag, bool Dead, string Reason)> _nackCalls = new();
+
     public bool Started { get; private set; }
     public List<(string Name, IReadOnlyList<string> Topics, Mode Mode, Retry Retry)> Subscriptions { get; } = new();
     public List<ulong> Acked { get; } = new();
     public List<(ulong Tag, bool Dead, string Reason)> Nacked { get; } = new();
-    public Action<Delivery>? DeliveryCallback { get; private set; }
+    public Action<Connection, Delivery>? DeliveryCallback { get; private set; }
     public string? ConsumedSubscription { get; private set; }
     public uint ConsumedCredit { get; private set; }
+    /// <summary>The connection a legacy/current-connection settlement resolves to in tests.</summary>
+    public Connection? CurrentConnection { get; set; }
 
     public Task StartAsync(CancellationToken ct = default)
     {
@@ -77,7 +83,7 @@ internal sealed class FakeBroker : IArteriaBrokerOps
         return Task.CompletedTask;
     }
 
-    public Task ConsumeAsync(string subscription, uint credit, Action<Delivery> onDelivery)
+    public Task ConsumeWithConnectionAsync(string subscription, uint credit, Action<Connection, Delivery> onDelivery)
     {
         ConsumedSubscription = subscription;
         ConsumedCredit = credit;
@@ -91,33 +97,56 @@ internal sealed class FakeBroker : IArteriaBrokerOps
         return Task.CompletedTask;
     }
 
-    public Task AckAsync(ulong tag)
+    public Task AckOnAsync(Connection? connection, ulong tag)
     {
-        Acked.Add(tag);
+        var target = connection ?? CurrentConnection;
+        lock (_settleLock)
+        {
+            _ackCalls.Add((target, tag));
+            Acked.Add(tag);
+        }
         return Task.CompletedTask;
     }
 
-    public Task NackAsync(ulong tag, bool deadLetter, string reason)
+    public Task NackOnAsync(Connection? connection, ulong tag, bool deadLetter, string reason)
     {
-        Nacked.Add((tag, deadLetter, reason));
+        // Resolution mirrors AckOnAsync so a missing connection cannot silently target another
+        // generation, while tests can still assert which connection was used.
+        var target = connection ?? CurrentConnection;
+        lock (_settleLock)
+        {
+            _nackCalls.Add((target, tag, deadLetter, reason));
+            Nacked.Add((tag, deadLetter, reason));
+        }
         return Task.CompletedTask;
     }
 
-    public async Task DeliverAsync(Delivery delivery)
+    public int AckTotal
+    {
+        get
+        {
+            lock (_settleLock)
+            {
+                return _ackCalls.Count;
+            }
+        }
+    }
+
+    public int AckCount(Connection? connection, ulong tag)
+    {
+        lock (_settleLock)
+        {
+            return _ackCalls.Count(c => ReferenceEquals(c.Connection, connection) && c.Tag == tag);
+        }
+    }
+
+    public void Deliver(Connection connection, Delivery delivery)
     {
         if (DeliveryCallback is null)
         {
             throw new InvalidOperationException("no consumer registered");
         }
-        DeliveryCallback(delivery);
-        for (var i = 0; i < 100; i++)
-        {
-            await Task.Delay(10).ConfigureAwait(false);
-            if (Acked.Count > 0 || Nacked.Count > 0)
-            {
-                return;
-            }
-        }
+        DeliveryCallback(connection, delivery);
     }
 }
 

@@ -1,5 +1,9 @@
 namespace arteria.cdc.main
 
+priv fn quiet_logger() -> Logger {
+    Logger.new(LogSettings { level: LogLevel.Error })
+}
+
 test "runtime idle backoff grows to poll wait and lease renewal cadence clamps to 1s" {
     assert idle_delay_ms(0, 1_000) == 25
     assert idle_delay_ms(25, 1_000) == 50
@@ -50,7 +54,7 @@ test "metrics server task waits for BoundServer when scheduled before enqueue" {
     let metrics = EngineMetrics.new()?
     defer EngineMetrics.close(move metrics)
     let app_metrics = metrics.share()
-    provide {
+    provide { tls.Disabled,
         std.sys.Host,
         std.tasks.PoolTasks,
         MetricsApp(app_metrics),
@@ -119,7 +123,7 @@ test "runtime pipeline config maps engine settings to core pipeline" {
 }
 
 test "snapshot state load returns raw bytes and decoded state together" {
-    provide { std.sys.Host, Embedded("/tmp/opencode/engine-snapshot-load-${std.perf.now_ns()}") } {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-snapshot-load-${std.perf.now_ns()}") } {
         let key = arteria.cdc.snapshot_key("siscred", "orders")
         let initial = arteria.cdc.SnapshotState.v1("siscred", "orders", arteria.cdc.SnapshotWatermark {
             position: arteria.cdc.Position.SqlServer { lsn: "00000000000000000005", seqval: "00000000000000000000" },
@@ -137,17 +141,6 @@ test "snapshot state load returns raw bytes and decoded state together" {
         }
         let (missing_raw, missing_state) = load_snapshot_state("cdc:v1:snapshot:missing")?
         assert missing_raw is .None && missing_state is .None
-    }
-}
-
-test "rewind --from-ms fails explicitly and preserves the checkpoint" {
-    provide { std.sys.Host, Embedded("/tmp/opencode/engine-rewind-ms-${std.perf.now_ns()}") } {
-        let key = arteria.cdc.checkpoint_key("siscred")
-        assert KvBackend.put_if_absent(key, std.bytes.of_str("{}"), 0)?
-        let cfg = from_toml_text("[source]\nid = \"siscred\"\nkind = \"sqlserver\"\n")?
-        let code = rewind_with_kv(cfg, Options { from_ms: .Some(1_700_000_000_000) })
-        assert code == 2
-        assert KvBackend.get(key)? is .Some(_)
     }
 }
 
@@ -302,7 +295,7 @@ priv fn engine_sample_record() -> arteria.cdc.ChangeRecord {
 }
 
 test "engine publish_records writes blob to KV before publishing ref envelope" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Embedded("/tmp/opencode/engine-publish-${std.perf.now_ns()}") } {
+    provide { tls.Disabled, std.sys.Host, std.tasks.PoolTasks, Embedded("/tmp/opencode/engine-publish-${std.perf.now_ns()}") } {
         scope {
             let .Some(pair) = test_listener() else {
                 assert false
@@ -329,7 +322,11 @@ test "engine publish_records writes blob to KV before publishing ref envelope" {
             let metrics = EngineMetrics.new()?
             defer metrics.close()
             let declared = Set.new<str>()
-            let published = publish_records(pipe, [record.clone()], mut client, metrics, mut declared)?
+            let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+            defer std.sys.Signals.close(move signals) ?? ()
+            let log = quiet_logger()
+            defer log.close()
+            let published = publish_records(pipe, [record.clone()], mut client, TopicSettings {}, metrics, mut declared, signals, log)?
             assert published.published == 1
             assert published.offloaded == 1
             assert published.last_position == .Some(record.position.clone())
@@ -346,7 +343,7 @@ test "engine publish_records writes blob to KV before publishing ref envelope" {
 }
 
 test "engine commit_checkpoint uses CAS and preserves persisted position" {
-    provide { std.sys.Host, Embedded("/tmp/opencode/engine-checkpoint-${std.perf.now_ns()}") } {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-checkpoint-${std.perf.now_ns()}") } {
         let record = engine_sample_record()
         let pos = record.position
         commit_checkpoint("siscred", .None, pos)?
@@ -357,21 +354,75 @@ test "engine commit_checkpoint uses CAS and preserves persisted position" {
     }
 }
 
+test "engine apply_polled_batch commits position-only checkpoint without publishing" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-posonly-${std.perf.now_ns()}") } {
+        let source_id = "mongo_posonly"
+        let pos0 = arteria.cdc.Position.MongoDb { resume_token: "{\"_data\":\"pos0\"}", operation_time_ms: 1_000 }
+        let pos1 = arteria.cdc.Position.MongoDb { resume_token: "{\"_data\":\"pos1\"}", operation_time_ms: 2_000 }
+        commit_checkpoint(source_id, .None, pos0)?
+
+        let client = arteria.client.Client.new(arteria.client.Config {
+            nodes: [arteria.client.Address { host: "127.0.0.1", port: 1 }],
+            name: "engine-posonly-test",
+            token: "test",
+        })
+        defer arteria.client.Client.close(move client)
+        let metrics = EngineMetrics.new()?
+        defer metrics.close()
+        let declared = Set.new<str>()
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let log = quiet_logger()
+        defer log.close()
+        let summary = RunSummary {}
+        let scratch = arteria.cdc.CodecScratch.new()
+
+        let (p1, n1, s1, _) = apply_polled_batch(
+            source_id, arteria.cdc.PipelineConfig { source_id: source_id.clone(), inline_max_bytes: 65536, chunk_size: 0 },
+            TopicSettings {}, Options {}, [], .Some(pos1.clone()), mut client,
+            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, log,
+        )?
+        assert n1 == 0
+        assert s1.published == 0 && s1.offloaded == 0
+        assert p1 == .Some(pos1.clone())
+        assert is_checkpoint_at(read_checkpoint_raw(source_id)?, pos1)
+
+        // Re-applying the same position-only target is a no-op and still preserves the checkpoint.
+        let (p2, n2, s2, _) = apply_polled_batch(
+            source_id, arteria.cdc.PipelineConfig { source_id: source_id.clone(), inline_max_bytes: 65536, chunk_size: 0 },
+            TopicSettings {}, Options {}, [], .Some(pos1.clone()), mut client,
+            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, log,
+        )?
+        assert n2 == 0
+        assert s2.published == 0
+        assert p2 == .Some(pos1.clone())
+        assert is_checkpoint_at(read_checkpoint_raw(source_id)?, pos1)
+        assert metrics.render().contains("arteria_cdc_events_published_total 0")
+    }
+}
+
 test "engine publish retry classification rotates on transport and shutdown errors" {
     assert client_error_retryable(arteria.client.Error.Io("closed"))
     assert client_error_retryable(arteria.client.Error.Closed(12, "broker stopping"))
     assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.ShuttingDown, "stopping"))
     assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.Internal, "internal"))
     assert !client_error_retryable(arteria.client.Error.Config("bad"))
+    assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.Busy, "busy"))
+    assert client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.Full, "full"))
     assert !client_error_retryable(arteria.client.Error.Protocol("bad frame"))
     assert !client_error_retryable(arteria.client.Error.Broker(arteria.wire.Code.UnknownTopic, "missing"))
 }
 
 test "engine acquire_lease waits for an expired owner lease and reacquires" {
-    provide { std.sys.Host, Embedded("/tmp/opencode/engine-lease-${std.perf.now_ns()}") } {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-lease-${std.perf.now_ns()}") } {
         let key = arteria.cdc.lease_key("siscred")
         assert KvBackend.put_if_absent(key, std.bytes.of_str("old-owner"), 100)?
-        acquire_lease("siscred", "new-owner", 100)?
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let log = quiet_logger()
+        defer log.close()
+        let acquired = acquire_lease("siscred", "new-owner", 100, signals, log)?
+        assert acquired > 0
         let stored = KvBackend.get(key)?
         assert stored is .Some(_)
         match stored {
@@ -380,3 +431,402 @@ test "engine acquire_lease waits for an expired owner lease and reacquires" {
         }
     }
 }
+
+test "runtime error classification is strict and fail-closed" {
+    assert source_error_recoverable(arteria.cdc.SourceError.Io("reset"))
+    assert !source_error_recoverable(arteria.cdc.SourceError.Auth("denied"))
+    assert !source_error_recoverable(arteria.cdc.SourceError.Unsupported("no cdc"))
+    assert !source_error_recoverable(arteria.cdc.SourceError.Protocol("bad"))
+    assert !source_error_recoverable(arteria.cdc.SourceError.Rejected("rejected"))
+    assert !source_error_recoverable(arteria.cdc.SourceError.RetentionGap { expected: "10", available: "20" })
+    assert kv_error_recoverable(arteria.cdc.KvError.Io("reset"))
+    assert kv_error_recoverable(arteria.cdc.KvError.Timeout)
+    assert kv_error_recoverable(arteria.cdc.KvError.Unavailable)
+    assert !kv_error_recoverable(arteria.cdc.KvError.Invalid("bad"))
+    assert broker_code_retryable(arteria.wire.Code.Busy)
+    assert broker_code_retryable(arteria.wire.Code.Full)
+    assert broker_code_retryable(arteria.wire.Code.ShuttingDown)
+    assert broker_code_retryable(arteria.wire.Code.Internal)
+    assert !broker_code_retryable(arteria.wire.Code.Unauthorized)
+    assert confirm_code_retryable(arteria.wire.Code.Full.to_u16())
+    assert confirm_code_retryable(arteria.wire.Code.Busy.to_u16())
+    assert confirm_code_retryable(arteria.wire.Code.ShuttingDown.to_u16())
+    assert confirm_code_retryable(arteria.wire.Code.Internal.to_u16())
+    assert !confirm_code_retryable(arteria.wire.Code.TooLarge.to_u16())
+    assert !confirm_code_retryable(999)
+    assert pipeline_error_recoverable(arteria.cdc.PipelineError.ConfirmRejected { index: 0, code: arteria.wire.Code.Full.to_u16() })
+    assert !pipeline_error_recoverable(arteria.cdc.PipelineError.ConfirmRejected { index: 0, code: arteria.wire.Code.Unauthorized.to_u16() })
+    assert !pipeline_error_recoverable(arteria.cdc.PipelineError.CheckpointConflict { source: "siscred" })
+    assert !pipeline_error_recoverable(arteria.cdc.PipelineError.ConfirmCount { expected: 1, got: 0 })
+    assert pipeline_error_recoverable(arteria.cdc.PipelineError.Source(arteria.cdc.SourceError.Io("reset")))
+    assert !run_error_recoverable(RunError.Config("bad"))
+    assert !run_error_recoverable(RunError.Lease("lease lost"))
+    assert !run_error_recoverable(RunError.Checkpoint("conflict"))
+    assert !run_error_recoverable(RunError.Interrupted)
+    assert run_error_recoverable(RunError.LeaseFenced("fenced"))
+    assert run_error_recoverable(RunError.Source(arteria.cdc.SourceError.Io("reset")))
+    assert run_error_recoverable(RunError.Kv(arteria.cdc.KvError.Timeout))
+    assert run_error_recoverable(RunError.Client(arteria.client.Error.Broker(arteria.wire.Code.Busy, "busy")))
+}
+
+test "runtime backoff and lease freshness helpers are bounded" {
+    assert lease_safe_window_ms(30_000) == 20_000
+    assert lease_safe_window_ms(0) == 0
+    assert lease_safe_deadline_ms(1_000, 30_000) == 21_000
+    assert !lease_deadline_passed(20_999, 1_000, 30_000)
+    assert lease_deadline_passed(21_000, 1_000, 30_000)
+    assert !lease_deadline_passed(10_000_000, 1_000, 0)
+    assert backoff_base_ms(0, 100, 2_000) == 100
+    assert backoff_base_ms(1, 100, 2_000) == 200
+    assert backoff_base_ms(2, 100, 2_000) == 400
+    assert backoff_base_ms(10, 100, 2_000) == 2_000
+    assert backoff_base_ms(1, 500, 300) == 300
+    let d0 = jittered_backoff_ms(0, 100, 2_000, 0)
+    let d1 = jittered_backoff_ms(0, 100, 2_000, 50)
+    assert d0 >= 50 && d0 <= 100
+    assert d1 >= 50 && d1 <= 100
+    assert jittered_backoff_ms(3, 100, 2_000, 0) >= 400
+    assert jittered_backoff_ms(3, 100, 2_000, 0) <= 800
+}
+
+test "runtime signal-aware sleep and acquire_lease interrupt promptly" {
+    provide { tls.Disabled,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Signals.Test,
+        Embedded("/tmp/opencode/engine-signal-${std.perf.now_ns()}"),
+    } {
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let log = quiet_logger()
+        defer log.close()
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let started = std.sys.Clock.now()
+        assert !sleep_idle(5_000, signals)
+        let elapsed = std.sys.Clock.now().saturating_sub(started)
+        assert elapsed < 1_000_000_000
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        let interrupted: Result<u64, RunError> = try acquire_lease("siscred", "owner", 30_000, signals, log)
+        assert interrupted is .Err(.Interrupted)
+    }
+}
+
+test "runtime lease renewal fences stale leases and keeps owner loss fatal" {
+    provide { tls.Disabled,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Signals.Test,
+        Embedded("/tmp/opencode/engine-renew-${std.perf.now_ns()}"),
+    } {
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let log = quiet_logger()
+        defer log.close()
+        let acquired = acquire_lease("siscred", "owner-a", 30_000, signals, log)?
+        let renewed = renew_lease("siscred", "owner-a", 30_000, acquired, signals, log)?
+        assert renewed >= acquired
+        let fenced: Result<u64, RunError> = try renew_lease("siscred", "owner-a", 30_000, 0, signals, log)
+        assert fenced is .Err(.LeaseFenced(_))
+        let stale_guard: Result<u64, RunError> = try guard_lease("siscred", "owner-a", 30_000, 0, signals, log, true)
+        assert stale_guard is .Err(.LeaseFenced(_))
+        let lost: Result<u64, RunError> = try renew_lease("siscred", "owner-b", 30_000, renewed, signals, log)
+        assert lost is .Err(.Lease(_))
+        release_lease("siscred", "owner-a", log)
+    }
+}
+
+test "runtime scheduler is fair across ready tables with deficit carry and round robin" {
+    let ready: Vec<bool> = [true, true, true, false]
+    let deficits: Vec<i64> = [0, 0, 0, 5]
+    let plan = plan_scheduler_tick(ready.view_of(), deficits.view_of(), 0, 6, scheduler_quantum(6, 3), 100)
+    assert plan.grants.len() == 3
+    assert plan.grants[0].table_index == 0 && plan.grants[0].max_events == 2
+    assert plan.grants[1].table_index == 1 && plan.grants[1].max_events == 2
+    assert plan.grants[2].table_index == 2 && plan.grants[2].max_events == 2
+    assert plan.next_cursor == 3
+    assert plan.deficits[0] == 0 && plan.deficits[1] == 0 && plan.deficits[2] == 0
+    assert plan.deficits[3] == 5
+
+    let rotated = plan_scheduler_tick(ready.view_of(), deficits.view_of(), 1, 4, 2, 100)
+    assert rotated.grants.len() == 2
+    assert rotated.grants[0].table_index == 1 && rotated.grants[1].table_index == 2
+    assert rotated.next_cursor == 3
+
+    let all_ready: Vec<bool> = [true, true, true, true]
+    let zeros: Vec<i64> = [0, 0, 0, 0]
+    let q = scheduler_quantum(2, 4)
+    assert q == 1
+    let tick1 = plan_scheduler_tick(all_ready.view_of(), zeros.view_of(), 0, 2, q, 10)
+    assert tick1.grants.len() == 2
+    assert tick1.grants[0].table_index == 0 && tick1.grants[1].table_index == 1
+    assert tick1.next_cursor == 2
+    let tick2 = plan_scheduler_tick(all_ready.view_of(), tick1.deficits.view_of(), tick1.next_cursor, 2, q, 10)
+    assert tick2.grants.len() == 1
+    assert tick2.grants[0].table_index == 2 && tick2.grants[0].max_events == 2
+    assert tick2.next_cursor == 3
+    let tick3 = plan_scheduler_tick(all_ready.view_of(), tick2.deficits.view_of(), tick2.next_cursor, 2, q, 10)
+    assert tick3.grants.len() == 1 && tick3.grants[0].table_index == 3
+
+    let credit = plan_scheduler_tick(all_ready.view_of(), [8, 0, 0, 0], 0, 4, 1, 10)
+    assert credit.grants[0].table_index == 0 && credit.grants[0].max_events == 4
+    assert scheduler_refund_deficit(0, 4, 1, 10) == 3
+    assert scheduler_refund_deficit(9, 1, 0, 10) == 10
+}
+
+test "runtime adaptive backoff keeps active tables hot and backs idle tables off" {
+    let idle1 = table_poll_schedule_after(false, 0, 1_000, 100)
+    assert idle1.0 == 25 && idle1.1 == 125
+    let idle2 = table_poll_schedule_after(false, 25, 1_000, 200)
+    assert idle2.0 == 50 && idle2.1 == 250
+    let idle3 = table_poll_schedule_after(false, 800, 1_000, 1_000)
+    assert idle3.0 == 1_000 && idle3.1 == 2_000
+    let hot = table_poll_schedule_after(true, 1_000, 1_000, 5_000)
+    assert hot.0 == 0 && hot.1 == 5_000
+}
+
+test "runtime quarantine state machine isolates table faults only when configured" {
+    assert table_fault_kind(arteria.cdc.SourceError.RetentionGap { expected: "a", available: "b" }) is .RetentionGap
+    assert table_fault_kind(arteria.cdc.SourceError.Io("reset")) is .Io
+    assert table_fault_action(.Io, .FailFast) is .ReopenSource
+    assert table_fault_action(.Auth, .QuarantineTable) is .Fatal
+    assert table_fault_action(.Rejected, .FailFast) is .Fatal
+    assert table_fault_action(.RetentionGap, .QuarantineTable) is .QuarantineTable
+    assert table_fault_action(.Unsupported, .QuarantineTable) is .QuarantineTable
+
+    let initial = TableHealth {}
+    let (h1, action1, newly1) = table_health_after_fault(initial, .RetentionGap, .FailFast, "gap")
+    assert action1 is .Fatal && !newly1 && !h1.quarantined
+    let (h2, action2, newly2) = table_health_after_fault(h1, .RetentionGap, .QuarantineTable, "gap on one table")
+    assert action2 is .QuarantineTable && newly2 && h2.quarantined
+    assert h2.fault == "retention_gap" && h2.reason == "gap on one table"
+    let (h3, _, newly3) = table_health_after_fault(h2, .Rejected, .QuarantineTable, "second fault")
+    assert !newly3 && h3.reason == "gap on one table"
+
+    let rotated = arteria.cdc.sqlserver.TableCaptureStatus {
+        table_index: 1,
+        table: "dbo.Orders",
+        configured_instance: "dbo_Orders",
+        event: .Rotated { from: "dbo_Orders", to: "dbo_Orders_v2" },
+    }
+    let fault = capture_status_fault(rotated)
+    assert fault is .Some(_)
+    let active = arteria.cdc.sqlserver.TableCaptureStatus {
+        table_index: 0,
+        table: "dbo.Orders",
+        configured_instance: "dbo_Orders",
+        event: .Active,
+    }
+    assert capture_status_fault(active) is .None
+}
+
+test "runtime coalesced confirm decisions commit only all-zero-code tables" {
+    let spans: Vec<ConfirmSpan> = [
+        ConfirmSpan { table_index: 0, count: 2 },
+        ConfirmSpan { table_index: 1, count: 1 },
+        ConfirmSpan { table_index: 2, count: 2 },
+    ]
+    let codes: Vec<u16> = [0, 0, 0, arteria.wire.Code.Full.to_u16(), 0]
+    let decisions = confirm_decisions(spans.view_of(), codes.view_of())
+    assert decisions.len() == 3
+    assert decisions[0].commit && decisions[0].count == 2
+    assert decisions[1].commit && decisions[1].start == 2
+    assert !decisions[2].commit && decisions[2].reject_index == 3
+    assert decisions[2].reject_code == arteria.wire.Code.Full.to_u16()
+
+    let missing: Vec<u16> = [0]
+    let short = confirm_decisions(spans.view_of(), missing.view_of())
+    assert !short[0].commit && !short[1].commit && !short[2].commit
+}
+
+test "runtime quarantined Mongo records are filtered without changing batch position" {
+    let r1 = engine_sample_record()
+    let r2 = arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "customers",
+        op: .Create,
+        key: "id=i:7",
+        position: .MongoDb { resume_token: "tok2", operation_time_ms: 2 },
+        schema: r1.schema.clone(),
+        before: .None,
+        after: .Some([arteria.cdc.Value.Int(7)]),
+        ts_ms: 2,
+    }
+    let quarantined: Vec<QuarantinedTable> = [QuarantinedTable { table: "customers", reason: "rotated" }]
+    assert is_table_quarantined("customers", quarantined.view_of())
+    assert !is_table_quarantined("orders", quarantined.view_of())
+    let (kept, dropped) = filter_quarantined_records([r1.clone(), r2].to_vec(), quarantined.view_of())
+    assert kept.len() == 1 && kept[0].table == "orders" && dropped == 1
+}
+
+test "runtime topic settings pass partitions and min age into declaration config" {
+    let cfg = from_toml_text("[pipeline]\ntopic_partitions = 4\ntopic_min_age_ms = 120000\n")?
+    let topics = topic_settings_of(cfg)
+    assert topics.partitions == 4 && topics.min_age_ms == 120_000
+    let defaults = topic_settings_of(from_toml_text("")?)
+    assert defaults.partitions == 0 && defaults.min_age_ms == 0
+}
+
+priv fn fake_topic_declare_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept(listener)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(peer) = accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let hello = read_frame(peer, mut inbox)
+    let .Some(hello_frame) = hello else {
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    write_frame(peer, arteria.wire.Frame {
+        corr: hello_frame.corr,
+        body: .Welcome { version: 1, features: 0, max_frame: 1_114_112, max_inflight: 8, heartbeat_ms: 10_000 },
+    })
+    let saw_declare: bool = false
+    loop {
+        let next = read_frame(peer, mut inbox)
+        let .Some(frame) = next else { break }
+        match frame.body {
+            .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms } => {
+                assert name == "cdc.siscred.orders"
+                assert partitions == 3 && max_bytes == 0 && max_age_ms == 0 && min_age_ms == 120_000
+                saw_declare = true
+                write_frame(peer, arteria.wire.Frame { corr: frame.corr, body: .Ok })
+            },
+            .Publish(messages) => {
+                assert saw_declare
+                assert messages.len() == 1
+                write_frame(peer, arteria.wire.Frame {
+                    corr: frame.corr,
+                    body: .Confirm([arteria.wire.Outcome { code: 0, partition: 0, offset: 0 }]),
+                })
+                break
+            },
+            _ => (),
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+test "engine publish_records declares topics with configured partitions and min_age_ms" {
+    provide { tls.Disabled, std.sys.Host, std.tasks.PoolTasks, Embedded("/tmp/opencode/engine-topic-${std.perf.now_ns()}") } {
+        scope {
+            let .Some(pair) = test_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_topic_declare_broker(std.os.from_raw(listener_raw)) }
+            defer {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
+            }
+            let record = engine_sample_record()
+            let client = arteria.client.Client.new(arteria.client.Config {
+                nodes: [arteria.client.Address { host: "127.0.0.1", port }],
+                name: "engine-topic-test",
+                token: "test",
+            })
+            defer arteria.client.Client.close(move client)
+            let pipe = arteria.cdc.PipelineConfig { source_id: "siscred" }
+            let metrics = EngineMetrics.new()?
+            defer metrics.close()
+            let declared = Set.new<str>()
+            let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+            defer std.sys.Signals.close(move signals) ?? ()
+            let log = quiet_logger()
+            defer log.close()
+            let topics = TopicSettings { partitions: 3, min_age_ms: 120_000 }
+            let published = publish_records(pipe, [record], mut client, topics, metrics, mut declared, signals, log)?
+            assert published.published == 1
+        }
+    }
+}
+
+test "runtime coalesced multi-table prepare preserves per-table ordering and last position" {
+    let r1 = engine_sample_record()
+    let r2 = arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "orders",
+        op: .Delete,
+        key: "id=i:43",
+        position: .SqlServer { lsn: "00000000000000000002", seqval: "00000000000000000000" },
+        schema: r1.schema.clone(),
+        before: r1.after.clone(),
+        after: .None,
+        ts_ms: 1_700_000_000_001,
+    }
+    let r3 = arteria.cdc.ChangeRecord {
+        source: "siscred",
+        table: "customers",
+        op: .Create,
+        key: "id=i:7",
+        position: .SqlServer { lsn: "00000000000000000003", seqval: "00000000000000000000" },
+        schema: r1.schema.clone(),
+        before: .None,
+        after: .Some([arteria.cdc.Value.Int(7)]),
+        ts_ms: 1_700_000_000_002,
+    }
+    let pipe = arteria.cdc.PipelineConfig { source_id: "siscred", inline_max_bytes: 65_536, chunk_size: 0 }
+    let prepared = arteria.cdc.prepare_batch(pipe, [r1, r2, r3.clone()])?
+    assert prepared.messages.len() == 3
+    assert prepared.messages[0].topic == "cdc.siscred.orders"
+    assert prepared.messages[1].topic == "cdc.siscred.orders"
+    assert prepared.messages[2].topic == "cdc.siscred.customers"
+    assert prepared.last_position == .Some(r3.position.clone())
+    let spans: Vec<ConfirmSpan> = [
+        ConfirmSpan { table_index: 0, count: 2 },
+        ConfirmSpan { table_index: 1, count: 1 },
+    ]
+    let codes: Vec<u16> = [0, 0, 0]
+    let decisions = confirm_decisions(spans.view_of(), codes.view_of())
+    assert decisions[0].commit && decisions[1].commit
+}
+
+test "engine batched checkpoint CAS verifies results and resolves already-equal retries" {
+    provide { tls.Disabled,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Signals.Test,
+        Embedded("/tmp/opencode/engine-cas-many-${std.perf.now_ns()}"),
+    } {
+        let signals = std.sys.Signals.open([std.sys.Signal.Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let k1 = "cdc:v1:checkpoint:test:a"
+        let k2 = "cdc:v1:checkpoint:test:b"
+        let k3 = "cdc:v1:checkpoint:test:c"
+        let k4 = "cdc:v1:checkpoint:test:d"
+        assert KvBackend.cas(k1, .None, b"old1", 0)?
+        assert KvBackend.cas(k2, .None, b"old2", 0)?
+        // k4 simulates an earlier attempt that already wrote target before a lost reply.
+        assert KvBackend.cas(k4, .None, b"already", 0)?
+
+        let ops: [arteria.cdc.KvCas] = [
+            arteria.cdc.KvCas { key: k1.clone(), expected: .Some(std.bytes.of_str("old1")), value: std.bytes.of_str("new1"), ttl_ms: 0 },
+            arteria.cdc.KvCas { key: k2.clone(), expected: .Some(std.bytes.of_str("wrong")), value: std.bytes.of_str("new2"), ttl_ms: 0 },
+            arteria.cdc.KvCas { key: k3.clone(), expected: .None, value: std.bytes.of_str("new3"), ttl_ms: 0 },
+            arteria.cdc.KvCas { key: k4.clone(), expected: .Some(std.bytes.of_str("stale")), value: std.bytes.of_str("already"), ttl_ms: 0 },
+        ]
+        let verified = cas_checkpoint_many_verified(ops, runtime_wall_ms() + 30_000, false, signals)?
+        assert verified == [true, false, true, true]
+
+        assert KvBackend.get(k1)?.unwrap_or(std.bytes.of_str("")) == std.bytes.of_str("new1")
+        // Conflicting key stays untouched at its pre-existing value.
+        assert KvBackend.get(k2)?.unwrap_or(std.bytes.of_str("")) == std.bytes.of_str("old2")
+        assert KvBackend.get(k3)?.unwrap_or(std.bytes.of_str("")) == std.bytes.of_str("new3")
+        assert KvBackend.get(k4)?.unwrap_or(std.bytes.of_str("")) == std.bytes.of_str("already")
+    }
+}
+

@@ -114,17 +114,24 @@ pub fn TableLayout.key_for(layout: TableLayout, values: [arteria.cdc.Value]) -> 
     if values.len() != layout.columns.len() {
         fail arteria.cdc.SourceError.Protocol("CT row value count does not match schema")
     }
-    let parts = Vec.with_capacity<arteria.cdc.KeyPart>(layout.columns.len())
+    // Write PK components directly into one buffer without allocating a `Vec<KeyPart>` or
+    // cloning PK names/values per row. Encoding bytes are identical to `canonical_key`.
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
     for i in 0..layout.columns.len() {
         let col = layout.columns[i]
         if col.primary_key {
-            parts.push(arteria.cdc.KeyPart { name: col.name.clone(), value: values[i].clone() })
+            if !first { out.push_str("&") }
+            first = false
+            arteria.cdc.push_canonical_component(mut out, col.name)
+            out.push_str("=")
+            arteria.cdc.push_canonical_value(mut out, values[i])
         }
     }
-    if parts.len() == 0 {
+    if first {
         fail arteria.cdc.SourceError.Unsupported("no primary key columns in layout")
     }
-    arteria.cdc.canonical_key(parts)
+    out.to_str() ?? ""
 }
 
 priv fn schema_for(layout: TableLayout) -> Vec<arteria.cdc.ColumnSchema> {

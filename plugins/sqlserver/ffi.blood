@@ -20,6 +20,21 @@ pub shareable extern service OdbcSys {
         mut err_len: std.ffi.CSize,
     ) -> i32 = "blood_cdc_sqlserver_query"
 
+    priv fn poll_prepared(
+        conn: std.ffi.MutPtr<u8>,
+        ci: [u8],
+        sql: [u8],
+        max_lsn_bin: [u8],
+        from_lsn_bin: [u8],
+        from_seq_bin: [u8],
+        op: u64,
+        max_rows: u64,
+        mut out: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "blood_cdc_sqlserver_poll_prepared"
+
     priv fn result(
         conn: std.ffi.MutPtr<u8>,
         mut out: [u8],
@@ -61,6 +76,17 @@ pub fn disconnect(conn: std.ffi.MutPtr<u8>) needs { OdbcSys } {
     }
 }
 
+/// Baseline scratch buffer size retained between queries. Oversized result buffers are shrunk
+/// back to this size once the decoded result has been copied out.
+pub const SCRATCH_BASELINE_BYTES: u64 = 65_536
+
+/// Shrinks a caller-owned scratch buffer back to the baseline if an oversized result grew it.
+pub fn shrink_scratch(mut scratch: std.bytes.Bytes) {
+    if scratch.len() > SCRATCH_BASELINE_BYTES {
+        scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
+    }
+}
+
 /// Executes `sql` and fills the caller-owned reusable buffer, growing it once from the shim's
 /// retained result if needed (never re-executing the statement). Returns the used byte length.
 pub fn query_raw_into(
@@ -71,7 +97,7 @@ pub fn query_raw_into(
 ) -> u64 needs { OdbcSys } fails { arteria.cdc.SourceError } {
     let sql_bytes = std.bytes.of_str(sql)
     if scratch.len() == 0 {
-        scratch = std.bytes.Bytes.zeroed(65_536)
+        scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
     }
     let limit: u64 = 67_108_864
     let cap = scratch.len()
@@ -97,6 +123,7 @@ pub fn query_raw_into(
     if rc == 1 {
         let wanted = std.num.max(cap * 2, got + 1)
         if wanted > limit {
+            shrink_scratch(mut scratch)
             fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
         }
         scratch = std.bytes.Bytes.zeroed(wanted)
@@ -114,8 +141,10 @@ pub fn query_raw_into(
         if rc2 == 0 {
             return std.num.min(got2, wanted)
         }
+        shrink_scratch(mut scratch)
         fail arteria.cdc.SourceError.Io(err_text(err2.view_of(), err_len2.to_u64(), "ODBC result copy failed"))
     }
+    shrink_scratch(mut scratch)
     fail arteria.cdc.SourceError.Io(err_text(err.view_of(), err_len.to_u64(), "ODBC query failed"))
 }
 
@@ -125,20 +154,120 @@ pub fn query_raw(
     sql: str,
     max_rows: u64,
 ) -> Vec<u8> needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let scratch = std.bytes.Bytes.zeroed(65_536)
+    let scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
     let n = query_raw_into(conn, sql, max_rows, mut scratch)?
     std.slice.to_vec(scratch.view_of()[0..n])
 }
 
-/// Runs `sql` into a reusable buffer and decodes the shim's `CDC1` result set.
+/// Runs `sql` into a reusable buffer and decodes the shim's `CDC1` result set. Shrinks the
+/// scratch buffer back to the baseline after oversized results (including decode failures).
 pub fn query_result_into(
     conn: std.ffi.MutPtr<u8>,
     sql: str,
     max_rows: u64,
     mut scratch: std.bytes.Bytes,
 ) -> ResultSet needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let n = query_raw_into(conn, sql, max_rows, mut scratch)?
-    decode_result(scratch.view_of()[0..n])?
+    let raw: Result<u64, arteria.cdc.SourceError> = try query_raw_into(conn, sql, max_rows, mut scratch)
+    let n = match raw {
+        .Ok(n) => n,
+        .Err(e) => {
+            shrink_scratch(mut scratch)
+            fail e
+        },
+    }
+    let decoded: Result<ResultSet, arteria.cdc.SourceError> = try decode_result(scratch.view_of()[0..n])
+    shrink_scratch(mut scratch)
+    match decoded {
+        .Ok(rs) => rs,
+        .Err(e) => fail e,
+    }
+}
+
+/// Shrinks `scratch` only for extreme (>16 MiB) outliers so steady multi-hundred-KiB poll
+/// results keep warm capacity instead of reallocating/zero-filling on every poll.
+priv fn shrink_scratch_if_huge(mut scratch: std.bytes.Bytes) {
+    if scratch.len() > 16_777_216 {
+        shrink_scratch(mut scratch)
+    }
+}
+
+/// Executes a cached prepared CT poll template with bound binary LSN/seqval parameters and
+/// decodes its `CDC1` result set. Reuses the shim's retained result on buffer growth so the
+/// statement never re-executes, and keeps warm `scratch` capacity across polls.
+pub fn query_poll_prepared_into(
+    conn: std.ffi.MutPtr<u8>,
+    capture_instance: str,
+    sql_template: str,
+    max_lsn: str,
+    cursor: CtCursor,
+    max_rows: u64,
+    mut scratch: std.bytes.Bytes,
+) -> ResultSet needs { OdbcSys } fails { arteria.cdc.SourceError } {
+    let ci_bytes = std.bytes.of_str(capture_instance)
+    let sql_bytes = std.bytes.of_str(sql_template)
+    let max_bin = lsn_to_bin10(max_lsn)?
+    let from_bin = lsn_to_bin10(cursor.lsn)?
+    let seq_bin = lsn_to_bin10(cursor.seqval)?
+    if scratch.len() == 0 {
+        scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
+    }
+    let cap = scratch.len()
+    let limit: u64 = 67_108_864
+    if cap > limit {
+        fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
+    }
+    let err = std.bytes.Bytes.zeroed(512)
+    let out_len = std.ffi.CSize.from_u64(0)
+    let err_len = std.ffi.CSize.from_u64(0)
+    let rc = OdbcSys.poll_prepared(
+        conn,
+        ci_bytes.view_of(),
+        sql_bytes.view_of(),
+        max_bin.view_of(),
+        from_bin.view_of(),
+        seq_bin.view_of(),
+        cursor.operation.to_u64(),
+        max_rows,
+        mut scratch.slice_mut(0, cap),
+        mut out_len,
+        mut err.slice_mut(0, 512),
+        mut err_len,
+    )
+    let got = out_len.to_u64()
+    let n: u64 = if rc == 0 {
+        std.num.min(got, cap)
+    } else if rc == 1 {
+        let wanted = std.num.max(cap * 2, got + 1)
+        if wanted > limit {
+            shrink_scratch_if_huge(mut scratch)
+            fail arteria.cdc.SourceError.Io("ODBC result exceeded 64 MiB buffer limit")
+        }
+        scratch = std.bytes.Bytes.zeroed(wanted)
+        let err2 = std.bytes.Bytes.zeroed(512)
+        let out_len2 = std.ffi.CSize.from_u64(0)
+        let err_len2 = std.ffi.CSize.from_u64(0)
+        let rc2 = OdbcSys.result(
+            conn,
+            mut scratch.slice_mut(0, wanted),
+            mut out_len2,
+            mut err2.slice_mut(0, 512),
+            mut err_len2,
+        )
+        if rc2 != 0 {
+            shrink_scratch_if_huge(mut scratch)
+            fail arteria.cdc.SourceError.Io(err_text(err2.view_of(), err_len2.to_u64(), "ODBC result copy failed"))
+        }
+        std.num.min(out_len2.to_u64(), wanted)
+    } else {
+        shrink_scratch_if_huge(mut scratch)
+        fail arteria.cdc.SourceError.Io(err_text(err.view_of(), err_len.to_u64(), "ODBC prepared poll failed"))
+    }
+    let decoded: Result<ResultSet, arteria.cdc.SourceError> = try decode_result(scratch.view_of()[0..n])
+    shrink_scratch_if_huge(mut scratch)
+    match decoded {
+        .Ok(rs) => rs,
+        .Err(e) => fail e,
+    }
 }
 
 /// Runs `sql` and decodes the shim's `CDC1` result set.
@@ -147,7 +276,7 @@ pub fn query_result(
     sql: str,
     max_rows: u64,
 ) -> ResultSet needs { OdbcSys } fails { arteria.cdc.SourceError } {
-    let scratch = std.bytes.Bytes.zeroed(65_536)
+    let scratch = std.bytes.Bytes.zeroed(SCRATCH_BASELINE_BYTES)
     query_result_into(conn, sql, max_rows, mut scratch)?
 }
 
