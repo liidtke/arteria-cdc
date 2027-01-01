@@ -161,6 +161,52 @@ public class CdcConsumerTests
         Assert.That(broker.AckCount(connectionB, 1), Is.EqualTo(1));
     }
 
+    [Test]
+    public async Task Shared_consumer_batches_ref_hydration_mget_and_acks()
+    {
+        var broker = new FakeBroker();
+        var store = new FakeBlobStore();
+        await using var transport = new TestBroker();
+        var connectionOptions = new ConnectionOptions
+        {
+            Host = "127.0.0.1",
+            Port = transport.Port,
+            Name = "cdc-batch-test",
+            Token = "test",
+        };
+        await using var connection = await Connection.ConnectAsync(connectionOptions);
+        var consumer = new CdcConsumer(broker, store, new CdcConsumerOptions
+        {
+            SubscriptionName = "orders-sub",
+            BatchSize = 8,
+            BatchLinger = TimeSpan.FromMilliseconds(40),
+            MaxConcurrentDeliveries = 4,
+        });
+        var seen = 0;
+        await consumer.StartAsync(new[] { "cdc.siscred.orders" }, (_, _) =>
+        {
+            Interlocked.Increment(ref seen);
+            return Task.CompletedTask;
+        });
+
+        const int count = 8;
+        for (var i = 0; i < count; i++)
+        {
+            var (env, key, root, chunks) = BloodFixtures.RefEnvelope(eventId: i.ToString("x32"));
+            BloodFixtures.Store(store, env, key, root, chunks);
+            var body = System.Text.Encoding.UTF8.GetBytes(env.Json());
+            broker.Deliver(connection, BloodFixtures.Delivery(body, tag: (ulong)(i + 1)));
+        }
+        await WaitUntil(() => broker.AckTotal == count, "all batched acks");
+        Assert.That(Interlocked.CompareExchange(ref seen, 0, 0), Is.EqualTo(count));
+        Assert.That(store.MGetCalls, Is.EqualTo(1));
+        Assert.That(store.MGetBatches, Has.Count.EqualTo(1));
+        Assert.That(store.MGetBatches[0], Has.Count.EqualTo(count));
+        Assert.That(broker.AckManyCalls, Is.Not.Empty);
+        Assert.That(broker.AckManyCalls.SelectMany(tags => tags).Count(), Is.EqualTo(count));
+        await consumer.StopAsync();
+    }
+
     private static async Task WaitUntil(Func<bool> condition, string what, int timeoutMs = 5000)
     {
         var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);

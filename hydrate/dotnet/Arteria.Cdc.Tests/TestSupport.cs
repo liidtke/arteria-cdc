@@ -97,6 +97,8 @@ internal sealed class FakeBroker : IArteriaBrokerOps
         return Task.CompletedTask;
     }
 
+    public List<IReadOnlyList<ulong>> AckManyCalls { get; } = new();
+
     public Task AckOnAsync(Connection? connection, ulong tag)
     {
         var target = connection ?? CurrentConnection;
@@ -104,6 +106,21 @@ internal sealed class FakeBroker : IArteriaBrokerOps
         {
             _ackCalls.Add((target, tag));
             Acked.Add(tag);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task AckManyOnAsync(Connection? connection, IReadOnlyList<ulong> tags)
+    {
+        var target = connection ?? CurrentConnection;
+        lock (_settleLock)
+        {
+            AckManyCalls.Add(tags.ToArray());
+            foreach (var tag in tags)
+            {
+                _ackCalls.Add((target, tag));
+                Acked.Add(tag);
+            }
         }
         return Task.CompletedTask;
     }

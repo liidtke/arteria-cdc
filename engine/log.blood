@@ -601,6 +601,11 @@ pub fn Logger.settings(l: Logger) -> LogSettings {
     l.settings.clone()
 }
 
+/// True when an event at `level` would be emitted by this logger.
+pub fn Logger.enabled(l: Logger, level: LogLevel) -> bool {
+    level_enabled(l.settings.level, level)
+}
+
 /// Releases the owned export sink, if any.
 pub fn Logger.close(move l: Logger) {
     match move l.sink {

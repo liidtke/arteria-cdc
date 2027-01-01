@@ -92,6 +92,18 @@ pub fn capture_columns_sql(capture_instance: str) -> str fails { arteria.cdc.Sou
     "SELECT c.name, t.name FROM sys.columns AS c JOIN sys.types AS t ON c.user_type_id = t.user_type_id WHERE c.object_id = OBJECT_ID(N'cdc.${capture_instance}_CT') AND LEFT(c.name, 3) <> N'__$' ORDER BY c.column_id"
 }
 
+/// Batched captured-column metadata for every CDC change table: one query instead of one
+/// `sys.columns` query per configured table. Columns: capture_instance, name, type name.
+pub fn capture_columns_all_sql() -> str {
+    "SELECT ct.capture_instance, c.name, t.name FROM cdc.change_tables AS ct JOIN sys.columns AS c ON c.object_id = OBJECT_ID(N'cdc.' + ct.capture_instance + N'_CT') JOIN sys.types AS t ON c.user_type_id = t.user_type_id WHERE LEFT(c.name, 3) <> N'__$' ORDER BY ct.capture_instance, c.column_id"
+}
+
+/// Batched primary-key metadata for every CDC change table in key order. Columns:
+/// capture_instance, column name.
+pub fn primary_keys_all_sql() -> str {
+    "SELECT ct.capture_instance, c.name FROM cdc.change_tables AS ct JOIN sys.indexes AS i ON i.object_id = ct.source_object_id AND i.is_primary_key = 1 JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id JOIN sys.columns AS c ON c.object_id = i.object_id AND c.column_id = ic.column_id ORDER BY ct.capture_instance, ic.key_ordinal"
+}
+
 /// Lists source-table primary key columns in key order.
 pub fn primary_key_sql(capture_instance: str) -> str fails { arteria.cdc.SourceError } {
     if !validate_identifier(capture_instance) {

@@ -106,7 +106,8 @@ With broker `max_inflight = 256` and client `max_batch = 256`, even a 6,000-even
 higher publish time). Engine code improvements alone also speed up publishing at `max_inflight = 256`.
 
 The client pin (`arteria.client` / `arteria.wire`) was bumped from `2049250` to committed upstream
-`30fce3960f5a789e97959948f521ee23ca1b3cf9` (already on `origin/master`; no copied client sources):
+`30fce3960f5a789e97959948f521ee23ca1b3cf9` and later to
+`540ae9f1fcf5f0f9bb6d534212a4aefe7701335b` (both on `origin/master`; no copied client sources):
 
 - `Conn.publish_window` splits frames by `session.max_frame` (eliminating a deterministic `TooLarge` →
   reconnect retry storm for batches carrying medium inline envelopes, ~9+ records of ~60 KiB compressed
@@ -115,6 +116,16 @@ The client pin (`arteria.client` / `arteria.wire`) was bumped from `2049250` to 
 - Client calls now need `tls.Tls` / `std.sys.TlsRoots` (and `Fs`/`Random`) in `needs`; runtime/wrapper
   `needs` rows and test `provide { tls.Disabled, ... }` blocks were updated. `main` already provides
   `tls.awslc.Sys` + `tls.awslc.Live` (`tls.Tls`) and `std.sys.Host` (`TlsRoots`).
+- `Client.publish_batch_ref` / `Conn.publish_window_ref` encode borrowed `[Message]` slices directly
+  with index frames, so retries reuse the same message bodies without cloning. Runtime `publish_prepared`
+  converts once and retries the borrowed slice.
+- `Client.declare_topics` pipelines unseen `TopicSpec` declarations in one write, rolls back on a
+  broker refusal (while a transport failure stays queued for reconnect replay), and runtime declares
+  each tick's unseen topics as a batch before publishing. `Conn.request_pipeline` drains remaining
+  replies after an `ERROR` so a refusal cannot desync the connection.
+- Reconnect replay pipelines declarations and subscriptions (`request_pipeline`), `Client.poll_keepalive`
+  pumps idle connections without blocking, and delivery settlements are generation-bound
+  (`ack_many_at`/`ack_bound`, with a stale-tag refusal instead of reusing a tag on a new connection).
 
 ### 1.5 CPU/alloc churn in encoding and SQL decoding
 
@@ -354,15 +365,12 @@ engine CPU cores out of 4+ available — still latency/pipeline-structure limite
    - Stage overlap (double buffering): encode/KV blobs of batch N+1 while batch N awaits broker
      confirms, keeping per-table checkpoint commit in strict contiguous order. For multi-table SQL
      (per-table checkpoints/topics) this overlaps cleanly without cross-table LSN coupling.
-2. **Pinned/next client follow-ups in `../arteria` (client repo, not copied here):**
-   - `../arteria/client/blood` working tree has additional uncommitted improvements not in `30fce39`:
-     `request_pipeline` pipelined `DeclareTopic` replay on reconnect and batched cold-start declares
-     (broker already collapses pipelined declares into at most one `topology.json` write/fsync per
-     `handle_batch`), non-blocking `poll_keepalive` for idle loops instead of blocking `client.ping()`,
-     O(1) `Set` dedup in `Client.declare`, and generation-bound `ack_at`/`ack_many_at`. Once committed
-     and pushed to a git commit, bump `arteria.client`/`arteria.wire` pin again and add a pipelined
-     batch topic-declare call for initial 300-topic declaration (currently `declare_topic_if_needed`
-     declares unseen topics one-by-one on first publish).
+2. **Client follow-ups (implemented in `../arteria` commit `540ae9f`, pinned here):**
+   - Pipelined `DeclareTopic` replay and cold-start `Client.declare_topics` batches (broker collapses
+     pipelined declares into at most one `topology.json` write/fsync per `handle_batch`),
+     non-blocking `poll_keepalive` for idle loops, borrowed `publish_batch_ref` without body copies,
+     and generation-bound `ack_at`/`ack_many_at` settlements are now used by the pinned client;
+     `declare_topic_if_needed` was replaced by `declare_topics_if_needed` before publish.
 3. **Encode CPU parallelism and single-pass JSON writers (`core/` pure + `engine/` fan-out):**
    - `encode_seconds` is ~22 ms per ~6k records and ~74–224 ms per ~20k–60k records (canonical
      `ChangeRecord` `std.json.encode` 2-pass + UTF-8 scan, `schema` deep-cloned per row in `schema_for`,

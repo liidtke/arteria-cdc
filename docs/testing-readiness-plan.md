@@ -26,7 +26,8 @@ Progress (2026-12-30, started):
 - [x] Phase 0 package pin: `arteria/client/blood` now uses a workspace sibling dependency for
   `arteria.wire`; `arteria-cdc` pins `arteria.client` + `arteria.wire` from `arteria` commit
   `2049250` in `package.lock` (no copied client code; later bumped to `30fce39` for `max_frame`
-  publish splitting and sliding-window publish).
+  publish splitting and sliding-window publish and to `540ae9f` for borrowed batch publish,
+  pipelined topic declarations and generation-bound settlements).
 - [x] Phase 5 Blood live loop: `hydrate/blood/live.blood` (`CdcConsumer.settle_delivery` /
   `CdcConsumer.run` / `CdcConsumer.run_batch`) settles ACK/NACK/dead-letter over
   `arteria.client.Client`; gated live tests passed against a locally built Arteria broker

@@ -90,6 +90,8 @@ priv fn blocked_reason(status: TableCaptureStatus) -> Option<str> {
 priv struct MultiTableState {
     descriptor: TableDescriptor,
     layout: TableLayout,
+    ci_bytes: Vec<u8>,
+    poll_sql_bytes: Vec<u8>,
     pending: Option<CtRow>,
     pending_after: Option<CtCursor>,
     cursor: CtCursor,
@@ -102,7 +104,9 @@ pub linear struct SqlServerMultiSource {
     pub config: MultiConfig,
     priv tables: Vec<MultiTableState>,
     priv scratch: std.bytes.Bytes,
+    priv err_buf: std.bytes.Bytes,
     priv cycle_max_lsn: Option<str>,
+    priv cycle_max_lsn_bin: Option<Vec<u8>>,
     priv cycles_since_metadata: u64,
     priv snapshot_tx: bool,
     priv snapshot_tx_table: Option<u64>,
@@ -122,13 +126,22 @@ pub fn SqlServerMultiSource.open(config: MultiConfig) -> SqlServerMultiSource ne
     let .Some(_) = max_opt else {
         fail arteria.cdc.SourceError.Rejected("CDC is not enabled or has no max LSN")
     }
+    let col_rows = parse_capture_columns(query_result_into(
+        conn, capture_columns_all_sql(), 1_000_000, mut scratch)?)?
+    let pk_rows = parse_capture_primary_keys(query_result_into(
+        conn, primary_keys_all_sql(), 1_000_000, mut scratch)?)?
     let states = Vec.with_capacity<MultiTableState>(config.tables.len())
     for i in 0..config.tables.len() {
         let desc = config.tables[i]
-        let layout = load_layout(conn, config.source_id, desc.table, desc.capture_instance, mut scratch)?
+        let layout = layout_from_batched_metadata(
+            config.source_id, desc.table, desc.capture_instance, col_rows.view_of(), pk_rows.view_of())?
+        let poll_sql_bytes = std.bytes.of_str(build_poll_prepared_sql(layout)?)
+        let ci_bytes = std.bytes.of_str(desc.capture_instance)
         states.push(MultiTableState {
             descriptor: desc.clone(),
             layout,
+            ci_bytes,
+            poll_sql_bytes,
             pending: .None,
             pending_after: .None,
             cursor: zero_cursor(),
@@ -140,7 +153,9 @@ pub fn SqlServerMultiSource.open(config: MultiConfig) -> SqlServerMultiSource ne
         config: config.clone(),
         tables: states,
         scratch,
+        err_buf: std.bytes.Bytes.zeroed(512),
         cycle_max_lsn: .None,
+        cycle_max_lsn_bin: .None,
         cycles_since_metadata: 0,
         snapshot_tx: false,
         snapshot_tx_table: .None,
@@ -179,7 +194,9 @@ pub fn SqlServerMultiSource.begin_cycle(mut s: SqlServerMultiSource) -> CycleInf
     let .Some(max_lsn) = max_opt else {
         fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
     }
+    let max_lsn_bin = lsn_to_bin10(max_lsn)?
     s.cycle_max_lsn = .Some(max_lsn.clone())
+    s.cycle_max_lsn_bin = .Some(max_lsn_bin)
     s.cycles_since_metadata += 1
     let interval = s.config.metadata_refresh_cycles
     if interval > 0 && s.cycles_since_metadata >= interval {
@@ -205,6 +222,9 @@ pub fn SqlServerMultiSource.poll_table(
     let .Some(max_lsn_value) = s.cycle_max_lsn else {
         fail arteria.cdc.SourceError.Rejected("begin_cycle must be called before poll_table")
     }
+    let .Some(max_lsn_bin_value) = s.cycle_max_lsn_bin else {
+        fail arteria.cdc.SourceError.Rejected("begin_cycle must be called before poll_table")
+    }
     match blocked_reason(s.tables[table_index].status) {
         .Some(reason) => fail arteria.cdc.SourceError.Rejected(reason),
         .None => (),
@@ -214,16 +234,19 @@ pub fn SqlServerMultiSource.poll_table(
     }
     let pending = std.mem.replace<Option<CtRow>>(mut s.tables[table_index].pending, .None)
     let pending_after = std.mem.replace<Option<CtCursor>>(mut s.tables[table_index].pending_after, .None)
+    let _ = max_lsn_value
     let result = poll_ct_rows(
         s.conn,
         mut s.scratch,
+        mut s.err_buf,
         s.tables[table_index].layout,
-        s.tables[table_index].descriptor.capture_instance,
+        s.tables[table_index].ci_bytes.view_of(),
+        s.tables[table_index].poll_sql_bytes.view_of(),
         from,
         move pending,
         move pending_after,
         s.tables[table_index].status.min_lsn,
-        max_lsn_value,
+        max_lsn_bin_value.view_of(),
         max_events,
         max_bytes,
     )?
@@ -357,7 +380,9 @@ pub fn SqlServerMultiSource.close(move s: SqlServerMultiSource) needs { OdbcSys 
         config: _,
         tables: _,
         scratch,
+        err_buf,
         cycle_max_lsn: _,
+        cycle_max_lsn_bin: _,
         cycles_since_metadata: _,
         snapshot_tx,
         snapshot_tx_table: _,
@@ -366,5 +391,6 @@ pub fn SqlServerMultiSource.close(move s: SqlServerMultiSource) needs { OdbcSys 
         rollback_snapshot_tx(conn)
     }
     let _ = std.bytes.Bytes.into_vec(move scratch)
+    let _ = std.bytes.Bytes.into_vec(move err_buf)
     disconnect(conn)
 }

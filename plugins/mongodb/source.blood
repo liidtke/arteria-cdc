@@ -146,7 +146,7 @@ pub fn MongoSource.poll_batch(
         // discards libmongoc's buffered batch and re-runs the aggregate/$match pipeline per flip.
         watch_open_at(mut s, from, max_wait_ms, batch_size)?
     }
-    let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(if max_events > 64 { 64 } else { max_events })
+    let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(std.num.min(max_events, 16_384))
     let bytes_seen: u64 = 0
     let events_seen: u64 = 0
     let last_position: Option<arteria.cdc.Position> = .None

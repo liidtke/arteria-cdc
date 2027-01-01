@@ -487,11 +487,25 @@ pub fn RespKv.cas(mut s: RespKv, key: str, expected: Option<Vec<u8>>, new_value:
     fail arteria.cdc.KvError.Unavailable
 }
 
-/// Executes one bounded `MULTI`/`EXEC` sub-batch of per-key Lua CAS scripts. Returns one
-/// swapped flag per op in input order. Replies are fully inspected before the connection is
-/// reused; server errors or malformed EXEC replies drop and rotate the connection. Transport
-/// errors are retried once on a fresh connection (safe: a re-run CAS script whose key already
-/// reached `value` simply returns `0`, and callers verify already-equal checkpoints).
+@derive(Show)
+priv enum CasBatchOutcome {
+    Values(Vec<bool>)
+    NoScript
+}
+
+priv fn lua_sha_hex(script: str) -> str {
+    let digest: [u8; 20] = std.crypto.sha1(std.bytes.of_str(script).view_of())
+    std.enc.hex_str(digest)
+}
+
+/// Executes one bounded `MULTI`/`EXEC` sub-batch of per-key Lua CAS scripts. Uses `EVALSHA`
+/// with the precomputed script digests to keep checkpoint pipelines small, falling back once
+/// to full `EVAL` scripts when the server reports `NOSCRIPT` (for example after a restart or
+/// script-cache flush). Returns one swapped flag per op in input order. Replies are fully
+/// inspected before the connection is reused; server errors or malformed EXEC replies drop and
+/// rotate the connection. Transport errors are retried once on a fresh connection (safe: a
+/// re-run CAS script whose key already reached `value` simply returns `0`, and callers verify
+/// already-equal checkpoints).
 priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }
@@ -499,7 +513,9 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
     let op_count = ops.len()
     let script_present = cas_script(true)
     let script_absent = cas_script(false)
-    loop (attempt: u64 = 0) {
+    let sha_present = lua_sha_hex(script_present)
+    let sha_absent = lua_sha_hex(script_absent)
+    loop (attempt: u64 = 0, use_sha: bool = true) {
         let client = take_client(mut s)?
         let cap: u64 = 128
         for i in 0..op_count {
@@ -509,9 +525,14 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
         pipe.cmd([redis.Arg.Str("MULTI")])
         for i in 0..op_count {
             let op = ops[i]
-            let args = Vec.with_capacity<redis.Arg>(if op.expected is .Some(_) { 8 } else { 7 })
-            args.push(.Str("EVAL"))
-            args.push(.Str(if op.expected is .Some(_) { script_present.clone() } else { script_absent.clone() }))
+            let has_expected = op.expected is .Some(_)
+            let args = Vec.with_capacity<redis.Arg>(if has_expected { 8 } else { 7 })
+            args.push(.Str(if use_sha { "EVALSHA" } else { "EVAL" }))
+            args.push(.Str(if has_expected {
+                if use_sha { sha_present.clone() } else { script_present.clone() }
+            } else {
+                if use_sha { sha_absent.clone() } else { script_absent.clone() }
+            }))
             args.push(.Str("1"))
             args.push(.Str(op.key.clone()))
             args.push(.Str(ttl_text(op.ttl_ms)))
@@ -529,16 +550,17 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
             .Ok(values) => values,
             .Err(e) => {
                 finish_err(mut s, move client)
-                if attempt == 0 && is_transport_error(e) { continue(1) }
+                if attempt == 0 && is_transport_error(e) { continue(1, use_sha) }
                 fail map_redis_error(e)
             },
         }
         let expected = op_count + 2
-        let inspected: Result<Vec<bool>, arteria.cdc.KvError> = try {
+        let inspected: Result<CasBatchOutcome, arteria.cdc.KvError> = try {
             if replies.len() != expected {
                 fail arteria.cdc.KvError.Io("cas transaction reply count mismatch")
             }
             let out = Vec.with_capacity<bool>(op_count)
+            let saw_noscript = false
             let index: u64 = 0
             for reply in move replies {
                 match move reply {
@@ -549,36 +571,60 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
                                 .SimpleString(status) => {
                                     if status != "OK" { fail arteria.cdc.KvError.Io("cas transaction begin failed") }
                                 },
-                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .SimpleError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true } else { fail map_redis_error(redis.Error.Server(move e)) }
+                                },
+                                .BulkError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true } else { fail map_redis_error(redis.Error.Server(move e)) }
+                                },
                                 _ => fail arteria.cdc.KvError.Io("cas transaction begin failed"),
                             }
                         } else if index + 1 == expected {
                             let exec_values: Vec<redis.Value> = match move value {
                                 .Array(values) => values,
                                 .Null => fail arteria.cdc.KvError.Io("cas transaction aborted"),
-                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .SimpleError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true }
+                                    else { fail map_redis_error(redis.Error.Server(move e)) }
+                                    Vec.new<redis.Value>()
+                                },
+                                .BulkError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true }
+                                    else { fail map_redis_error(redis.Error.Server(move e)) }
+                                    Vec.new<redis.Value>()
+                                },
                                 _ => fail arteria.cdc.KvError.Io("cas transaction exec reply invalid"),
                             }
-                            if exec_values.len() != op_count {
-                                fail arteria.cdc.KvError.Io("cas transaction exec reply count mismatch")
-                            }
-                            for item in move exec_values {
-                                match move item {
-                                    .Int(n) => out.push(n == 1),
-                                    .Bool(b) => out.push(b),
-                                    .Null => out.push(false),
-                                    .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                                    .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                                    _ => fail arteria.cdc.KvError.Io("cas transaction exec element invalid"),
+                            if exec_values.len() != 0 || !saw_noscript {
+                                if exec_values.len() != op_count {
+                                    fail arteria.cdc.KvError.Io("cas transaction exec reply count mismatch")
+                                }
+                                for item in move exec_values {
+                                    match move item {
+                                        .Int(n) => out.push(n == 1),
+                                        .Bool(b) => out.push(b),
+                                        .Null => out.push(false),
+                                        .SimpleError(e) => {
+                                            if use_sha && e.is_noscript() { saw_noscript = true }
+                                            else { fail map_redis_error(redis.Error.Server(move e)) }
+                                        },
+                                        .BulkError(e) => {
+                                            if use_sha && e.is_noscript() { saw_noscript = true }
+                                            else { fail map_redis_error(redis.Error.Server(move e)) }
+                                        },
+                                        _ => fail arteria.cdc.KvError.Io("cas transaction exec element invalid"),
+                                    }
                                 }
                             }
                         } else {
                             match move value {
                                 .SimpleString(_) => (),
-                                .SimpleError(e) => fail map_redis_error(redis.Error.Server(move e)),
-                                .BulkError(e) => fail map_redis_error(redis.Error.Server(move e)),
+                                .SimpleError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true } else { fail map_redis_error(redis.Error.Server(move e)) }
+                                },
+                                .BulkError(e) => {
+                                    if use_sha && e.is_noscript() { saw_noscript = true } else { fail map_redis_error(redis.Error.Server(move e)) }
+                                },
                                 _ => fail arteria.cdc.KvError.Io("cas transaction queue reply invalid"),
                             }
                         }
@@ -586,12 +632,22 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
                 }
                 index += 1
             }
-            out
+            if saw_noscript { CasBatchOutcome.NoScript } else { CasBatchOutcome.Values(out) }
         }
         match inspected {
-            .Ok(out) => {
+            .Ok(.Values(out)) => {
                 finish_ok(mut s, move client)
                 return out
+            },
+            .Ok(.NoScript) => {
+                if use_sha {
+                    // The missing-script transaction committed nothing; retry once with EVAL
+                    // on the same healthy connection.
+                    finish_ok(mut s, move client)
+                    continue(attempt, false)
+                }
+                finish_err(mut s, move client)
+                fail arteria.cdc.KvError.Io("EVAL returned NOSCRIPT")
             },
             .Err(e) => {
                 finish_err(mut s, move client)
@@ -602,12 +658,13 @@ priv fn run_cas_multi_batch(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool
     fail arteria.cdc.KvError.Unavailable
 }
 
-/// Batched atomic CAS for checkpoint keys, pipelined as `MULTI`/`EXEC` Lua `EVAL` sub-batches
-/// (`<=512` ops and `<=4 MiB` estimated bytes per transaction). Each key's compare-and-swap stays
-/// atomic on the server while one Kvrocks transaction commits the whole sub-batch with one WAL
-/// sync instead of one fsync per key. Returns one swapped flag per input op. Sub-batches already
-/// committed before a failure are safe to retry: already-advanced keys report `false` and callers
-/// verify already-equal values before treating them as conflicts.
+/// Batched atomic CAS for checkpoint keys, pipelined as `MULTI`/`EXEC` Lua `EVALSHA` (with
+/// `EVAL` fallback) sub-batches (`<=512` ops and `<=4 MiB` estimated bytes per transaction).
+/// Each key's compare-and-swap stays atomic on the server while one Kvrocks transaction commits
+/// the whole sub-batch with one WAL sync instead of one fsync per key. Returns one swapped flag
+/// per input op. Sub-batches already committed before a failure are safe to retry:
+/// already-advanced keys report `false` and callers verify already-equal values before treating
+/// them as conflicts.
 pub fn RespKv.cas_many(mut s: RespKv, ops: [arteria.cdc.KvCas]) -> Vec<bool>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { arteria.cdc.KvError }

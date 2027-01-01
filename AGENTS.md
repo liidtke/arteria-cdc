@@ -70,9 +70,10 @@ CDC engine for Arteria with hybrid inline/KV-offload payloads. Plan and stages: 
 - **Stage status:** Stages 2-5 implemented (core, SQL Server/MongoDB plugins, Resp/Embedded/S3 KV
   adapters, blobd, engine run/snapshot/status/rewind/cost, backup/rewind planner, generic
   Blood/F#/C# clients in `arteria`, optional CDC hydration adapters including the live Blood
-  hydration loop). `arteria.client` + `arteria.wire` are pinned from `arteria` commit `30fce39`
-  (`max_frame` publish frame splitting, sliding-window `publish_window`, `tls.Tls`/`TlsRoots`
-  in client `needs` rows).
+  hydration loop). `arteria.client` + `arteria.wire` are pinned from `arteria` commit `540ae9f`
+  (`max_frame` publish frame splitting, sliding-window `publish_window`, borrowed
+  `publish_batch_ref`, pipelined `declare_topics`/reconnect replay, `poll_keepalive`,
+  generation-bound settlements, `tls.Tls`/`TlsRoots` in client `needs` rows).
   Live local Podman runs verified SQL Server 2022 CDC, MongoDB 8.2 change streams, Kvrocks,
   MinIO/S3 KV, Arteria hydration, field-for-field data fidelity, snapshot→restore→rewind→replay
   including failure variants, multi-node broker failover, live Mongo 286 injection, Blood broker

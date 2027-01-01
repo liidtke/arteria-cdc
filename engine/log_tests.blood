@@ -127,6 +127,18 @@ test "OTLP log export payload carries resource scope severity attributes and tra
     assert out.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"flags\":1")
 }
 
+test "logger enabled reflects configured minimum level without constructing events" {
+    let quiet = Logger.new(LogSettings { level: LogLevel.Warn })
+    assert !quiet.enabled(LogLevel.Info)
+    assert quiet.enabled(LogLevel.Warn)
+    assert quiet.enabled(LogLevel.Error)
+    quiet.close()
+    let info = Logger.new(LogSettings {})
+    assert info.enabled(LogLevel.Info)
+    assert !info.enabled(LogLevel.Debug)
+    info.close()
+}
+
 test "export queue drops past capacity and counts while logger releases its sink" {
     let q = LogExportQueue.new(2)
     let h = q.sink()

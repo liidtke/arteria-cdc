@@ -132,6 +132,28 @@ static int load_odbc(void) {
     return odbc_ready;
 }
 
+// Cached column metadata and the pre-encoded CDC1 header for one prepared statement. Built once
+// per statement so steady-state polls avoid SQLNumResultCols/SQLDescribeCol and per-poll
+// allocations for column names/types.
+typedef struct {
+    SQLSMALLINT ncols;
+    SQLSMALLINT *types;
+    unsigned char *header;
+    size_t header_len;
+    int ready;
+} BcdcResultMeta;
+
+static void free_result_meta(BcdcResultMeta *m) {
+    if (!m) return;
+    free(m->types);
+    free(m->header);
+    m->types = NULL;
+    m->header = NULL;
+    m->ncols = 0;
+    m->header_len = 0;
+    m->ready = 0;
+}
+
 // Prepared CT poll statement cached per capture instance on one connection. Bound parameter
 // buffers live on the heap entry so their addresses stay stable for the statement's lifetime.
 typedef struct BcdcPrep {
@@ -146,6 +168,7 @@ typedef struct BcdcPrep {
     SQLLEN ind_top;
     SQLLEN ind_bin;
     SQLLEN ind_op;
+    BcdcResultMeta meta;
 } BcdcPrep;
 
 typedef struct {
@@ -157,6 +180,9 @@ typedef struct {
     size_t result_cap;
     size_t result_len;
     int result_ready;
+    // Reusable cell text buffer shared by prepared and ad-hoc queries; avoids per-cell malloc.
+    unsigned char *cell_data;
+    size_t cell_cap;
     BcdcPrep *prep_buckets[256];
 } BcdcConn;
 
@@ -234,6 +260,57 @@ static void w_u32(Writer *w, uint32_t v) {
 }
 static void w_bytes(Writer *w, const void *p, size_t n) {
     if (n && w_reserve(w, n)) memcpy(w->buf + w->len - n, p, n);
+}
+
+// Populates `m` with column types and the exact CDC1 column header once per prepared statement.
+static int ensure_result_meta(SQLHANDLE stmt, BcdcResultMeta *m, char *err_buf, size_t err_cap, size_t *err_len) {
+    if (m->ready) return 0;
+    SQLSMALLINT ncols = 0;
+    if (p_SQLNumResultCols(stmt, &ncols) != SQL_SUCCESS) {
+        append_diag(SQL_HANDLE_STMT, stmt, err_buf, err_cap, err_len);
+        return -1;
+    }
+    SQLSMALLINT *types = NULL;
+    if (ncols > 0) {
+        types = (SQLSMALLINT *)calloc((size_t)ncols, sizeof(SQLSMALLINT));
+        if (!types) { write_err(err_buf, err_cap, err_len, "out of memory"); return -1; }
+    }
+    Writer hw = {NULL, 0, 0, 0};
+    w_bytes(&hw, "CDC1", 4);
+    w_u8(&hw, 1); w_u8(&hw, 0);
+    w_u16(&hw, (uint16_t)ncols);
+    w_u32(&hw, 0); // row count patched after rows
+    for (SQLSMALLINT i = 0; i < ncols && !hw.oom; i++) {
+        SQLCHAR name[256];
+        SQLSMALLINT namelen = 0, dt = 0, dec = 0, nullable = 0;
+        SQLULEN colsize = 0;
+        memset(name, 0, sizeof(name));
+        SQLRETURN dr = p_SQLDescribeCol(stmt, (SQLUSMALLINT)(i + 1), name, (SQLSMALLINT)(sizeof(name) - 1), &namelen, &dt, &colsize, &dec, &nullable);
+        if (dr != SQL_SUCCESS && dr != SQL_SUCCESS_WITH_INFO) {
+            append_diag(SQL_HANDLE_STMT, stmt, err_buf, err_cap, err_len);
+            free(hw.buf);
+            free(types);
+            return -1;
+        }
+        if (namelen < 0) namelen = 0;
+        if (namelen > (SQLSMALLINT)(sizeof(name) - 1)) namelen = (SQLSMALLINT)(sizeof(name) - 1);
+        name[namelen] = 0;
+        types[i] = dt;
+        w_u16(&hw, (uint16_t)namelen);
+        w_bytes(&hw, name, (size_t)namelen);
+    }
+    if (hw.oom) {
+        write_err(err_buf, err_cap, err_len, "out of memory");
+        free(hw.buf);
+        free(types);
+        return -1;
+    }
+    m->ncols = ncols;
+    m->types = types;
+    m->header = hw.buf;
+    m->header_len = hw.len;
+    m->ready = 1;
+    return 0;
 }
 
 // Converts UTF-8 to NUL-terminated little-endian UTF-16 (unixODBC SQLWCHAR). Returns NULL on OOM.
@@ -326,6 +403,7 @@ void blood_cdc_sqlserver_close(void *handle) {
         while (p) {
             BcdcPrep *next = p->next;
             if (p->stmt && p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+            free_result_meta(&p->meta);
             free(p->ci);
             free(p);
             p = next;
@@ -338,6 +416,7 @@ void blood_cdc_sqlserver_close(void *handle) {
     }
     if (c->env && p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_ENV, c->env);
     free(c->result);
+    free(c->cell_data);
     free(c);
 }
 
@@ -517,61 +596,30 @@ static int fetch_cell(BcdcStmt *st, SQLUSMALLINT col, SQLSMALLINT datatype, int 
 }
 
 // Serializes the current (already executed) statement result into the retained `c->result`
-// `CDC1` buffer and copies into caller `out` when it fits (`0`), or marks pending (`1`). The
-// caller retains ownership of `stmt` (fresh statements are freed by `query`; cached prepared
-// statements close their cursor with `SQLFreeStmt(SQL_CLOSE)` for reuse).
-static int collect_result_cdc1(BcdcConn *c, SQLHANDLE stmt, uint64_t max_rows,
+// `CDC1` buffer and copies into caller `out` when it fits (`0`), or marks pending (`1`). Column
+// metadata/header is cached in `meta` (persisted on BcdcPrep for polls); cell text uses the one
+// reusable CellBuf stored on the connection. The caller retains ownership of `stmt` (fresh
+// statements are freed by `query`; cached prepared statements close their cursor with
+// `SQLFreeStmt(SQL_CLOSE)` for reuse).
+static int collect_result_cdc1(BcdcConn *c, SQLHANDLE stmt, BcdcResultMeta *meta, uint64_t max_rows,
                                unsigned char *out, size_t out_cap, size_t *out_len,
                                char *err_buf, size_t err_cap, size_t *err_len) {
     c->result_ready = 0;
     int ret = -1;
     BcdcStmt st;
     st.stmt = stmt;
-    char (*names)[256] = NULL;
-    SQLSMALLINT *types = NULL;
-    CellBuf cb = {NULL, 0, 0};
+    CellBuf cb = {c->cell_data, 0, c->cell_cap};
     // `w.buf` aliases `c->result`; the single cleanup path below always syncs the pointer and
     // capacity back so realloc movement on an error path can never leave `c->result` dangling.
     Writer w = {NULL, 0, 0, 0};
     int writer_ready = 0;
     uint32_t row_count = 0;
 
-    SQLSMALLINT ncols = 0;
-    if (p_SQLNumResultCols(st.stmt, &ncols) != SQL_SUCCESS) {
-        append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-        goto cleanup;
-    }
+    if (ensure_result_meta(stmt, meta, err_buf, err_cap, err_len) != 0) goto cleanup;
+    SQLSMALLINT ncols = meta->ncols;
     w.buf = c->result; w.cap = c->result_cap; w.len = 0; w.oom = 0;
     writer_ready = 1;
-    w_bytes(&w, "CDC1", 4);
-    w_u8(&w, 1); w_u8(&w, 0);
-    w_u16(&w, (uint16_t)ncols);
-    w_u32(&w, 0); // row count patched after rows
-
-    if (ncols > 0) {
-        names = (char (*)[256])calloc((size_t)ncols, 256);
-        types = (SQLSMALLINT *)calloc((size_t)ncols, sizeof(SQLSMALLINT));
-        if (!names || !types) { write_err(err_buf, err_cap, err_len, "out of memory"); goto cleanup; }
-    }
-    for (SQLSMALLINT i = 0; i < ncols; i++) {
-        SQLCHAR name[256];
-        SQLSMALLINT namelen = 0, dt = 0, dec = 0, nullable = 0;
-        SQLULEN colsize = 0;
-        memset(name, 0, sizeof(name));
-        SQLRETURN dr = p_SQLDescribeCol(st.stmt, (SQLUSMALLINT)(i + 1), name, (SQLSMALLINT)(sizeof(name) - 1), &namelen, &dt, &colsize, &dec, &nullable);
-        if (dr != SQL_SUCCESS && dr != SQL_SUCCESS_WITH_INFO) {
-            append_diag(SQL_HANDLE_STMT, st.stmt, err_buf, err_cap, err_len);
-            goto cleanup;
-        }
-        if (namelen < 0) namelen = 0;
-        if (namelen > (SQLSMALLINT)(sizeof(name) - 1)) namelen = (SQLSMALLINT)(sizeof(name) - 1);
-        name[namelen] = 0;
-        memcpy(names[i], name, (size_t)namelen + 1);
-        types[i] = dt;
-        w_u16(&w, (uint16_t)namelen);
-        w_bytes(&w, name, (size_t)namelen);
-        if (w.oom) break;
-    }
+    w_bytes(&w, meta->header, meta->header_len);
 
     if (!w.oom && ncols > 0) {
         uint64_t limit = max_rows == 0 ? 1000000u : max_rows;
@@ -585,7 +633,7 @@ static int collect_result_cdc1(BcdcConn *c, SQLHANDLE stmt, uint64_t max_rows,
             }
             for (SQLSMALLINT i = 0; i < ncols; i++) {
                 int is_null = 0;
-                int cell_rc = fetch_cell(&st, (SQLUSMALLINT)(i + 1), types[i], &is_null, &cb, err_buf, err_cap, err_len);
+                int cell_rc = fetch_cell(&st, (SQLUSMALLINT)(i + 1), meta->types[i], &is_null, &cb, err_buf, err_cap, err_len);
                 if (cell_rc != 0) {
                     if (cell_rc == -2) write_err(err_buf, err_cap, err_len, "out of memory");
                     goto cleanup;
@@ -632,9 +680,8 @@ cleanup:
         c->result_ready = 0;
         shrink_result(c);
     }
-    free(cb.data);
-    free(names);
-    free(types);
+    c->cell_data = cb.data;
+    c->cell_cap = cb.cap;
     return ret;
 }
 
@@ -670,7 +717,9 @@ int blood_cdc_sqlserver_query(void *handle, const uint8_t *sql, size_t sql_len, 
         p_SQLFreeHandle(SQL_HANDLE_STMT, stmt);
         return -1;
     }
-    ret = collect_result_cdc1(c, stmt, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
+    BcdcResultMeta meta = {0};
+    ret = collect_result_cdc1(c, stmt, &meta, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
+    free_result_meta(&meta);
     if (p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, stmt);
     return ret;
 }
@@ -688,6 +737,7 @@ static void prep_unlink_and_free(BcdcConn *c, size_t b, BcdcPrep *prev, BcdcPrep
     if (prev) prev->next = p->next;
     else c->prep_buckets[b] = p->next;
     if (p->stmt && p_SQLFreeHandle) p_SQLFreeHandle(SQL_HANDLE_STMT, p->stmt);
+    free_result_meta(&p->meta);
     free(p->ci);
     free(p);
 }
@@ -805,7 +855,7 @@ int blood_cdc_sqlserver_poll_prepared(void *handle,
         prep_unlink_and_free(c, b, prev, p);
         return -1;
     }
-    int ret = collect_result_cdc1(c, p->stmt, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
+    int ret = collect_result_cdc1(c, p->stmt, &p->meta, max_rows, out, out_cap, out_len, err_buf, err_cap, err_len);
     if (ret < 0) {
         prep_unlink_and_free(c, b, prev, p);
         return ret;

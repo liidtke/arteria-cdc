@@ -4,8 +4,8 @@ Lock {
       name: "arteria.client"
       url: "https://github.com/liidtke/arteria.git"
       version: "0.1.0"
-      commit: "30fce3960f5a789e97959948f521ee23ca1b3cf9"
-      hash: "blake3:3b386e5f323077cc9e0598261875c378cc56326e524c0ae7d04599bfdf1356c3"
+      commit: "540ae9f1fcf5f0f9bb6d534212a4aefe7701335b"
+      hash: "blake3:e7adf9e6fa92fb5b1fbd1b7bfc25a331f64f7bbca213c3734ca789b70a97db44"
       path: "client/blood"
       deps: ["arteria.wire", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Random]
@@ -14,7 +14,7 @@ Lock {
       name: "arteria.wire"
       url: "https://github.com/liidtke/arteria.git"
       version: "0.1.0"
-      commit: "30fce3960f5a789e97959948f521ee23ca1b3cf9"
+      commit: "540ae9f1fcf5f0f9bb6d534212a4aefe7701335b"
       hash: "blake3:d0b3f7060af29ed1a96043057ec1e70fcb621eb3a02f50ca2ac6f18c9c958a36"
       path: "wire"
     }

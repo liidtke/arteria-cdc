@@ -347,6 +347,77 @@ test "canonical json is deterministic and preserves lossless value kinds" {
     assert std.enc.hex_str(sha).len() == 64
 }
 
+@derive(std.Json)
+priv struct TestIdentityJson {
+    domain: str
+    source: str
+    table: str
+    op: Op
+    key: str
+    position: Position
+}
+
+test "single-pass record identity and envelope writers match std.json byte for byte" {
+    let tricky = ChangeRecord {
+        source: "src\"\\\n",
+        table: "tbl\u{00e9}\t",
+        op: .Delete,
+        key: "id=s:a&b=c\u{0001}",
+        position: .MongoDb { resume_token: "{\"_data\":\"x\\\"y\"}", operation_time_ms: 123, operation_time_inc: 7 },
+        schema: [ColumnSchema { name: "na\"me", type_name: "nvarchar(32)", nullable: true, primary_key: false, ordinal: 3 }],
+        before: .Some([
+            Value.Null, Value.Bool(true), Value.Bool(false), Value.Int(-123), Value.UInt(18446744073709551615),
+            Value.Decimal("1.20"), Value.Timestamp("2026-01-01T00:00:00Z"), Value.Uuid("00000000-0000-0000-0000-000000000000"),
+            Value.ObjectId("65f0"), Value.Bytes("00ff"), Value.Text("q\"\\\n\u{0008}\u{001f}\u{00fc}"), Value.Document("{\"a\":1}"),
+            Value.ToastUnchanged,
+        ]),
+        after: .None,
+        ts_ms: 99,
+    }
+    let positions = [
+        Position.SqlServer { lsn: "00000000000000000001", seqval: "00000000000000000002" },
+        Position.MongoDb { resume_token: "tok", operation_time_ms: 42, operation_time_inc: 9 },
+        Position.Postgres { lsn: 18446744073709551615 },
+        Position.MariaDb { gtid: "0-1-2" },
+    ]
+    for i in 0..positions.len() {
+        let rec = tricky
+        rec.position = positions[i].clone()
+        rec.ts_ms += i
+        rec.after = if i % 2 == 0 { .None } else { .Some([Value.Text("after")]) }
+        assert encode_record(rec) == std.json.encode(rec)
+    }
+
+    let expected_identity = std.json.encode(TestIdentityJson {
+        domain: "arteria-cdc.event.v1",
+        source: tricky.source.clone(),
+        table: tricky.table.clone(),
+        op: tricky.op,
+        key: tricky.key.clone(),
+        position: tricky.position.clone(),
+    })
+    let actual_identity = std.text.with_capacity(expected_identity.len() + 8)
+    push_event_identity_json(mut actual_identity, "arteria-cdc.event.v1", tricky)
+    assert actual_identity == expected_identity
+    let expected_digest = std.crypto.sha256(expected_identity)
+    let id = event_id(tricky)
+    assert id.bytes == [expected_digest[0], expected_digest[1], expected_digest[2], expected_digest[3], expected_digest[4], expected_digest[5], expected_digest[6], expected_digest[7], expected_digest[8], expected_digest[9], expected_digest[10], expected_digest[11], expected_digest[12], expected_digest[13], expected_digest[14], expected_digest[15]]
+
+    let sample = sample_record()
+    let json = encode_record(sample)
+    let encoded = encode_blob(json)?
+    let inline = Envelope.inline(sample, encoded)
+    assert Envelope.encode(inline) == std.json.encode(inline)
+    assert encode_inline_envelope_body(sample, event_id(sample), encoded.bytes.view_of()) == Envelope.encode(inline)
+    let root = blob_key("siscred", event_id(sample).hex())
+    let ref_env = Envelope.offload(sample, root, encoded)
+    assert Envelope.encode(ref_env) == std.json.encode(ref_env)
+    let chunked = (encoded.header.flags & FLAG_CHUNKED) != 0
+    assert encode_ref_envelope_body(
+        sample, event_id(sample), root, encoded.sha256, encoded.uncompressed_len,
+        encoded.compressed_len, chunked, encoded.header.chunk_count) == Envelope.encode(ref_env)
+}
+
 // ---- canonical keys ---------------------------------------------------------------------
 
 test "canonical key escapes separators, unicode, control bytes and value tags" {

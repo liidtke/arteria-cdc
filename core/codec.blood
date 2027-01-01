@@ -70,9 +70,12 @@ pub struct EncodedBlob {
     pub sha256: [u8; 32]
 }
 
-/// Serializes a record to its canonical compressed JSON form (compact, fixed field order).
+/// Serializes a record to its canonical compressed JSON form (compact, fixed field order)
+/// using a single-pass writer with no intermediate per-field JSON strings.
 pub fn encode_record(record: ChangeRecord) -> str {
-    std.json.encode(record)
+    let out = std.text.with_capacity(256)
+    push_record_json(mut out, record)
+    out
 }
 
 /// Decodes canonical record JSON.
@@ -82,7 +85,8 @@ pub fn decode_record(json: str) -> ChangeRecord fails { std.json.Bad } {
 
 /// SHA-256 of the uncompressed canonical JSON bytes.
 pub fn hash_json(json: str) -> [u8; 32] {
-    std.crypto.sha256(std.bytes.of_str(json))
+    let raw: [u8] = json
+    std.crypto.sha256(raw)
 }
 
 /// Encodes header fields into `BLOB_HEADER_LEN` bytes.
@@ -154,11 +158,17 @@ pub fn decode_header(bytes: [u8]) -> BlobHeader fails { CodecError } {
 pub struct CodecScratch {
     pub zstd: std.compress.zstd.CompressScratch,
     pub compressed: Vec<u8>,
+    /// Reusable record-JSON builder so per-record encoding does not allocate a new string.
+    pub json: str,
 }
 
 /// Creates a fresh compression workspace.
 pub fn CodecScratch.new() -> CodecScratch {
-    CodecScratch { zstd: std.compress.zstd.CompressScratch.new(), compressed: Vec.new<u8>() }
+    CodecScratch {
+        zstd: std.compress.zstd.CompressScratch.new(),
+        compressed: Vec.new<u8>(),
+        json: std.text.with_capacity(512),
+    }
 }
 
 priv fn push_header_fields(h: BlobHeader, mut out: std.bytes.Bytes) {
@@ -198,14 +208,41 @@ pub fn encode_blob_chunked_with_scratch(
     mut scratch: CodecScratch,
 ) -> EncodedBlob fails { CodecError } {
     let raw: [u8] = json
+    encode_blob_raw_with_scratch(
+        raw, chunk_size, with_manifest, mut scratch.zstd, mut scratch.compressed)?
+}
+
+/// Encodes a borrowed UTF-8 record into its canonical blob while reusing one scratch buffer.
+/// Writes the record JSON directly into `scratch.json` and compresses it in place, avoiding a
+/// per-record JSON string allocation and `of_str` copy.
+pub fn encode_record_blob_with_scratch(
+    record: ChangeRecord,
+    chunk_size: u64,
+    with_manifest: bool,
+    mut scratch: CodecScratch,
+) -> EncodedBlob fails { CodecError } {
+    std.text.clear(mut scratch.json)
+    push_record_json(mut scratch.json, record)
+    let raw: [u8] = scratch.json
+    encode_blob_raw_with_scratch(
+        raw, chunk_size, with_manifest, mut scratch.zstd, mut scratch.compressed)?
+}
+
+priv fn encode_blob_raw_with_scratch(
+    raw: [u8],
+    chunk_size: u64,
+    with_manifest: bool,
+    mut zstd: std.compress.zstd.CompressScratch,
+    mut compressed_buf: Vec<u8>,
+) -> EncodedBlob fails { CodecError } {
     let len_u64 = raw.len()
     if len_u64 > std.u32.MAX.to_u64() {
         fail CodecError.TooLarge
     }
     let hash = std.crypto.sha256(raw)
-    scratch.compressed.truncate(0)
-    let _ = std.compress.zstd.compress_with_scratch_into(raw, mut scratch.zstd, mut scratch.compressed)
-    let compressed: [u8] = scratch.compressed.view_of()
+    compressed_buf.truncate(0)
+    let _ = std.compress.zstd.compress_with_scratch_into(raw, mut zstd, mut compressed_buf)
+    let compressed: [u8] = compressed_buf.view_of()
     let compressed_len = compressed.len()
     if chunk_size == 0 || compressed_len <= chunk_size {
         let header = BlobHeader {

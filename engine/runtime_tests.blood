@@ -112,6 +112,76 @@ test "runtime parses comma-separated broker nodes and applies pipeline config" {
     assert parsed is .Err(.Config(_))
 }
 
+test "engine KvBackend.get_many preserves key order and missing values" {
+    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-mget-${std.perf.now_ns()}") } {
+        assert KvBackend.put_if_absent("k1", std.bytes.of_str("v1"), 0)?
+        assert KvBackend.put_if_absent("k3", std.bytes.of_str("v3"), 0)?
+        let got = KvBackend.get_many(["k3", "missing", "k1"])?
+        assert got.len() == 3
+        match got[0] {
+            .Some(v) => assert std.bytes.eq(v, std.bytes.of_str("v3")),
+            .None => assert false,
+        }
+        assert got[1] is .None
+        match got[2] {
+            .Some(v) => assert std.bytes.eq(v, std.bytes.of_str("v1")),
+            .None => assert false,
+        }
+    }
+}
+
+test "runtime parallel encode matches serial output byte-for-byte" {
+    provide { std.tasks.PoolTasks } {
+        let cfg = arteria.cdc.PipelineConfig {
+            source_id: "siscred",
+            inline_max_bytes: 128,
+            chunk_size: 64,
+        }
+        let records = Vec.with_capacity<arteria.cdc.ChangeRecord>(700)
+        for i in 0..700u64 {
+            let table = if i % 3 == 0 { "orders" } else if i % 3 == 1 { "items" } else { "audit" }
+            let text = if i % 97 == 0 { std.text.with_capacity(400) } else { "payload" }
+            if i % 97 == 0 { std.text.push_u64(mut text, i) }
+            records.push(arteria.cdc.ChangeRecord {
+                source: "siscred",
+                table: table.clone(),
+                op: .Update,
+                key: "id=i:${i}",
+                position: .SqlServer { lsn: "00000000000000000001", seqval: "00000000000000000002" },
+                schema: [
+                    arteria.cdc.ColumnSchema { name: "id", type_name: "int", primary_key: true, ordinal: 0 },
+                    arteria.cdc.ColumnSchema { name: "payload", type_name: "nvarchar(max)", ordinal: 1 },
+                ],
+                before: .Some([arteria.cdc.Value.Int(i.to_i64()), arteria.cdc.Value.Text("old")]),
+                after: .Some([arteria.cdc.Value.Int(i.to_i64()), arteria.cdc.Value.Text(text)]),
+                ts_ms: i,
+            })
+        }
+        let serial_scratch = arteria.cdc.CodecScratch.new()
+        let serial = arteria.cdc.prepare_record_slice(cfg, records.view_of(), mut serial_scratch)?
+        let parallel_scratch = arteria.cdc.CodecScratch.new()
+        let parallel = prepare_batch_fast(cfg, records.view_of(), mut parallel_scratch)?
+        assert parallel.messages.len() == serial.messages.len()
+        assert parallel.writes.len() == serial.writes.len()
+        assert parallel.offloaded == serial.offloaded && parallel.chunked == serial.chunked
+        assert parallel.bytes_uncompressed == serial.bytes_uncompressed
+        assert parallel.bytes_compressed == serial.bytes_compressed
+        assert parallel.last_position == serial.last_position
+        for i in 0..serial.messages.len() {
+            assert parallel.messages[i].topic == serial.messages[i].topic
+            assert parallel.messages[i].key == serial.messages[i].key
+            assert parallel.messages[i].id_hi == serial.messages[i].id_hi
+            assert parallel.messages[i].id_lo == serial.messages[i].id_lo
+            assert std.bytes.eq(parallel.messages[i].body, serial.messages[i].body)
+        }
+        for i in 0..serial.writes.len() {
+            assert parallel.writes[i].key == serial.writes[i].key
+            assert parallel.writes[i].ttl_ms == serial.writes[i].ttl_ms
+            assert std.bytes.eq(parallel.writes[i].value, serial.writes[i].value)
+        }
+    }
+}
+
 test "runtime pipeline config maps engine settings to core pipeline" {
     let cfg = from_toml_text("[pipeline]\ninline_max_bytes = 123\nchunk_size = 456\nblob_ttl_ms = 789\ntopic_prefix = \"cdc\"\n")?
     let p = pipeline_args(cfg)
@@ -355,7 +425,7 @@ test "engine commit_checkpoint uses CAS and preserves persisted position" {
 }
 
 test "engine apply_polled_batch commits position-only checkpoint without publishing" {
-    provide { tls.Disabled, std.sys.Host, Embedded("/tmp/opencode/engine-posonly-${std.perf.now_ns()}") } {
+    provide { tls.Disabled, std.sys.Host, std.tasks.PoolTasks, Embedded("/tmp/opencode/engine-posonly-${std.perf.now_ns()}") } {
         let source_id = "mongo_posonly"
         let pos0 = arteria.cdc.Position.MongoDb { resume_token: "{\"_data\":\"pos0\"}", operation_time_ms: 1_000 }
         let pos1 = arteria.cdc.Position.MongoDb { resume_token: "{\"_data\":\"pos1\"}", operation_time_ms: 2_000 }
@@ -376,22 +446,24 @@ test "engine apply_polled_batch commits position-only checkpoint without publish
         defer log.close()
         let summary = RunSummary {}
         let scratch = arteria.cdc.CodecScratch.new()
+        let checkpoint_raw = read_checkpoint_raw(source_id)?
 
         let (p1, n1, s1, _) = apply_polled_batch(
             source_id, arteria.cdc.PipelineConfig { source_id: source_id.clone(), inline_max_bytes: 65536, chunk_size: 0 },
             TopicSettings {}, Options {}, [], .Some(pos1.clone()), mut client,
-            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, log,
+            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, mut checkpoint_raw, log,
         )?
         assert n1 == 0
         assert s1.published == 0 && s1.offloaded == 0
         assert p1 == .Some(pos1.clone())
+        assert is_checkpoint_at(checkpoint_raw, pos1)
         assert is_checkpoint_at(read_checkpoint_raw(source_id)?, pos1)
 
         // Re-applying the same position-only target is a no-op and still preserves the checkpoint.
         let (p2, n2, s2, _) = apply_polled_batch(
             source_id, arteria.cdc.PipelineConfig { source_id: source_id.clone(), inline_max_bytes: 65536, chunk_size: 0 },
             TopicSettings {}, Options {}, [], .Some(pos1.clone()), mut client,
-            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, log,
+            "owner", metrics, mut declared, 0, 0, signals, summary, mut scratch, mut checkpoint_raw, log,
         )?
         assert n2 == 0
         assert s2.published == 0

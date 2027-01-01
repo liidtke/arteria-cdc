@@ -470,6 +470,34 @@ test "batched capture metadata query, parsing and max_lsn mapping" {
     assert short is .Err(.Protocol(_))
 }
 
+test "satellite capture columns and primary keys parse into per-table layouts" {
+    assert capture_columns_all_sql().contains("ct.capture_instance")
+    assert capture_columns_all_sql().contains("OBJECT_ID(N'cdc.' + ct.capture_instance + N'_CT')")
+    assert primary_keys_all_sql().contains("i.is_primary_key = 1")
+    assert primary_keys_all_sql().contains("ORDER BY ct.capture_instance, ic.key_ordinal")
+    let cols_rs = decode_result(encode_result_for_test(["capture_instance", "name", "type_name"], [
+        [.Some("dbo_orders"), .Some("id"), .Some("int")],
+        [.Some("dbo_orders"), .Some("tenant"), .Some("nvarchar")],
+        [.Some("dbo_items"), .Some("sku"), .Some("varchar")],
+    ]))?
+    let pk_rs = decode_result(encode_result_for_test(["capture_instance", "name"], [
+        [.Some("dbo_orders"), .Some("id")],
+        [.Some("dbo_orders"), .Some("tenant")],
+        [.Some("dbo_items"), .Some("sku")],
+    ]))?
+    let cols = parse_capture_columns(cols_rs)?
+    let pks = parse_capture_primary_keys(pk_rs)?
+    let orders = layout_from_batched_metadata("siscred", "dbo.orders", "dbo_orders", cols.view_of(), pks.view_of())?
+    assert orders.columns.len() == 2 && orders.column_types.len() == 2
+    assert orders.columns[0].name == "id" && orders.columns[0].primary_key && orders.column_types[0] == .Int
+    assert orders.columns[1].name == "tenant" && orders.columns[1].primary_key && orders.column_types[1] == .Text
+    let items = layout_from_batched_metadata("siscred", "dbo.items", "dbo_items", cols.view_of(), pks.view_of())?
+    assert items.columns.len() == 1 && items.columns[0].name == "sku" && items.columns[0].primary_key
+    let missing: Result<TableLayout, arteria.cdc.SourceError> = try layout_from_batched_metadata(
+        "siscred", "dbo.gone", "dbo_gone", cols.view_of(), pks.view_of())
+    assert missing is .Err(.Unsupported(_))
+}
+
 test "batched rotation detection across tables and retention floors" {
     let tables = [
         TableDescriptor { table: "dbo.orders", capture_instance: "dbo_orders" },

@@ -33,7 +33,8 @@ full roadmap lives in [`plan.md`](plan.md).
   plans the `arteria ctl snapshot` → S3 sync sidecar and rewind drill; `cost.blood` compares the
   hybrid stack against AWS MSK (see `docs/cost.md`). `run` and `snapshot` now drive the real
   SQL Server/MongoDB sources through the pinned `arteria.client` package (from `arteria`
-  commit `30fce39`, with `max_frame` frame splitting and sliding-window publish), core `prepare_batch`,
+  commit `540ae9f`, with borrowed batch publish, pipelined topic declarations, `max_frame` frame
+  splitting and sliding-window publish), core `prepare_batch`,
   KV writes, confirm checks, lease acquisition/renewal, checkpoint CAS, and resumable snapshot state.
   Live runs were verified against local SQL Server
   2022 + FreeTDS/ODBC (`dbo.Orders`, diverse typed/Unicode `dbo.Special`, snapshot/run/rewind,

@@ -934,7 +934,7 @@ priv fn run_source(
     signals: std.sys.SignalWatcher,
     log: Logger,
 ) -> Result<RunSummary, RunError>
-    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Stdio, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    needs { KvBackend, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Stdio, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
 {
     let kind = cfg.source_kind.trim()
     if kind == "mongodb" {
@@ -1091,7 +1091,7 @@ priv fn snapshot_failed(log: Logger, cfg: EngineConfig, msg: str) -> u8 needs { 
 }
 
 priv fn snapshot_with_kv(cfg: EngineConfig, opts: Options, log: Logger) -> u8
-    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Signals, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Fs }
+    needs { KvBackend, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Signals, arteria.cdc.sqlserver.OdbcSys, arteria.cdc.mongodb.MongoSys, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.tasks.Tasks }
 {
     let metrics_res: Result<EngineMetrics, metrics.Error> = try EngineMetrics.new()
     let metrics = match metrics_res {

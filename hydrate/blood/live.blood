@@ -43,7 +43,7 @@ pub fn CdcConsumer.settle_delivery_status(
     should_hydrate: fn(arteria.cdc.Envelope) -> bool,
     handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
 ) -> Settlement
-    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    needs { BlobBackend, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
     fails { arteria.client.Error }
 {
     let tag = delivery.tag
@@ -66,7 +66,7 @@ pub fn CdcConsumer.settle_delivery(
     should_hydrate: fn(arteria.cdc.Envelope) -> bool,
     handle: fn(arteria.cdc.ChangeRecord) -> HandlerOutcome,
 ) -> ConsumerOutcome
-    needs { BlobBackend, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    needs { BlobBackend, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
     fails { arteria.client.Error }
 {
     match c.settle_delivery_status(mut client, delivery, should_hydrate, handle)? {
@@ -77,12 +77,28 @@ pub fn CdcConsumer.settle_delivery(
 
 /// Writes ACK/NACK for `outcome`; transient failures become `Deferred` so the caller can let the
 /// client reconnect and the broker redeliver. Fatal errors still propagate.
+/// Sends one batched ACK frame for `tags`; retryable transport errors become `false` so the
+/// caller can leave deliveries unacked for redelivery, while fatal errors propagate.
+priv fn settle_ack_many_status(
+    mut client: arteria.client.Client,
+    move tags: Vec<u64>,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
+    fails { arteria.client.Error }
+{
+    let sent: Result<(), arteria.client.Error> = try { client.ack_many(move tags)? }
+    match sent {
+        .Ok(_) => true,
+        .Err(e) => if settlement_error_is_retryable(e) { false } else { fail e },
+    }
+}
+
 priv fn settle_outcome_status(
     mut client: arteria.client.Client,
     tag: u64,
     outcome: ConsumerOutcome,
 ) -> Settlement
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots, tls.Tls, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sys.Random }
     fails { arteria.client.Error }
 {
     let kept = outcome.clone()
@@ -224,17 +240,56 @@ pub fn CdcConsumer.run_batch(
                 j += 1
             }
         }
-        for i in 0..slots.len() {
+        let pending_acks = Vec.with_capacity<u64>(slots.len())
+        let pending_ack_count: u64 = 0
+        let stopped = for i in 0..slots.len() {
             let item = std.mem.take(mut slots[i])
             let outcome = match item {
                 .Some(prepared) => c.resolve_prepared(move prepared, handle),
                 .None => ConsumerOutcome.DeadLetter("CDC envelope is not UTF-8"),
             }
-            match settle_outcome_status(mut client, tags[i], outcome)? {
-                .Settled(_) => processed += 1,
-                .Deferred { .. } => break,
+            match move outcome {
+                .Ack | .SkippedAck => {
+                    pending_acks.push(tags[i])
+                    pending_ack_count += 1
+                },
+                .Retry(reason) => {
+                    if pending_ack_count > 0 {
+                        let to_send = std.mem.replace<Vec<u64>>(mut pending_acks, Vec.with_capacity<u64>(slots.len()))
+                        let sent = settle_ack_many_status(mut client, move to_send)?
+                        if !sent { break true }
+                        processed += pending_ack_count
+                        pending_ack_count = 0
+                    }
+                    match settle_outcome_status(mut client, tags[i], .Retry(reason))? {
+                        .Settled(_) => processed += 1,
+                        .Deferred { .. } => break true,
+                    }
+                },
+                .DeadLetter(reason) => {
+                    if pending_ack_count > 0 {
+                        let to_send = std.mem.replace<Vec<u64>>(mut pending_acks, Vec.with_capacity<u64>(slots.len()))
+                        let sent = settle_ack_many_status(mut client, move to_send)?
+                        if !sent { break true }
+                        processed += pending_ack_count
+                        pending_ack_count = 0
+                    }
+                    match settle_outcome_status(mut client, tags[i], .DeadLetter(reason))? {
+                        .Settled(_) => processed += 1,
+                        .Deferred { .. } => break true,
+                    }
+                },
+            }
+        } else { false }
+        if !stopped && pending_ack_count > 0 {
+            let sent = settle_ack_many_status(mut client, move pending_acks)?
+            if sent {
+                processed += pending_ack_count
+            } else {
+                break
             }
         }
+        if stopped { break }
     }
     processed
 }

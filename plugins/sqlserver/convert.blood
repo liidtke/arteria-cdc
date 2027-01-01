@@ -55,6 +55,93 @@ pub fn parse_capture_metadata(rs: ResultSet) -> Vec<CaptureMetadata> fails { art
     out
 }
 
+/// One row of batched captured-column metadata.
+@derive(Eq, Show)
+pub struct CaptureColumnRow {
+    pub capture_instance: str
+    pub name: str
+    pub type_name: str
+}
+
+/// One row of batched primary-key metadata.
+@derive(Eq, Show)
+pub struct CapturePrimaryKeyRow {
+    pub capture_instance: str
+    pub name: str
+}
+
+/// Parses batched captured-column metadata (`capture_instance`, `name`, `type_name`).
+pub fn parse_capture_columns(rs: ResultSet) -> Vec<CaptureColumnRow> fails { arteria.cdc.SourceError } {
+    let out = Vec.with_capacity<CaptureColumnRow>(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.len() < 3 {
+            fail arteria.cdc.SourceError.Protocol("capture column metadata row has fewer than 3 columns")
+        }
+        let .Some(instance) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture_instance") }
+        let .Some(name) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL captured column name") }
+        let .Some(type_name) = row[2].clone() else { fail arteria.cdc.SourceError.Protocol("NULL captured column type") }
+        out.push(CaptureColumnRow { capture_instance: instance, name, type_name })
+    }
+    out
+}
+
+/// Parses batched primary-key metadata (`capture_instance`, `name`).
+pub fn parse_capture_primary_keys(rs: ResultSet) -> Vec<CapturePrimaryKeyRow> fails { arteria.cdc.SourceError } {
+    let out = Vec.with_capacity<CapturePrimaryKeyRow>(rs.rows.len())
+    for i in 0..rs.rows.len() {
+        let row = rs.rows[i]
+        if row.len() < 2 {
+            fail arteria.cdc.SourceError.Protocol("primary key metadata row has fewer than 2 columns")
+        }
+        let .Some(instance) = row[0].clone() else { fail arteria.cdc.SourceError.Protocol("NULL capture_instance") }
+        let .Some(name) = row[1].clone() else { fail arteria.cdc.SourceError.Protocol("NULL primary key column") }
+        out.push(CapturePrimaryKeyRow { capture_instance: instance, name })
+    }
+    out
+}
+
+/// Builds one table layout from batched database-wide column/primary-key rows.
+pub fn layout_from_batched_metadata(
+    source: str,
+    table: str,
+    capture_instance: str,
+    columns: [CaptureColumnRow],
+    primary_keys: [CapturePrimaryKeyRow],
+) -> TableLayout fails { arteria.cdc.SourceError } {
+    let pk_names = Vec.with_capacity<str>(primary_keys.len())
+    for i in 0..primary_keys.len() {
+        if primary_keys[i].capture_instance == capture_instance {
+            pk_names.push(primary_keys[i].name.clone())
+        }
+    }
+    let out_columns = Vec.with_capacity<arteria.cdc.ColumnSchema>(columns.len())
+    let column_types = Vec.with_capacity<ColumnType>(columns.len())
+    let ordinal: u64 = 0
+    for i in 0..columns.len() {
+        let row = columns[i]
+        if row.capture_instance != capture_instance { continue }
+        column_types.push(sql_column_type(row.type_name))
+        out_columns.push(arteria.cdc.ColumnSchema {
+            name: row.name.clone(),
+            type_name: row.type_name.clone(),
+            nullable: true,
+            primary_key: pk_names.contains(row.name),
+            ordinal: ordinal.to_u32(),
+        })
+        ordinal += 1
+    }
+    let layout = TableLayout {
+        source: source.clone(),
+        table: table.clone(),
+        capture_instance: capture_instance.clone(),
+        columns: out_columns,
+        column_types,
+    }
+    TableLayout.validate(layout)?
+    layout
+}
+
 /// Builds a `TableLayout` from column-name/type and primary-key metadata result sets.
 pub fn layout_from_metadata(
     source: str,

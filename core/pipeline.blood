@@ -161,6 +161,17 @@ pub fn prepare_batch_with_scratch(
     move records: Vec<ChangeRecord>,
     mut scratch: CodecScratch,
 ) -> PreparedBatch fails { PipelineError } {
+    prepare_record_slice(cfg, records.view_of(), mut scratch)?
+}
+
+/// Encodes a borrowed contiguous record slice into one `PreparedBatch`. Used directly by the
+/// engine's parallel chunk fan-out so disjoint slices can be encoded on worker threads and their
+/// message/write vectors concatenated in original order.
+pub fn prepare_record_slice(
+    cfg: PipelineConfig,
+    records: [ChangeRecord],
+    mut scratch: CodecScratch,
+) -> PreparedBatch fails { PipelineError } {
     let n = records.len()
     let messages = Vec.with_capacity<PublishMessage>(n)
     let writes = Vec.new<KvWrite>()
@@ -170,12 +181,12 @@ pub fn prepare_batch_with_scratch(
     let bytes_compressed: u64 = 0
     let topic_cache = Map.new<str, str>()
     let last_position: Option<Position> = if n == 0 { .None } else { .Some(records[n - 1].position.clone()) }
-    for record in records {
+    for i in 0..n {
+        let record = records[i]
         if record.source != cfg.source_id {
             fail PipelineError.SourceMismatch { expected: cfg.source_id.clone(), got: record.source.clone() }
         }
-        let json = encode_record(record)
-        let encoded: EncodedBlob = try { encode_blob_chunked_with_scratch(json, cfg.chunk_size, false, mut scratch)? } catch {
+        let encoded: EncodedBlob = try { encode_record_blob_with_scratch(record, cfg.chunk_size, false, mut scratch)? } catch {
             e => fail PipelineError.Codec(e),
         }
         let id = event_id(record)
@@ -183,25 +194,27 @@ pub fn prepare_batch_with_scratch(
         bytes_uncompressed += encoded.uncompressed_len
         bytes_compressed += encoded.compressed_len
         let offload = encoded.compressed_len > cfg.inline_max_bytes
-        let envelope: Envelope = if offload {
+        let body_text: str = if offload {
             let root = blob_key(cfg.source_id, id.hex())
             let chunked_flag = (encoded.header.flags & FLAG_CHUNKED) != 0
-            let envelope = Envelope.offload_with_id(record, id, root, encoded)
+            let body = encode_ref_envelope_body(
+                record, id, root, encoded.sha256, encoded.uncompressed_len,
+                encoded.compressed_len, chunked_flag, encoded.header.chunk_count)
             writes.push(KvWrite { key: root.clone(), value: encoded.bytes, ttl_ms: cfg.blob_ttl_ms })
             if chunked_flag {
                 let chunks = encoded.chunks
-                let i: u64 = 0
+                let c: u64 = 0
                 for piece in move chunks {
-                    let ck = chunk_key(root, i.to_u16())
+                    let ck = chunk_key(root, c.to_u16())
                     writes.push(KvWrite { key: ck, value: piece, ttl_ms: cfg.blob_ttl_ms })
-                    i += 1
+                    c += 1
                 }
                 chunked_count += 1
             }
             offloaded += 1
-            envelope
+            body
         } else {
-            Envelope.inline_with_id(record, id, encoded)
+            encode_inline_envelope_body(record, id, encoded.bytes.view_of())
         }
         let topic = match topic_cache.lookup(record.table) {
             .Some(t) => t,
@@ -216,7 +229,7 @@ pub fn prepare_batch_with_scratch(
             key: record.key.clone(),
             id_hi: aid.hi,
             id_lo: aid.lo,
-            body: std.bytes.of_str(Envelope.encode(envelope)),
+            body: std.bytes.of_str(body_text),
         })
     }
     PreparedBatch {

@@ -45,6 +45,11 @@ priv fn layout_columns_sql_list(layout: TableLayout) -> Vec<str> {
     out
 }
 
+priv fn build_poll_prepared_sql(layout: TableLayout) -> str fails { arteria.cdc.SourceError } {
+    let columns = layout_columns_sql_list(layout)
+    poll_changes_prepared_sql(layout.capture_instance, columns.view_of())?
+}
+
 priv fn layout_pk_columns(layout: TableLayout) -> Vec<str> {
     let out = Vec.with_capacity<str>(layout.columns.len())
     for i in 0..layout.columns.len() {
@@ -143,6 +148,9 @@ pub linear struct SqlServerSource {
     /// True while a SNAPSHOT isolation transaction spans multi-page snapshot reads.
     priv snapshot_tx: bool,
     priv scratch: std.bytes.Bytes,
+    priv err_buf: std.bytes.Bytes,
+    priv ci_bytes: Vec<u8>,
+    priv poll_sql_bytes: Vec<u8>,
 }
 
 /// Opens an ODBC connection and loads capture-instance/table metadata.
@@ -153,6 +161,9 @@ pub fn SqlServerSource.open(config: Config) -> SqlServerSource needs { OdbcSys }
     let scratch = std.bytes.Bytes.zeroed(65_536)
     verify_capture_instance(conn, config.table, config.capture_instance, mut scratch)?
     let layout = load_layout(conn, config.source_id, config.table, config.capture_instance, mut scratch)?
+    let poll_sql = build_poll_prepared_sql(layout)?
+    let poll_sql_bytes = std.bytes.of_str(poll_sql)
+    let ci_bytes = std.bytes.of_str(config.capture_instance)
     SqlServerSource {
         conn,
         config: config.clone(),
@@ -162,6 +173,9 @@ pub fn SqlServerSource.open(config: Config) -> SqlServerSource needs { OdbcSys }
         cursor: CtCursor { lsn: "00000000000000000000", seqval: "00000000000000000000", operation: 0 },
         snapshot_tx: false,
         scratch,
+        err_buf: std.bytes.Bytes.zeroed(512),
+        ci_bytes,
+        poll_sql_bytes,
     }
 }
 
@@ -211,13 +225,15 @@ priv struct PollResult {
 priv fn poll_ct_rows(
     conn: std.ffi.MutPtr<u8>,
     mut scratch: std.bytes.Bytes,
+    mut err_buf: std.bytes.Bytes,
     layout: TableLayout,
-    capture_instance: str,
+    ci_bytes: [u8],
+    poll_sql_bytes: [u8],
     from: arteria.cdc.Position,
     move pending: Option<CtRow>,
     move pending_after: Option<CtCursor>,
     min_opt: Option<str>,
-    max_lsn: str,
+    max_lsn_bin: [u8],
     max_events: u64,
     max_bytes: u64,
 ) -> PollResult needs { OdbcSys } fails { arteria.cdc.SourceError } {
@@ -240,17 +256,15 @@ priv fn poll_ct_rows(
         }
         cursor
     }
-    let columns = layout_columns_sql_list(layout)
-    let sql_template = poll_changes_prepared_sql(capture_instance, columns.view_of())?
-    let rs = query_poll_prepared_into(
-        conn, capture_instance, sql_template, max_lsn, effective, max_events, mut scratch)?
+    let rs = query_poll_prepared_raw_into(
+        conn, ci_bytes, poll_sql_bytes, max_lsn_bin, effective, max_events, mut scratch, mut err_buf)?
     let row_count = rs.rows.len()
     let rows = rows_to_ct_rows_move(layout, move rs)?
     if needs_followup_before(rows) {
         let last = rows[rows.len() - 1]
         let after = CtCursor { lsn: last.start_lsn.clone(), seqval: last.seqval.clone(), operation: last.operation }
-        let follow_rs = query_poll_prepared_into(
-            conn, capture_instance, sql_template, max_lsn, after, 1, mut scratch)?
+        let follow_rs = query_poll_prepared_raw_into(
+            conn, ci_bytes, poll_sql_bytes, max_lsn_bin, after, 1, mut scratch, mut err_buf)?
         let extra = rows_to_ct_rows_move(layout, move follow_rs)?
         for row in move extra {
             rows.push(row)
@@ -303,16 +317,19 @@ pub fn SqlServerSource.poll_batch(
     let .Some(max_lsn) = read_max_lsn(s.conn, mut s.scratch)? else {
         fail arteria.cdc.SourceError.Rejected("sys.fn_cdc_get_max_lsn() returned NULL")
     }
+    let max_lsn_bin = lsn_to_bin10(max_lsn)?
     let result = poll_ct_rows(
         s.conn,
         mut s.scratch,
+        mut s.err_buf,
         s.layout,
-        s.config.capture_instance,
+        s.ci_bytes.view_of(),
+        s.poll_sql_bytes.view_of(),
         from,
         move pending,
         move pending_after,
         min_opt,
-        max_lsn,
+        max_lsn_bin.view_of(),
         max_events,
         max_bytes,
     )?
@@ -539,10 +556,11 @@ pub fn SqlServerSource.snapshot(
 
 /// Closes the ODBC connection, rolling back any still-open snapshot transaction first.
 pub fn SqlServerSource.close(move s: SqlServerSource) needs { OdbcSys } {
-    let SqlServerSource { conn, scratch, config: _, layout: _, pending: _, pending_after: _, cursor: _, snapshot_tx } = move s
+    let SqlServerSource { conn, scratch, err_buf, ci_bytes: _, poll_sql_bytes: _, config: _, layout: _, pending: _, pending_after: _, cursor: _, snapshot_tx } = move s
     if snapshot_tx {
         rollback_snapshot_tx(conn)
     }
     let _ = std.bytes.Bytes.into_vec(move scratch)
+    let _ = std.bytes.Bytes.into_vec(move err_buf)
     disconnect(conn)
 }

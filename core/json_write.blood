@@ -1,0 +1,295 @@
+/// Single-pass canonical JSON writers for records, identities, and envelopes.
+namespace arteria.cdc
+
+/// Appends `s` as a quoted RFC 8259 JSON string, escaping only mandatory bytes.
+pub fn push_json_string(mut out: str, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let pos: u64 = 0
+    loop {
+        let esc = std.json.find_escape(bs, pos)
+        if esc > pos {
+            out.push(s[pos..esc])
+        }
+        if esc >= bs.len {
+            break
+        }
+        let c = bs[esc]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 8u8 {
+            out.push("\\b")
+        } else if c == 12u8 {
+            out.push("\\f")
+        } else {
+            let one: [u8; 1] = [c]
+            out.push("\\u00")
+            std.enc.push_hex(mut out, one, 1)
+        }
+        pos = esc + 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_key(mut out: str, key: str) {
+    out.push_byte('"')
+    out.push(key)
+    out.push("\":")
+}
+
+/// Appends `op` as its canonical JSON wire code.
+pub fn push_op_json(mut out: str, op: Op) {
+    match op {
+        .Create => out.push("\"c\""),
+        .Update => out.push("\"u\""),
+        .Delete => out.push("\"d\""),
+        .Snapshot => out.push("\"r\""),
+        .Truncate => out.push("\"t\""),
+    }
+}
+
+/// Appends a canonical `Position` JSON object.
+pub fn push_position_json(mut out: str, position: Position) {
+    match position {
+        .SqlServer { lsn, seqval } => {
+            out.push("{\"kind\":\"sql_server\",\"lsn\":")
+            push_json_string(mut out, lsn)
+            out.push(",\"seqval\":")
+            push_json_string(mut out, seqval)
+            out.push("}")
+        },
+        .MongoDb { resume_token, operation_time_ms, operation_time_inc } => {
+            out.push("{\"kind\":\"mongo_db\",\"resume_token\":")
+            push_json_string(mut out, resume_token)
+            out.push(",\"operation_time_ms\":")
+            std.text.push_u64(mut out, operation_time_ms)
+            out.push(",\"operation_time_inc\":")
+            std.text.push_u64(mut out, operation_time_inc.to_u64())
+            out.push("}")
+        },
+        .Postgres { lsn } => {
+            out.push("{\"kind\":\"postgres\",\"lsn\":")
+            std.text.push_u64(mut out, lsn)
+            out.push("}")
+        },
+        .MariaDb { gtid } => {
+            out.push("{\"kind\":\"maria_db\",\"gtid\":")
+            push_json_string(mut out, gtid)
+            out.push("}")
+        },
+    }
+}
+
+priv fn push_value_json_string_variant(mut out: str, tag: str, s: str) {
+    out.push("{")
+    push_json_key(mut out, tag)
+    out.push("{\"0\":")
+    push_json_string(mut out, s)
+    out.push("}}")
+}
+
+/// Appends one canonical `Value` JSON value.
+pub fn push_value_json(mut out: str, v: Value) {
+    match v {
+        .Null => out.push("\"Null\""),
+        .ToastUnchanged => out.push("\"ToastUnchanged\""),
+        .Bool(b) => {
+            out.push("{\"Bool\":{\"0\":")
+            out.push(if b { "true" } else { "false" })
+            out.push("}}")
+        },
+        .Int(n) => {
+            out.push("{\"Int\":{\"0\":")
+            std.text.push_i64(mut out, n)
+            out.push("}}")
+        },
+        .UInt(n) => {
+            out.push("{\"UInt\":{\"0\":")
+            std.text.push_u64(mut out, n)
+            out.push("}}")
+        },
+        .Decimal(s) => push_value_json_string_variant(mut out, "Decimal", s),
+        .Timestamp(s) => push_value_json_string_variant(mut out, "Timestamp", s),
+        .Uuid(s) => push_value_json_string_variant(mut out, "Uuid", s),
+        .ObjectId(s) => push_value_json_string_variant(mut out, "ObjectId", s),
+        .Bytes(s) => push_value_json_string_variant(mut out, "Bytes", s),
+        .Text(s) => push_value_json_string_variant(mut out, "Text", s),
+        .Document(s) => push_value_json_string_variant(mut out, "Document", s),
+    }
+}
+
+/// Appends a JSON array of canonical values.
+pub fn push_value_array_json(mut out: str, values: [Value]) {
+    out.push("[")
+    for i in 0..values.len() {
+        if i > 0 { out.push_byte(',') }
+        push_value_json(mut out, values[i])
+    }
+    out.push("]")
+}
+
+/// Appends one `ColumnSchema` JSON object.
+pub fn push_column_schema_json(mut out: str, col: ColumnSchema) {
+    out.push("{\"name\":")
+    push_json_string(mut out, col.name)
+    out.push(",\"type_name\":")
+    push_json_string(mut out, col.type_name)
+    out.push(",\"nullable\":")
+    out.push(if col.nullable { "true" } else { "false" })
+    out.push(",\"primary_key\":")
+    out.push(if col.primary_key { "true" } else { "false" })
+    out.push(",\"ordinal\":")
+    std.text.push_u64(mut out, col.ordinal.to_u64())
+    out.push("}")
+}
+
+/// Appends a canonical `ChangeRecord` JSON object into a reusable string builder.
+pub fn push_record_json(mut out: str, record: ChangeRecord) {
+    out.push("{\"source\":")
+    push_json_string(mut out, record.source)
+    out.push(",\"table\":")
+    push_json_string(mut out, record.table)
+    out.push(",\"op\":")
+    push_op_json(mut out, record.op)
+    out.push(",\"key\":")
+    push_json_string(mut out, record.key)
+    out.push(",\"position\":")
+    push_position_json(mut out, record.position)
+    out.push(",\"schema\":[")
+    for i in 0..record.schema.len() {
+        if i > 0 { out.push_byte(',') }
+        push_column_schema_json(mut out, record.schema[i])
+    }
+    out.push("],\"before\":")
+    if record.before is .Some(values) {
+        push_value_array_json(mut out, values.view_of())
+    } else {
+        out.push("null")
+    }
+    out.push(",\"after\":")
+    if record.after is .Some(values) {
+        push_value_array_json(mut out, values.view_of())
+    } else {
+        out.push("null")
+    }
+    out.push(",\"ts_ms\":")
+    std.text.push_u64(mut out, record.ts_ms)
+    out.push("}")
+}
+
+/// Appends the deterministic event-id identity JSON used as SHA-256 input.
+pub fn push_event_identity_json(mut out: str, domain: str, record: ChangeRecord) {
+    out.push("{\"domain\":")
+    push_json_string(mut out, domain)
+    out.push(",\"source\":")
+    push_json_string(mut out, record.source)
+    out.push(",\"table\":")
+    push_json_string(mut out, record.table)
+    out.push(",\"op\":")
+    push_op_json(mut out, record.op)
+    out.push(",\"key\":")
+    push_json_string(mut out, record.key)
+    out.push(",\"position\":")
+    push_position_json(mut out, record.position)
+    out.push("}")
+}
+
+priv fn push_envelope_prefix(mut out: str, record: ChangeRecord, id: EventId) {
+    out.push("{\"v\":1,\"source\":")
+    push_json_string(mut out, record.source)
+    out.push(",\"table\":")
+    push_json_string(mut out, record.table)
+    out.push(",\"op\":")
+    push_op_json(mut out, record.op)
+    out.push(",\"key\":")
+    push_json_string(mut out, record.key)
+    out.push(",\"event_id\":\"")
+    std.enc.push_hex(mut out, id.bytes, 16)
+    out.push("\",\"payload\":")
+}
+
+/// Encodes an inline envelope body directly into one string without intermediate structs.
+pub fn encode_inline_envelope_body(record: ChangeRecord, id: EventId, blob: [u8]) -> str {
+    let out = std.text.with_capacity(176 + blob.len() * 2)
+    push_envelope_prefix(mut out, record, id)
+    out.push("{\"mode\":\"inline\",\"blob\":\"")
+    std.enc.push_hex(mut out, blob, blob.len())
+    out.push("\"}}")
+    out
+}
+
+/// Encodes a ref envelope body directly into one string without intermediate structs.
+pub fn encode_ref_envelope_body(
+    record: ChangeRecord,
+    id: EventId,
+    key: str,
+    sha256: [u8; 32],
+    uncompressed_len: u64,
+    compressed_len: u64,
+    chunked: bool,
+    chunk_count: u16,
+) -> str {
+    let out = std.text.with_capacity(320)
+    push_envelope_prefix(mut out, record, id)
+    out.push("{\"mode\":\"ref\",\"key\":")
+    push_json_string(mut out, key)
+    out.push(",\"sha256\":\"")
+    std.enc.push_hex(mut out, sha256, 32)
+    out.push("\",\"uncompressed_len\":")
+    std.text.push_u64(mut out, uncompressed_len)
+    out.push(",\"compressed_len\":")
+    std.text.push_u64(mut out, compressed_len)
+    out.push(",\"chunked\":")
+    out.push(if chunked { "true" } else { "false" })
+    out.push(",\"chunk_count\":")
+    std.text.push_u64(mut out, chunk_count.to_u64())
+    out.push("}}")
+    out
+}
+
+/// Appends a canonical `Envelope` JSON object.
+pub fn push_envelope_json(mut out: str, e: Envelope) {
+    out.push("{\"v\":")
+    std.text.push_u64(mut out, e.v.to_u64())
+    out.push(",\"source\":")
+    push_json_string(mut out, e.source)
+    out.push(",\"table\":")
+    push_json_string(mut out, e.table)
+    out.push(",\"op\":")
+    push_op_json(mut out, e.op)
+    out.push(",\"key\":")
+    push_json_string(mut out, e.key)
+    out.push(",\"event_id\":")
+    push_json_string(mut out, e.event_id)
+    out.push(",\"payload\":")
+    match e.payload {
+        .Inline { blob } => {
+            out.push("{\"mode\":\"inline\",\"blob\":")
+            push_json_string(mut out, blob)
+            out.push("}")
+        },
+        .Ref { key, sha256, uncompressed_len, compressed_len, chunked, chunk_count } => {
+            out.push("{\"mode\":\"ref\",\"key\":")
+            push_json_string(mut out, key)
+            out.push(",\"sha256\":")
+            push_json_string(mut out, sha256)
+            out.push(",\"uncompressed_len\":")
+            std.text.push_u64(mut out, uncompressed_len)
+            out.push(",\"compressed_len\":")
+            std.text.push_u64(mut out, compressed_len)
+            out.push(",\"chunked\":")
+            out.push(if chunked { "true" } else { "false" })
+            out.push(",\"chunk_count\":")
+            std.text.push_u64(mut out, chunk_count.to_u64())
+            out.push("}")
+        },
+    }
+    out.push("}")
+}

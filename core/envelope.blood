@@ -70,16 +70,12 @@ priv struct EventIdentity {
 }
 
 /// Deterministic event id: SHA-256 over the stable record identity (source, table, op, key, position).
+/// Writes the identity JSON in one pass directly into a reusable-shaped stack/heap string.
 pub fn event_id(record: ChangeRecord) -> EventId {
-    let identity = EventIdentity {
-        domain: EVENT_ID_DOMAIN,
-        source: record.source.clone(),
-        table: record.table.clone(),
-        op: record.op,
-        key: record.key.clone(),
-        position: record.position.clone(),
-    }
-    let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(identity)))
+    let identity = std.text.with_capacity(160)
+    push_event_identity_json(mut identity, EVENT_ID_DOMAIN, record)
+    let raw: [u8] = identity
+    let digest = std.crypto.sha256(raw)
     let bytes: [u8; 16] = [0u8; 16]
     for i in 0..16 {
         bytes[i] = digest[i]
@@ -240,9 +236,11 @@ pub fn Envelope.offload_with_id(record: ChangeRecord, id: EventId, key: str, enc
     }
 }
 
-/// Canonical JSON bytes for the envelope.
+/// Canonical JSON bytes for the envelope (single-pass writer).
 pub fn Envelope.encode(e: Envelope) -> str {
-    std.json.encode(e)
+    let out = std.text.with_capacity(512)
+    push_envelope_json(mut out, e)
+    out
 }
 
 /// Decodes an envelope from its JSON body.
